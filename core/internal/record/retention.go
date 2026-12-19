@@ -185,7 +185,7 @@ type MotionRecordSupervisor struct {
 	safety   *control.SafetyState
 	config   model.RecordConfig
 
-	mu    sync.Mutex
+	mu     sync.Mutex
 	lastAt map[string]time.Time
 }
 
