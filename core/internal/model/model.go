@@ -1,0 +1,135 @@
+// Package model 定义 camera-hub 全平台共享的统一数据模型。
+// 隐私铁律：本包只承载结构与类型，不含任何地址、账号、令牌、密码或真实设备 ID。
+package model
+
+import "time"
+
+// Protocol 表示摄像头接入协议。
+type Protocol string
+
+const (
+	ProtocolRTSP    Protocol = "rtsp"
+	ProtocolONVIF   Protocol = "onvif"
+	ProtocolGB28181 Protocol = "gb28181"
+	ProtocolXiaomi  Protocol = "xiaomi"
+)
+
+// Valid 判断协议值是否受支持。
+func (p Protocol) Valid() bool {
+	switch p {
+	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi:
+		return true
+	default:
+		return false
+	}
+}
+
+// EventType 表示算法/设备事件类型。
+// 注意：baby_cry 仅用于提醒，禁止驱动任何执行器（见 algorithm/reminder.go）。
+type EventType string
+
+const (
+	EventMotion       EventType = "motion"
+	EventHuman        EventType = "human"
+	EventSound        EventType = "sound"
+	EventAreaIntrusion EventType = "area_intrusion"
+	EventLineCross    EventType = "line_cross"
+	EventLoiter       EventType = "loiter"
+	EventBabyCry      EventType = "baby_cry"
+)
+
+// IsReminderOnly 判断事件是否只允许生成提醒，不得触发任何物理动作。
+func (t EventType) IsReminderOnly() bool {
+	return t == EventBabyCry
+}
+
+// Capabilities 描述设备被平台承认的能力。
+// 本结构只代表平台侧能力；平台停用不影响摄像头本体的本地能力。
+type Capabilities struct {
+	PTZ    bool `json:"ptz"`
+	Audio  bool `json:"audio"`
+	Talk   bool `json:"talk"`
+	Record bool `json:"record"`
+	Events bool `json:"events"`
+}
+
+// Device 是统一设备模型。
+// StreamURL 是平台侧流地址（通常由 go2rtc 生成）；原始源地址由协议适配器持有。
+type Device struct {
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Protocol       Protocol     `json:"protocol"`
+	StreamURL      string       `json:"stream_url"`
+	SubStreamURL   string       `json:"sub_stream_url,omitempty"`
+	Enabled        bool         `json:"enabled"`
+	Capabilities   Capabilities `json:"capabilities"`
+}
+
+// RecordingPlan 是每摄像头独立的录像保留计划。
+// MaxBytes 为该设备录像目录的容量配额；到阈值后由清理逻辑自动覆盖最旧文件。
+type RecordingPlan struct {
+	DeviceID      string `json:"device_id"`
+	Enabled       bool   `json:"enabled"`
+	RetentionDays int    `json:"retention_days"`
+	MaxBytes      int64  `json:"max_bytes"`
+	Audio         bool   `json:"audio"`
+}
+
+// Event 是统一事件模型。Data 只允许包含类型、时间与占位标识，禁止携带原始媒体。
+type Event struct {
+	DeviceID  string                 `json:"device_id"`
+	Type      EventType              `json:"type"`
+	Timestamp time.Time              `json:"timestamp"`
+	Data      map[string]interface{} `json:"data,omitempty"`
+}
+
+// PTZDirection 表示云台动作方向。
+type PTZDirection string
+
+const (
+	PTZUp    PTZDirection = "up"
+	PTZDown  PTZDirection = "down"
+	PTZLeft  PTZDirection = "left"
+	PTZRight PTZDirection = "right"
+	PTZIn    PTZDirection = "in"
+	PTZOut   PTZDirection = "out"
+	PTZStop  PTZDirection = "stop"
+)
+
+// Valid 判断方向值是否合法。
+func (d PTZDirection) Valid() bool {
+	switch d {
+	case PTZUp, PTZDown, PTZLeft, PTZRight, PTZIn, PTZOut, PTZStop:
+		return true
+	default:
+		return false
+	}
+}
+
+// PTZCommand 是一次云台动作。
+// DurationMS 为 0 表示使用安全默认值；上限由 SafetyConfig 强制截断，不接受无限/持续指令。
+type PTZCommand struct {
+	Direction PTZDirection `json:"direction"`
+	DurationMS int          `json:"duration_ms,omitempty"`
+	// Speed 是归一化速度（0~1），由 control 层按设备物理限位裁剪；0 表示使用 0.5。
+	Speed float64 `json:"speed,omitempty"`
+}
+
+// Role 表示用户角色。执行器与设置类操作仅允许 RoleAdmin。
+type Role string
+
+const (
+	RoleAdmin Role = "admin"
+	RoleView  Role = "view"
+	RoleEvent Role = "event"
+)
+
+// Valid 判断角色值是否合法。
+func (r Role) Valid() bool {
+	switch r {
+	case RoleAdmin, RoleView, RoleEvent:
+		return true
+	default:
+		return false
+	}
+}
