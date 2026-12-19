@@ -53,18 +53,20 @@
         '</div>' +
       '</section>';
 
-    return u.pageHead('事件中心', '事件仅作提醒，均需人工查看确认；不会自动驱动云台或对讲。',
-      '<a class="button" href="#/baby">' + CH.icon('baby') + '婴儿监测说明</a>') +
+    var headActions = CH.ui.infoHint(
+      '事件仅作提醒，均需人工查看确认；不会自动驱动云台或对讲。' +
+      '算法事件<strong>不会</strong>自动转动云台、<strong>不会</strong>自动发起对讲或发声；如需操作请人工确认后手动进行。',
+      'warn', '事件安全说明') +
+      '<a class="button" href="#/baby">' + CH.icon('baby') + '婴儿监测说明</a>';
+    return u.pageHead('事件中心', '', headActions) +
       '<div class="event-layout"><div>' +
         '<div class="row" style="margin-bottom:12px">' + chips + '</div>' +
         '<section class="card"><div class="event-feed">' + feed + '</div></section>' +
       '</div><div>' +
-        '<div class="note-box is-warn">' + CH.icon('shield') +
-          '<span>算法事件<strong>不会</strong>自动转动云台、<strong>不会</strong>自动发起对讲或发声。' +
-          '如需操作请人工确认后手动进行。</span></div>' +
+        '<div>' + CH.ui.infoHint(
+          '通知已合并限流；夜间免打扰期间事件仍记录在本地，可在事件中查看。', '', '通知说明') +
+          '<span class="small muted"> 通知说明</span></div>' +
         '<div class="mt-4">' + settingsCard + '</div>' +
-        '<div class="mt-4">' + u.noteBox(
-          '通知已合并限流；夜间免打扰期间事件仍记录在本地，可在事件中查看。', 'info') + '</div>' +
       '</div></div>';
   }
 
