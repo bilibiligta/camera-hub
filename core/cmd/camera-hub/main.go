@@ -56,6 +56,9 @@ func main() {
 	userFile := flag.String("user-file", "", "账号文件路径（覆盖配置 auth.user_file）")
 	devicesFile := flag.String("devices-file", "", "设备文件路径（覆盖配置 devices_file）")
 	settingsFile := flag.String("settings-file", "", "设置文件路径（覆盖配置 settings_file）")
+	// 嵌入令牌文件路径：命令行优先于配置，默认 /data/camera-hub/embed_tokens.json。
+	// 令牌只存摘要、0600 落盘，绝不回显明文；HA 集成配置页填写的令牌由 HA 后端保管。
+	embedTokenFile := flag.String("embed-token-file", "", "嵌入令牌文件路径（覆盖配置 embed_token_file）")
 	flag.Parse()
 	webDir := resolveStaticDir(*staticDir)
 
@@ -71,6 +74,9 @@ func main() {
 	}
 	if strings.TrimSpace(*settingsFile) != "" {
 		cfg.SettingsFile = strings.TrimSpace(*settingsFile)
+	}
+	if strings.TrimSpace(*embedTokenFile) != "" {
+		cfg.EmbedTokenFile = strings.TrimSpace(*embedTokenFile)
 	}
 	// MQTT 与 HTTP 出站共用同一套白名单 dialer，杜绝任何绕过。
 	egressDialer, err := control.NewEgressDialer(cfg.Safety.EgressAllowlist)
@@ -92,6 +98,13 @@ func main() {
 	if auth.FirstRun() {
 		log.Printf("首次启动：请通过 POST /api/v1/setup 设置管理员账号（用户名+密码，密码至少 12 位）后再使用业务接口")
 	}
+	// 嵌入令牌管理器：只加载摘要，不输出任何令牌内容到日志。
+	// 初始化失败直接退出，避免"令牌功能静默不可用"或降级为无鉴权放行。
+	embedTokens, err := api.NewEmbedTokenManager(cfg.EmbedTokenFile)
+	if err != nil {
+		log.Fatalf("初始化嵌入令牌管理器失败: %v", err)
+	}
+	log.Printf("嵌入令牌文件: %s（仅存摘要，权限 0600）", cfg.EmbedTokenFile)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -113,6 +126,7 @@ func main() {
 		}
 	}
 	apiServer := api.NewServer(hub, auth, webDir)
+	apiServer.SetEmbedTokens(embedTokens)
 	if gbService != nil {
 		apiServer.SetGB28181(gbService)
 	}
