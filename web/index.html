@@ -33,14 +33,7 @@
 
       <div class="header-actions">
         <button class="icon-button" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色"></button>
-        <button class="icon-button" id="mute-toggle" type="button" aria-label="一键静音" title="一键静音" aria-pressed="false"></button>
-        <button class="icon-button auth-button" id="auth-button" type="button" aria-label="鉴权入口" title="鉴权入口"></button>
-        <button class="stop-button" id="emergency-stop" type="button" aria-label="一键安全停：停用云台、对讲、录像">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="6" y="6" width="12" height="12" rx="2"></rect>
-          </svg>
-          <span>一键安全停</span>
-        </button>
+        <button class="icon-button auth-button" id="auth-button" type="button" aria-label="登录入口" title="登录入口"></button>
       </div>
     </header>
 
@@ -60,10 +53,6 @@
         <a class="nav-item" href="#/preview" data-route="preview">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3Z"/></svg>
           <span>实时画面</span>
-        </a>
-        <a class="nav-item" href="#/ptz" data-route="ptz">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18"/><path d="m8 7 4-4 4 4M8 17l4 4 4-4M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg>
-          <span>云台控制</span>
         </a>
         <a class="nav-item" href="#/baby" data-route="baby">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="14" r="7"/><path d="M9 13h.01M15 13h.01M9.5 16.5a4 4 0 0 0 5 0M9 7a3 3 0 0 1 6 0"/></svg>
@@ -104,7 +93,6 @@
   <script src="./js/views/overview.js"></script>
   <script src="./js/views/devices.js"></script>
   <script src="./js/views/preview.js"></script>
-  <script src="./js/views/ptz.js"></script>
   <script src="./js/views/baby.js"></script>
   <script src="./js/views/recording.js"></script>
   <script src="./js/views/events.js"></script>
