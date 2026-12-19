@@ -135,6 +135,18 @@ svg { display: block; }
   color: var(--ok);
   border-bottom-color: var(--ok);
 }
+/* 未限定尺寸的内联 SVG 会按 flex 容器宽度铺满，导致顶部警示三角形过大；
+ * 这里统一约束为小图标尺寸，避免挤压横幅文字。 */
+.safety-banner svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 .app-body { display: flex; align-items: stretch; min-height: calc(100vh - var(--header-h)); }
 
