@@ -294,6 +294,18 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .toast.is-error { border-left-color: var(--danger); }
 .toast.is-warn { border-left-color: var(--warn); }
 .toast.is-ok { border-left-color: var(--ok); }
+/* 错误提示同样使用 alert 三角形，需限定尺寸，避免占满提示条 */
+.toast svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin-top: 1px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 /* 安全状态与鉴权入口 */
 .status-pill {
