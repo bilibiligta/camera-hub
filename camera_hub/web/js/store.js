@@ -102,7 +102,7 @@
       talkVolume: 35,
       talkMaxDay: 70,
       talkMaxNight: 40,
-      muted: true,
+      audioEnabled: false,
       talkTimeoutSec: 15,
       audioRecord: false,
       // 通知与婴儿监测
@@ -111,7 +111,13 @@
       nightStart: '22:00',
       nightEnd: '07:00',
       storageQuotaGB: 256,
-      retentionDays: 14
+      retentionDays: 14,
+      // 算法配置：动作恒为 notify，绝不驱动执行器
+      algorithmModel: 'baby-cry-basic',
+      algorithmConfidence: 0.7,
+      algorithmAction: 'notify',
+      // 录像存储路径：默认本地路径，部署层挂载 NAS 后可在设置页修改
+      recordingPath: '/data/recordings'
     };
   }
 
@@ -120,9 +126,9 @@
     devices: mockDevices(),
     events: mockEvents(),
     recordings: mockRecordings(),
-    // 存储路径为占位符：部署层把局域网 NAS 挂载为本地路径后填入，界面不保存 NAS 地址或账号
+    // 存储路径默认为本地路径：部署层把局域网 NAS 挂载为本地路径后可在设置页修改
     storage: {
-      path: '<RECORDING_PATH>',
+      path: '/data/recordings',
       usedGB: 126.4,
       quotaGB: 256,
       retainedDays: 14,
