@@ -83,6 +83,14 @@ func (r *Registry) Enabled() bool {
 	return r.enabled
 }
 
+// SetEnabledInternal 在构造期从持久化配置恢复算法开关，仅供 Hub 初始化调用。
+// 算法只产生提醒、不产生物理动作，且仍受自动化总开关与安全停约束，因此不要求人工会话。
+func (r *Registry) SetEnabledInternal(enabled bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.enabled = enabled
+}
+
 // StartAll 启动所有已注册适配器。
 // 即使启用，算法也只产生提醒；自动化总开关与一键安全停仍可随时关闭。
 func (r *Registry) StartAll(ctx context.Context, devices []*model.Device, out chan<- model.Event) error {
