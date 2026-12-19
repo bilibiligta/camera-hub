@@ -21,12 +21,13 @@ init: true
 host_network: true
 
 # 端口声明（host_network 下由宿主机直接监听）
+# 默认 Web UI 端口 8020；如需自定义，改下方 options.http_port 并同步改这里的 8020
 ports:
-  "8080/tcp": 8080
+  "8020/tcp": 8020
   "1984/tcp": 1984
   "8554/tcp": 8554
 
-# 侧边栏入口（核心在 8080 提供 Web UI）
+# 侧边栏入口（核心在 http_port 提供 Web UI）
 ingress: false
 panel_icon: "mdi:cctv"
 
@@ -48,7 +49,7 @@ options:
   topic_prefix: "camera_hub/"
   xiaomi_account: ""
   xiaomi_password: ""
-  http_port: 8080
+  http_port: 8020
   go2rtc_enabled: true
   record_path: "/data/record"
   recording_path: "/data/recordings"
