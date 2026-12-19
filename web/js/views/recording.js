@@ -84,9 +84,10 @@
         '</div>' +
         '<div class="mt-3">' + u.switchHTML('record-master', '允许录像',
           s.settings.recordEnabled && !stopped, '管理员操作 · 停用优先', stopped || !isAdmin) + '</div>' +
-        '<div class="mt-3">' + u.noteBox(
+        '<div class="mt-3">' + CH.ui.infoHint(
           '默认不录制音频。对讲音频与画面分开管理，开启音频录制需单独授权与显著提示；当前状态：<strong>不录制音频</strong>。',
-          'warn', 'micOff') + '</div>' +
+          'warn', '音频录制说明') +
+          '<span class="small muted"> 音频录制说明</span></div>' +
       '</section>';
 
     var storageCard =
@@ -102,11 +103,12 @@
           '<dt>后端汇总</dt><dd>' + s.storage.usedGB + ' GB / ' + s.storage.quotaGB + ' GB</dd>' +
           '<dt>音频留存</dt><dd>默认关闭</dd>' +
         '</dl>' +
-        '<div class="mt-3">' + u.noteBox(
-          '存储路径可在 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a> 修改；' +
-          '由部署层把局域网 NAS 挂载为本地目录后填写本地路径，界面不保存 NAS 地址、账号或口令，录像数据不上传云端。', 'info', 'storage') + '</div>' +
-        '<div class="mt-3">' + u.noteBox(
-          '每台设备按自己的保留天数与容量上限循环覆盖；删除需显式确认。', 'warn') + '</div>' +
+        '<div class="mt-3">' + CH.ui.infoHint(
+          '存储路径可在设置页修改；由部署层把局域网 NAS 挂载为本地目录后填写本地路径，界面不保存 NAS 地址、账号或口令，录像数据不上传云端。', '', '存储说明') +
+          '<span class="small muted"> 存储说明</span></div>' +
+        '<div class="mt-3">' + CH.ui.infoHint(
+          '每台设备按自己的保留天数与容量上限循环覆盖；删除需显式确认。', 'warn', '保留策略说明') +
+          '<span class="small muted"> 保留策略说明</span></div>' +
       '</section>';
 
     var plans = s.recordPlans.map(function (p) {
