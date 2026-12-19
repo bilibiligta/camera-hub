@@ -45,7 +45,12 @@
     safetyStatus: PREFIX + '/safety/status',
     safetyStop: PREFIX + '/safety/stop',
     safetyRestore: PREFIX + '/safety/restore',
-    algorithms: PREFIX + '/algorithms'
+    algorithms: PREFIX + '/algorithms',
+    gbDevices: PREFIX + '/gb28181/devices',
+    gbStatus: PREFIX + '/gb28181/status',
+    xiaomiLogin: PREFIX + '/xiaomi/login',
+    xiaomiDevices: PREFIX + '/xiaomi/devices',
+    deviceDiagnose: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/diagnose'; }
   };
 
   var demo = false;
@@ -112,9 +117,13 @@
         }
         if (!res.ok) {
           return res.text().then(function (text) {
-            var detail = '';
-            try { detail = (JSON.parse(text) || {}).error || ''; } catch (e) { detail = text || ''; }
-            throw apiError(detail || ('HTTP ' + res.status), res.status);
+            var parsed = null;
+            try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+            var detail = (parsed && parsed.error) || (typeof parsed === 'string' ? parsed : '') || text || '';
+            var err = apiError(detail || ('HTTP ' + res.status), res.status);
+            // 保留完整 JSON 对象供特殊流程使用（如小米验证码：{captcha, verify_phone, ...}）
+            if (parsed && typeof parsed === 'object') err.detail = parsed;
+            throw err;
           });
         }
         if (res.status === 204) return null;
@@ -286,6 +295,25 @@
       loadSafetyStatus: function () { return read(ENDPOINTS.safetyStatus); },
       loadEventRules: function () { return read(ENDPOINTS.eventRules); },
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
+      loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
+      loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
+      diagnoseDevice: function (id) { return write('POST', ENDPOINTS.deviceDiagnose(id)); },
+
+      /* 小米账号登录：直接用 request 以保留 401 携带的验证码/二次验证信息。
+       * 成功 resolve；需要验证时 reject 的 err.status=401 且 err.detail 含 captcha/verify_phone 等。 */
+      xiaomiLogin: function (payload) {
+        // skipAuthChallenge：401 表示"需要验证码/二次验证"，不是本平台会话失效
+        return request('POST', ENDPOINTS.xiaomiLogin, payload, { skipAuthChallenge: true }).then(function (data) {
+          return { ok: true, data: data };
+        }).catch(function (err) {
+          var detail = err && err.detail ? err.detail : null;
+          return { ok: false, status: err.status || 0, needCaptcha: err.status === 401, detail: detail, error: err.message };
+        });
+      },
+      xiaomiDevices: function (region) {
+        var q = region ? ('?region=' + encodeURIComponent(region)) : '';
+        return read(ENDPOINTS.xiaomiDevices + q);
+      },
 
       /* 设备 CRUD */
       createDevice: function (config) { return write('POST', ENDPOINTS.devices, config); },
