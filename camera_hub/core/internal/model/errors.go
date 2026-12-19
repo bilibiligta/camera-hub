@@ -16,6 +16,10 @@ var (
 	ErrConflict = errors.New("control source conflict")
 	// ErrRateLimited 表示冷却时间内重复指令被丢弃。
 	ErrRateLimited = errors.New("command rate limited")
-	// ErrFirstRun 表示尚未设置管理员凭据，系统处于首次启动流程。
-	ErrFirstRun = errors.New("first run: admin credential not configured")
+	// ErrFirstRun 表示尚未设置管理员账号，系统处于首次启动流程。
+	ErrFirstRun = errors.New("first run: admin account not configured")
+	// ErrAccountLocked 表示登录失败次数过多，账号被临时锁定。
+	ErrAccountLocked = errors.New("account temporarily locked: too many failed login attempts")
+	// ErrInvalidCredentials 表示用户名或密码错误。对外只给出笼统提示，不区分哪一个错误。
+	ErrInvalidCredentials = errors.New("invalid username or password")
 )
