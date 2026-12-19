@@ -13,6 +13,9 @@ import (
 	"camera-hub/internal/record"
 )
 
+// recentEventLimit 是最近事件缓冲上限，避免长时间运行内存无限增长。
+const recentEventLimit = 200
+
 // Hub 组装所有子系统，是 REST 层与底层协议/控制/录像/算法之间的唯一中介。
 type Hub struct {
 	config *model.Config
@@ -44,6 +47,11 @@ type Hub struct {
 	events      chan model.Event
 	subMu       sync.Mutex
 	subscribers map[chan model.Event]struct{}
+
+	// recentEvents 是最近事件的环形缓冲，供 /api/v1/events/list 一次性快照读取，
+	// 与 SSE 长连接 /api/v1/events 分工：列表用于页面初始化，SSE 用于增量推送。
+	recentMu     sync.RWMutex
+	recentEvents []model.Event
 
 	// 事件规则只控制"是否产生提醒/录像"，绝不驱动执行器。
 	rulesMu sync.RWMutex
@@ -110,9 +118,10 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 		go2rtc:      go2rtc,
 		transcode:   cfg.Transcode,
 		transcodeLimiter: protocol.NewTranscodeLimiter(cfg.Transcode.MaxConcurrent),
-		events:      make(chan model.Event, 64),
-		subscribers: make(map[chan model.Event]struct{}),
-		rules:       make(map[string]bool),
+		events:       make(chan model.Event, 64),
+		subscribers:  make(map[chan model.Event]struct{}),
+		recentEvents: make([]model.Event, 0, recentEventLimit),
+		rules:        make(map[string]bool),
 	}
 	h.ptz = control.NewPTZController(h.adapters, h.safety, cfg.Safety, h.controlLock)
 	h.audio = control.NewAudioController(h.adapters, h.safety)
@@ -157,6 +166,7 @@ func (h *Hub) eventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case event := <-h.events:
+			h.rememberEvent(event)
 			h.emit(event)
 			_ = h.publisher.Publish(TopicEvents+event.DeviceID, event)
 			_ = h.router.Route(ctx, event)
@@ -204,6 +214,31 @@ func (h *Hub) Emit(event model.Event) {
 	case h.events <- event:
 	default:
 	}
+}
+
+// rememberEvent 把事件追加到最近事件缓冲，超过上限时丢弃最早的记录。
+func (h *Hub) rememberEvent(event model.Event) {
+	h.recentMu.Lock()
+	defer h.recentMu.Unlock()
+	h.recentEvents = append(h.recentEvents, event)
+	if len(h.recentEvents) > recentEventLimit {
+		// 保留最近 recentEventLimit 条；用 copy 复用底层数组，避免频繁分配。
+		excess := len(h.recentEvents) - recentEventLimit
+		copy(h.recentEvents, h.recentEvents[excess:])
+		h.recentEvents = h.recentEvents[:recentEventLimit]
+	}
+}
+
+// RecentEvents 返回最近事件快照（最新在后），供页面初始化一次性读取。
+func (h *Hub) RecentEvents() []model.Event {
+	h.recentMu.RLock()
+	defer h.recentMu.RUnlock()
+	if len(h.recentEvents) == 0 {
+		return []model.Event{}
+	}
+	out := make([]model.Event, len(h.recentEvents))
+	copy(out, h.recentEvents)
+	return out
 }
 
 // Devices 返回设备列表快照。
