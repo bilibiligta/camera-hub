@@ -15,7 +15,12 @@
       StreamURL: d.StreamURL || d.stream_url || '',
       SubStreamURL: d.SubStreamURL || d.sub_stream_url || '',
       Enabled: d.Enabled !== false,
-      Online: d.Online !== false,
+      // 在线状态以真实流注册结果为准：后端新增 stream_ready 字段。
+      // 老版本后端无此字段时，回退用 stream_url 是否非空判断，不再无条件默认 true（假的"在线"）。
+      StreamReady: d.StreamReady !== undefined ? !!d.StreamReady : !!(d.stream_ready || (d.StreamURL || d.stream_url || '')),
+      StreamError: d.StreamError || d.stream_error || '',
+      Online: d.StreamReady !== undefined ? !!d.StreamReady
+        : (d.Online !== false && !!(d.StreamURL || d.stream_url || '')),
       Capabilities: Object.assign({ PTZ: false, Audio: false, Talk: false, Record: false, Events: false },
         normalizeCaps(d.Capabilities || d.capabilities)),
       // 静音状态从后端回读，默认静音；不依赖 localStorage 乐观更新
