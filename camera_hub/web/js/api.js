@@ -50,7 +50,8 @@
     gbStatus: PREFIX + '/gb28181/status',
     xiaomiLogin: PREFIX + '/xiaomi/login',
     xiaomiDevices: PREFIX + '/xiaomi/devices',
-    deviceDiagnose: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/diagnose'; }
+    deviceDiagnose: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/diagnose'; },
+    webrtc: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/webrtc'; }
   };
 
   var demo = false;
@@ -152,6 +153,43 @@
     }).catch(function (err) {
       return { ok: false, demo: false, error: err.message, status: err.status || 0, data: payload || null };
     });
+  }
+
+  /* WebRTC SDP 信令代理：发送原始 SDP offer（application/sdp），返回原始 SDP answer。
+   * 不能复用 request()，因为后者强制 JSON 序列化与 JSON 解析；这里需要纯文本交换。
+   * 地址始终是同源相对路径，由 camera-hub 后端转发到本机 go2rtc，浏览器无需直连服务器内网地址。 */
+  function webrtcSignal(id, sdp) {
+    if (demo) {
+      return Promise.reject(apiError('演示模式不支持实时画面', 0));
+    }
+    var opts = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp', 'Accept': 'application/sdp' },
+      credentials: 'same-origin',
+      body: sdp
+    };
+    var token = getToken();
+    if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 15000) : null;
+    if (controller) opts.signal = controller.signal;
+    return fetch(base + ENDPOINTS.webrtc(id), opts)
+      .then(function (res) {
+        if (res.status === 401 && global.CH && global.CH.auth && typeof global.CH.auth.handleUnauthorized === 'function') {
+          global.CH.auth.handleUnauthorized();
+        }
+        if (!res.ok) {
+          return res.text().then(function (text) {
+            throw apiError(text || ('WebRTC 信令失败 HTTP ' + res.status), res.status);
+          });
+        }
+        return res.text();
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') throw apiError('WebRTC 信令超时', 0);
+        throw err;
+      })
+      .finally(function () { if (timer) clearTimeout(timer); });
   }
 
   /* 登录：用户名 + 密码；会话标识由后端返回，仅保存在本机浏览器 */
@@ -282,6 +320,7 @@
       setToken: setToken,
       clearToken: clearToken,
       request: request,
+      webrtcSignal: webrtcSignal,
       login: login,
       setup: setup,
       logout: logout,
