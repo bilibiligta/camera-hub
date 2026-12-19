@@ -21,11 +21,20 @@ type Server struct {
 	hub       *Hub
 	auth      *Authenticator
 	staticDir string
+	// xiaomiPTZ 是小米云台代理；执行器只在人工会话下动作，复用与 PTZController 相同的安全约束。
+	xiaomiPTZ *XiaomiPTZProxy
+	// gb28181 是可选的国标平台服务；默认 nil 时相关接口返回 404。
+	gb28181 GB28181Service
 }
 
 // NewServer 构造 HTTP 服务。
 func NewServer(hub *Hub, auth *Authenticator, staticDir string) *Server {
-	return &Server{hub: hub, auth: auth, staticDir: staticDir}
+	return &Server{
+		hub:       hub,
+		auth:      auth,
+		staticDir: staticDir,
+		xiaomiPTZ: NewXiaomiPTZProxy(hub.go2rtc, hub.Safety(), hub.config.Safety),
+	}
 }
 
 // Handler 返回路由处理器。
@@ -35,6 +44,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/devices", s.authRequired(s.handleDevices))
 	mux.HandleFunc("/api/v1/devices/", s.authRequired(s.handleDevice))
 	mux.HandleFunc("/api/v1/ptz/", s.authRequired(s.handlePTZ))
+	// 小米云台兼容入口；前端主路径仍走 /api/v1/devices/{id}/ptz（在 handleDevicePTZ 内分发）。
+	mux.HandleFunc("/api/v1/xiaomi/ptz", s.authRequired(s.handleXiaomiPTZ))
+	// 小米登录向导：账号密码只在内存中转给本地 go2rtc，不落盘、不写日志。
+	mux.HandleFunc("/api/v1/xiaomi/login", s.authRequired(s.handleXiaomiLogin))
+	mux.HandleFunc("/api/v1/xiaomi/accounts", s.authRequired(s.handleXiaomiAccounts))
+	mux.HandleFunc("/api/v1/xiaomi/devices", s.authRequired(s.handleXiaomiDevices))
 	mux.HandleFunc("/api/v1/audio/", s.authRequired(s.handleAudio))
 	mux.HandleFunc("/api/v1/audio", s.authRequired(s.handleAudioAlias))
 	mux.HandleFunc("/api/v1/talk/", s.authRequired(s.handleTalk))
@@ -53,6 +68,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/safety/restore", s.authRequired(s.handleSafetyRestore))
 	mux.HandleFunc("/api/v1/safety", s.authRequired(s.handleSafety))
 	mux.HandleFunc("/api/v1/algorithms", s.authRequired(s.handleAlgorithms))
+	// 国标平台端只读快照与点流接口。点流只创建视频会话，不驱动任何执行器。
+	mux.HandleFunc("/api/v1/gb28181/devices", s.authRequired(s.handleGB28181Devices))
+	mux.HandleFunc("/api/v1/gb28181/status", s.authRequired(s.handleGB28181Status))
+	mux.HandleFunc("/api/v1/gb28181/channels/", s.authRequired(s.handleGB28181Play))
 	mux.HandleFunc("/api/v1/", s.authRequired(s.handleNotFound))
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
@@ -307,6 +326,28 @@ func (s *Server) handleDevicePTZ(w http.ResponseWriter, r *http.Request, id stri
 	if duration <= 0 {
 		duration = body.DurationMS
 	}
+	// 小米设备：复用本路由，把方向映射为 fork 的 motor operation 下发。
+	// 执行器只在人工会话下动作（requireAdmin + Move 内部二次校验），其他协议行为不变。
+	if s.hub.IsXiaomiDevice(id) {
+		if s.xiaomiPTZ == nil {
+			writeError(w, http.StatusServiceUnavailable, fmt.Errorf("小米云台代理未初始化"))
+			return
+		}
+		if body.Direction == model.PTZStop {
+			if err := s.xiaomiPTZ.Stop(r.Context(), id); err != nil {
+				handleError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+			return
+		}
+		if err := s.xiaomiPTZ.Move(r.Context(), id, body.Direction, duration); err != nil {
+			handleError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
 	cmd := model.PTZCommand{Direction: body.Direction, DurationMS: duration, Speed: body.Speed}
 	if err := s.hub.PTZ().Move(r.Context(), id, cmd); err != nil {
 		handleError(w, err)
@@ -332,10 +373,14 @@ func (s *Server) handlePTZ(w http.ResponseWriter, r *http.Request) {
 	}
 	deviceID := parts[0]
 	// 前端约定的全局停止：POST /api/v1/ptz/stop。
+	// 小米云台没有 operation=0，停止即取消进行中的步进循环。
 	if deviceID == "stop" {
 		if err := s.hub.PTZ().StopAll(r.Context()); err != nil {
 			handleError(w, err)
 			return
+		}
+		if s.xiaomiPTZ != nil {
+			s.xiaomiPTZ.ForceStopAll()
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
 		return
@@ -345,7 +390,38 @@ func (s *Server) handlePTZ(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
+		if s.xiaomiPTZ != nil {
+			_ = s.xiaomiPTZ.Stop(r.Context(), deviceID)
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
+		return
+	}
+	// 小米设备复用本路由：仅人工会话下动作，其余协议保持原 PTZController 行为。
+	if s.hub.IsXiaomiDevice(deviceID) {
+		if s.xiaomiPTZ == nil {
+			writeError(w, http.StatusServiceUnavailable, fmt.Errorf("小米云台代理未初始化"))
+			return
+		}
+		var body struct {
+			Direction  model.PTZDirection `json:"direction"`
+			Duration   int                `json:"duration"`
+			DurationMS int                `json:"duration_ms"`
+			Source     string             `json:"source"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			handleError(w, err)
+			return
+		}
+		_ = body.Source // 忽略客户端自称来源，授权只来自人工会话
+		duration := body.DurationMS
+		if duration <= 0 {
+			duration = body.Duration
+		}
+		if err := s.xiaomiPTZ.Move(r.Context(), deviceID, body.Direction, duration); err != nil {
+			handleError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
 	var cmd model.PTZCommand
