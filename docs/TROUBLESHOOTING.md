@@ -132,7 +132,7 @@ docker compose -f deploy/docker/docker-compose.yml exec camera-hub printenv CAME
 4. 用 `GET <API_BASE_URL>/api/v1/safety/status` 确认 `safety_stopped` 为 `false` 且各开关状态符合预期。
 5. 录像不会因恢复而自动开始；对讲需人工实时发起；自动化即便启用也**只产生提醒**，不会驱动云台或对讲。
 
-> 紧急情况下可再次执行 `POST /api/v1/safety/stop`（Web UI 首页「一键安全停」），无需技术知识。该操作不影响摄像头本体的厂商客户端与本地 RTSP。
+> 紧急情况下可再次执行 `POST /api/v1/safety/stop`（Web UI 设置页的「停用所有执行器」，仅管理员可见）。该操作不影响摄像头本体的厂商客户端与本地 RTSP。
 
 ---
 
