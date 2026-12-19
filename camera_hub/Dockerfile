@@ -1,25 +1,21 @@
-# camera-hub HAOS 加载项镜像（在线编译，无需预置二进制）
-# 构建上下文是 camera_hub/ 目录，拿不到仓库根的 core/，
-# 因此在构建阶段从本仓库的源码 tarball 拉取 core/ 后编译。
+# camera-hub HAOS 加载项镜像（源码随加载项目录自带，构建时无需联网拉源码）
+# 构建上下文是 camera_hub/ 目录，其中 core/ 为 Go 核心源码副本。
 
 ARG BUILD_FROM
+ARG GO2RTC_VERSION=1.15.0
 
-# ---- 阶段1：编译 Go 核心 ----
+# ---- 阶段1：编译 Go 核心（源码来自构建上下文 camera_hub/core/）----
 FROM golang:1.23-alpine AS builder
 ARG TARGETARCH
-ARG SOURCE_REF=main
-RUN apk add --no-cache curl tar
-WORKDIR /src
-RUN curl -fsSL "https://github.com/bilibiligta/camera-hub/archive/refs/heads/${SOURCE_REF}.tar.gz" \
-      -o /tmp/src.tar.gz && \
-    tar xzf /tmp/src.tar.gz -C /src --strip-components=1 && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-      go build -trimpath -ldflags="-s -w" -o /out/camera-hub ./core/cmd/camera-hub
+COPY core/ /src/core/
+WORKDIR /src/core
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/camera-hub ./cmd/camera-hub
 
 # ---- 阶段2：下载 go2rtc 二进制 ----
 FROM alpine:3.20 AS go2rtc-fetch
 ARG TARGETARCH
-ARG GO2RTC_VERSION=1.15.0
+ARG GO2RTC_VERSION
 RUN apk add --no-cache curl
 RUN case "${TARGETARCH}" in \
       amd64) ART=go2rtc_linux_amd64 ;; \
