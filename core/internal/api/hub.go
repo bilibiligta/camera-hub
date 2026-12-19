@@ -30,18 +30,18 @@ type Hub struct {
 	settingsStore   *settingsStore
 	algorithmConfig model.AlgorithmConfig
 
-	safety     *control.SafetyState
+	safety      *control.SafetyState
 	controlLock *control.ControlLock
-	ptz        *control.PTZController
-	audio      *control.AudioController
-	talk       *control.TalkController
-	recorder   *record.Recorder
-	algorithms *algorithm.Registry
-	router     *algorithm.EventRouter
-	publisher  Publisher
-	go2rtc     *protocol.Go2RTCClient
+	ptz         *control.PTZController
+	audio       *control.AudioController
+	talk        *control.TalkController
+	recorder    *record.Recorder
+	algorithms  *algorithm.Registry
+	router      *algorithm.EventRouter
+	publisher   Publisher
+	go2rtc      *protocol.Go2RTCClient
 
-	transcode       model.TranscodeConfig
+	transcode        model.TranscodeConfig
 	transcodeLimiter *protocol.TranscodeLimiter
 
 	events      chan model.Event
@@ -105,23 +105,23 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 	}
 
 	h := &Hub{
-		config:      cfg,
-		devices:     make(map[string]*model.Device),
-		adapters:    make(map[string]protocol.Adapter),
-		configs:     make(map[string]model.DeviceConfig),
-		deviceStore:   deviceStore,
-		settingsStore: settingsStore,
-		algorithmConfig: cfg.Algorithms,
-		safety:      control.NewSafetyState(),
-		controlLock: &control.ControlLock{},
-		publisher:   publisher,
-		go2rtc:      go2rtc,
-		transcode:   cfg.Transcode,
+		config:           cfg,
+		devices:          make(map[string]*model.Device),
+		adapters:         make(map[string]protocol.Adapter),
+		configs:          make(map[string]model.DeviceConfig),
+		deviceStore:      deviceStore,
+		settingsStore:    settingsStore,
+		algorithmConfig:  cfg.Algorithms,
+		safety:           control.NewSafetyState(),
+		controlLock:      &control.ControlLock{},
+		publisher:        publisher,
+		go2rtc:           go2rtc,
+		transcode:        cfg.Transcode,
 		transcodeLimiter: protocol.NewTranscodeLimiter(cfg.Transcode.MaxConcurrent),
-		events:       make(chan model.Event, 64),
-		subscribers:  make(map[chan model.Event]struct{}),
-		recentEvents: make([]model.Event, 0, recentEventLimit),
-		rules:        make(map[string]bool),
+		events:           make(chan model.Event, 64),
+		subscribers:      make(map[chan model.Event]struct{}),
+		recentEvents:     make([]model.Event, 0, recentEventLimit),
+		rules:            make(map[string]bool),
 	}
 	h.ptz = control.NewPTZController(h.adapters, h.safety, cfg.Safety, h.controlLock)
 	h.audio = control.NewAudioController(h.adapters, h.safety)
