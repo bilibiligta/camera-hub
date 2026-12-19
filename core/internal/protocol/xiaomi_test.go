@@ -4,10 +4,40 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"camera-hub/internal/model"
 )
+
+// TestXiaomiFullURLNotDoublePrefixed 验证登录向导回填的完整 xiaomi:// 地址不会被二次拼接。
+// fork 只有在 URL 带 userinfo 时才会注入云凭据，scheme 重复会直接导致拉流失败。
+func TestXiaomiFullURLNotDoublePrefixed(t *testing.T) {
+	var source string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		source = r.URL.Query().Get("src")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	fullURL := "xiaomi://user1:cn@192.168.1.5?did=did-1&model=model-1"
+	cfg := model.DeviceConfig{
+		ID:             "dev",
+		Protocol:       model.ProtocolXiaomi,
+		XiaomiDeviceID: fullURL,
+	}
+	go2rtc := &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client()}
+	adapter := NewXiaomiAdapter(cfg, go2rtc, false, "H264", NewTranscodeLimiter(1))
+	if _, err := adapter.StreamURL(context.Background()); err != nil {
+		t.Fatalf("注册流失败: %v", err)
+	}
+	if strings.Count(source, "xiaomi://") != 1 {
+		t.Fatalf("scheme 不应重复，实际 src=%s", source)
+	}
+	if !strings.Contains(source, "user1:cn@192.168.1.5") || !strings.Contains(source, "did=did-1") {
+		t.Fatalf("完整 URL 的用户信息丢失，实际 src=%s", source)
+	}
+}
 
 // TestXiaomiTranscodeSlotReleased 验证 HIGH-03 修复：
 // 小米适配器删除/重建时归还转码额度，避免额度只增不减。
@@ -20,10 +50,10 @@ func TestXiaomiTranscodeSlotReleased(t *testing.T) {
 	go2rtc := &Go2RTCClient{BaseURL: server.URL, HTTP: client}
 	limiter := NewTranscodeLimiter(1)
 	cfg := model.DeviceConfig{
-		ID:            "dev",
-		Protocol:      model.ProtocolXiaomi,
+		ID:             "dev",
+		Protocol:       model.ProtocolXiaomi,
 		XiaomiDeviceID: "device-placeholder",
-		TranscodeH264: true,
+		TranscodeH264:  true,
 	}
 	adapter := NewXiaomiAdapter(cfg, go2rtc, true, "H264", limiter)
 
