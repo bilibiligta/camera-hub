@@ -18,6 +18,7 @@ import (
 
 	"camera-hub/internal/api"
 	"camera-hub/internal/control"
+	"camera-hub/internal/gb28181"
 	"camera-hub/internal/model"
 )
 
@@ -96,9 +97,29 @@ func main() {
 	defer cancel()
 	hub.Start(ctx)
 
+	// 国标平台端（SIP UAS）默认关闭；启动失败只影响国标能力，不影响 RTSP/ONVIF 等主流程。
+	// 安全约束：国标服务只做视频接入与点流，告警只转提醒，不驱动任何执行器。
+	var gbService *gb28181.Service
+	if cfg.GB28181.Enabled {
+		gbService, err = gb28181.NewService(cfg.GB28181, hub.Go2RTC(), hub)
+		if err != nil {
+			log.Printf("初始化 GB28181 服务失败: %v", err)
+			gbService = nil
+		} else if err := gbService.Start(ctx); err != nil {
+			log.Printf("启动 GB28181 服务失败: %v", err)
+			gbService = nil
+		} else {
+			log.Printf("GB28181 平台端已启动，SIP %s，本地视频源 %s", cfg.GB28181.SIPListen, cfg.GB28181.StreamSourceListen)
+		}
+	}
+	apiServer := api.NewServer(hub, auth, webDir)
+	if gbService != nil {
+		apiServer.SetGB28181(gbService)
+	}
+
 	server := &http.Server{
 		Addr:              cfg.Server.Listen,
-		Handler:           api.NewServer(hub, auth, webDir).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutMS) * time.Millisecond,
 		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMS) * time.Millisecond,
@@ -124,6 +145,11 @@ func main() {
 
 	// 退出时先取消后台任务并一键安全停，确保不残留转动或拾音。
 	cancel()
+	if gbService != nil {
+		if err := gbService.Stop(); err != nil {
+			log.Printf("关闭 GB28181 服务失败: %v", err)
+		}
+	}
 	hub.SafetyStop()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
