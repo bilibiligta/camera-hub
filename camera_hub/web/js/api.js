@@ -38,13 +38,19 @@
     recordStorage: PREFIX + '/record/storage',
     record: function (id) { return PREFIX + '/record/' + encodeURIComponent(id); },
     events: PREFIX + '/events',
+    eventList: PREFIX + '/events/list',
     eventRules: PREFIX + '/events/rules',
     settings: PREFIX + '/settings',
     safety: PREFIX + '/safety',
     safetyStatus: PREFIX + '/safety/status',
     safetyStop: PREFIX + '/safety/stop',
     safetyRestore: PREFIX + '/safety/restore',
-    algorithms: PREFIX + '/algorithms'
+    algorithms: PREFIX + '/algorithms',
+    gbDevices: PREFIX + '/gb28181/devices',
+    gbStatus: PREFIX + '/gb28181/status',
+    xiaomiLogin: PREFIX + '/xiaomi/login',
+    xiaomiDevices: PREFIX + '/xiaomi/devices',
+    deviceDiagnose: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/diagnose'; }
   };
 
   var demo = false;
@@ -100,7 +106,9 @@
       opts.body = JSON.stringify(body);
     }
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 5000) : null;
+    // 默认 5 秒；存储统计类接口（NAS 目录遍历）可放宽到 15 秒，由 options.timeoutMs 指定。
+    var timeoutMs = (options && options.timeoutMs) || 5000;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
     if (controller) opts.signal = controller.signal;
 
     return fetch(base + path, opts)
@@ -111,9 +119,13 @@
         }
         if (!res.ok) {
           return res.text().then(function (text) {
-            var detail = '';
-            try { detail = (JSON.parse(text) || {}).error || ''; } catch (e) { detail = text || ''; }
-            throw apiError(detail || ('HTTP ' + res.status), res.status);
+            var parsed = null;
+            try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+            var detail = (parsed && parsed.error) || (typeof parsed === 'string' ? parsed : '') || text || '';
+            var err = apiError(detail || ('HTTP ' + res.status), res.status);
+            // 保留完整 JSON 对象供特殊流程使用（如小米验证码：{captcha, verify_phone, ...}）
+            if (parsed && typeof parsed === 'object') err.detail = parsed;
+            throw err;
           });
         }
         if (res.status === 204) return null;
@@ -126,9 +138,9 @@
       .finally(function () { if (timer) clearTimeout(timer); });
   }
 
-  function read(path) {
+  function read(path, options) {
     if (demo) return Promise.resolve(null);
-    return request('GET', path);
+    return request('GET', path, undefined, options);
   }
 
   function write(method, path, body, payload) {
@@ -276,14 +288,35 @@
       session: session,
 
       loadDevices: function () { return read(ENDPOINTS.devices); },
-      loadEvents: function () { return read(ENDPOINTS.events); },
+      /* 事件历史快照：普通 JSON 接口，页面初始化用；/events 是 SSE 长连接，不可用于一次性加载 */
+      loadEvents: function () { return read(ENDPOINTS.eventList); },
       loadSettings: function () { return read(ENDPOINTS.settings); },
       loadRecordings: function () { return read(ENDPOINTS.recordings); },
-      loadStorage: function () { return read(ENDPOINTS.recordStorage); },
-      loadRecordPolicies: function () { return read(ENDPOINTS.recordPolicies); },
+      // 存储统计需遍历录像目录（可能在 NAS 上），放宽到 15 秒
+      loadStorage: function () { return read(ENDPOINTS.recordStorage, { timeoutMs: 15000 }); },
+      loadRecordPolicies: function () { return read(ENDPOINTS.recordPolicies, { timeoutMs: 15000 }); },
       loadSafetyStatus: function () { return read(ENDPOINTS.safetyStatus); },
       loadEventRules: function () { return read(ENDPOINTS.eventRules); },
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
+      loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
+      loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
+      diagnoseDevice: function (id) { return write('POST', ENDPOINTS.deviceDiagnose(id)); },
+
+      /* 小米账号登录：直接用 request 以保留 401 携带的验证码/二次验证信息。
+       * 成功 resolve；需要验证时 reject 的 err.status=401 且 err.detail 含 captcha/verify_phone 等。 */
+      xiaomiLogin: function (payload) {
+        // skipAuthChallenge：401 表示"需要验证码/二次验证"，不是本平台会话失效
+        return request('POST', ENDPOINTS.xiaomiLogin, payload, { skipAuthChallenge: true }).then(function (data) {
+          return { ok: true, data: data };
+        }).catch(function (err) {
+          var detail = err && err.detail ? err.detail : null;
+          return { ok: false, status: err.status || 0, needCaptcha: err.status === 401, detail: detail, error: err.message };
+        });
+      },
+      xiaomiDevices: function (region) {
+        var q = region ? ('?region=' + encodeURIComponent(region)) : '';
+        return read(ENDPOINTS.xiaomiDevices + q);
+      },
 
       /* 设备 CRUD */
       createDevice: function (config) { return write('POST', ENDPOINTS.devices, config); },
