@@ -58,9 +58,9 @@ case "$(uname -m)" in
   *) bashio::exit.nok "Unsupported architecture: $(uname -m)" ;;
 esac
 
-# Dockerfile 已在构建时按 TARGETARCH 编译/下载，镜像内为不带架构后缀的统一路径。
-CORE_BIN="/opt/camera-hub/bin/camera-hub"
-GO2RTC_BIN="/opt/camera-hub/bin/go2rtc"
+# Dockerfile 已在构建时按架构把二进制放到带后缀路径（amd64 / aarch64）
+CORE_BIN="/opt/camera-hub/bin/camera-hub-${SUFFIX}"
+GO2RTC_BIN="/opt/camera-hub/bin/go2rtc-${SUFFIX}"
 
 [ -x "${CORE_BIN}" ] || bashio::exit.nok "Missing binary: ${CORE_BIN}"
 
