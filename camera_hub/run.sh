@@ -1,4 +1,4 @@
-#!/usr/bin/with-contenv bashio
+#!/command/with-contenv bashio
 # camera-hub HAOS 加载项启动脚本
 # 约定：从 /data/options.json 读取配置（bashio），以非 root 用户 abc 运行二进制。
 # 不修改 Home Assistant 现有配置，不触碰 Supervisor。
