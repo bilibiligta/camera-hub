@@ -63,6 +63,9 @@ type Device struct {
 	SubStreamURL   string       `json:"sub_stream_url,omitempty"`
 	Enabled        bool         `json:"enabled"`
 	Capabilities   Capabilities `json:"capabilities"`
+	// AudioEnabled 是每设备声音采集（喇叭/静音）状态，冷启动默认 false（静音）。
+	// 由后端维护并按设备回读，前端不得用 localStorage 乐观更新替代。
+	AudioEnabled bool `json:"audio_enabled"`
 }
 
 // RecordingPlan 是每摄像头独立的录像保留计划。
