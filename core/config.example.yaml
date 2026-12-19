@@ -10,128 +10,22 @@ server:
   write_timeout_ms: 10000
 
 go2rtc:
-  # 本地 go2rtc REST API 地址（部署者填写内网地址），平台通过 POST /api/streams 动态管理流。
+  # 本地 go2rtc REST API 地址，平台通过 REST 动态管理流。
   enabled: true
   api_url: "<GO2RTC_API_URL>"
 
-devices:
-  # 示例设备 1：水星室外球机（ONVIF + RTSP，云台走 ONVIF PTZ，主/子码流）。
-  - id: "<DEVICE_ID_1>"
-    name: "<DEVICE_NAME_1>"
-    protocol: onvif
-    enabled: true
-    onvif_endpoint: "<ONVIF_ENDPOINT_1>"
-    onvif_profile: "<ONVIF_PROFILE_TOKEN_1>"
-    username: "<CAMERA_USER_1>"
-    password: "${CAMERA_PASSWORD_1}"
-    capabilities:
-      ptz: true
-      audio: false
-      talk: false
-      record: true
-      events: true
-    retention_days: 7
-    max_bytes_mb: 10240
+# 设备通过管理员会话调用 POST /api/v1/devices 添加，配置持久化在 devices_file（0600）。
+# 本示例不内置任何演示设备；API 添加的设备写入本地文件，重启后自动加载。
+# 设备凭据（RTSP/ONVIF/GB28181/小米）只存本地，不上传、不写日志、不回显。
 
-  # 示例设备 2：水星室外球机第二台（同上）。
-  - id: "<DEVICE_ID_2>"
-    name: "<DEVICE_NAME_2>"
-    protocol: onvif
-    enabled: true
-    onvif_endpoint: "<ONVIF_ENDPOINT_2>"
-    onvif_profile: "<ONVIF_PROFILE_TOKEN_2>"
-    username: "<CAMERA_USER_2>"
-    password: "${CAMERA_PASSWORD_2}"
-    capabilities:
-      ptz: true
-      audio: false
-      talk: false
-      record: true
-      events: true
-    retention_days: 7
-    max_bytes_mb: 10240
-
-  # 示例设备 3：赛达 SD-H680 云台机（GB28181）。
-  # 设备编号与密码均为占位符；密码只从环境变量读取，不硬编码。
-  - id: "<DEVICE_ID_3>"
-    name: "<DEVICE_NAME_3>"
-    protocol: gb28181
-    enabled: true
-    gb28181_channel: "<GB28181_CHANNEL_ID_3>"
-    gb28181_device_id: "<GB28181_DEVICE_NUMBER_3>"
-    gb28181_password: "${GB28181_PASSWORD_3}"
-    media_server_url: "<MEDIA_SERVER_BASE_URL>"
-    media_server_play_path: "<MEDIA_SERVER_PLAY_PATH>"
-    capabilities:
-      ptz: false
-      audio: false
-      talk: false
-      record: true
-      events: false
-    retention_days: 7
-    max_bytes_mb: 10240
-
-  # 示例设备 4：赛达 SD-H700 海螺机（GB28181）。
-  - id: "<DEVICE_ID_4>"
-    name: "<DEVICE_NAME_4>"
-    protocol: gb28181
-    enabled: true
-    gb28181_channel: "<GB28181_CHANNEL_ID_4>"
-    gb28181_device_id: "<GB28181_DEVICE_NUMBER_4>"
-    gb28181_password: "${GB28181_PASSWORD_4}"
-    media_server_url: "<MEDIA_SERVER_BASE_URL>"
-    media_server_play_path: "<MEDIA_SERVER_PLAY_PATH>"
-    capabilities:
-      ptz: false
-      audio: false
-      talk: false
-      record: true
-      events: false
-    retention_days: 7
-    max_bytes_mb: 10240
-
-  # 示例设备 5：小米智能摄像机云台版 Pro（MISS/cs2，经 go2rtc）。
-  # 账号/令牌由用户在 go2rtc 本地配置中填入，平台不存储、不外传。
-  # 原生 H.265 需转 H.264，transcode_h264 只允许按全局额度开启。
-  - id: "<DEVICE_ID_5>"
-    name: "<DEVICE_NAME_5>"
-    protocol: xiaomi
-    enabled: true
-    xiaomi_device_id: "<XIAOMI_DEVICE_ID_5>"
-    xiaomi_model: "<XIAOMI_MODEL_5>"
-    transcode_h264: true
-    capabilities:
-      ptz: false
-      audio: false
-      talk: false
-      record: false
-      events: false
-    retention_days: 7
-    max_bytes_mb: 5120
-
-  # 示例设备 6：雄迈室内带屏云台机（RTSP）。
-  # 云台能力未确认：默认只做流接入，PTZ 保持 false，能力探测后再启用。
-  - id: "<DEVICE_ID_6>"
-    name: "<DEVICE_NAME_6>"
-    protocol: rtsp
-    enabled: true
-    rtsp_url: "<RTSP_SOURCE_URL_6>"
-    capabilities:
-      ptz: false
-      audio: false
-      talk: false
-      record: true
-      events: false
-    retention_days: 7
-    max_bytes_mb: 10240
+# 本地持久化文件（相对工作目录；HAOS 加载项建议置于 /data 下）。
+devices_file: "devices.json"
+settings_file: "settings.json"
 
 record:
-  # 录像根路径必须是"本地目录"：若存到局域网 NAS，由部署层（Docker volume /
-  # HAOS 加载项路径 / fstab）把 NAS 挂载到该目录；Go 核心不实现 SMB/NFS 客户端。
-  # 环境变量 CAMERA_HUB_RECORD_PATH 由 Docker/HAOS 部署层传入（挂载后的本地路径）；
-  # 未设置时回退到 ./recordings，开箱即可运行。
-  dir: "${CAMERA_HUB_RECORD_PATH}"
-  # 以下为全局兜底值；每台设备用 retention_days / max_bytes_mb 单独覆盖。
+  # 录像根路径必须是本地目录；若存到 NAS，由部署层（Docker volume / HAOS 挂载 / fstab）
+  # 把 NAS 挂载到该目录。可通过 POST /api/v1/settings 的 recording_path 修改并持久化。
+  dir: "/data/recordings"
   days: 7
   max_gb: 20
   segment_seconds: 300
@@ -153,20 +47,29 @@ mqtt:
   password: "${MQTT_PASSWORD}"
 
 auth:
-  # 首次启动为空（未设置）时进入 /api/v1/setup 流程，无默认口令。
-  token: "${ADMIN_TOKEN}"
-  token_file: "<TOKEN_FILE_PATH>"
+  # 首次启动为空（未设置）时进入 /api/v1/setup 流程：设置管理员账号（用户名+密码，密码≥12 位）。
+  # 账号文件只存 PBKDF2-HMAC-SHA256 摘要与随机盐，权限 0600，无默认口令。
+  user_file: "auth_users.json"
+  pbkdf2_iterations: 100000
+  # 可选：查看/事件角色密码由部署层通过环境变量注入（仅内存，不落盘）：
+  # CAMERA_HUB_VIEWER_PASSWORD / CAMERA_HUB_EVENT_PASSWORD
+
+algorithms:
+  # 算法配置。action 只允许 notify（仅提醒），后端拒绝云台/对讲/发声等执行器动作。
+  # baby_cry 仅提醒，文案提示"请人工查看确认"，非安全保证。
+  enabled: false
+  model: ""
+  confidence: 0.7
+  action: "notify"
 
 safety:
   # 云台单次动作硬上限 2000ms（配置文件无法放宽到 2 秒以上），冷却 1000ms。
   ptz_max_duration_ms: 2000
   ptz_cooldown_ms: 1000
-  # 归一化速度限位（遵循设备物理限位）。
   ptz_min_x: -1.0
   ptz_max_x: 1.0
   ptz_min_y: -1.0
   ptz_max_y: 1.0
-  # 对讲 push-to-talk 超时自动结束并释放音频链路。
   talk_max_duration_ms: 30000
   # 出站默认拒绝 + 白名单（IP 或 CIDR）。默认已内置环回与私网段，这里可追加。
   egress_allowlist:
