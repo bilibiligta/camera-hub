@@ -17,14 +17,14 @@ import (
 // 本适配器只调用其 REST 播放接口取得输出流地址，并把该地址注册进本地 go2rtc。
 // 播放路径与地址全部来自配置，不硬编码任何厂商地址。
 type GB28181Adapter struct {
-	device     *model.Device
-	channel    string
-	deviceID   string
-	password   string
-	baseURL    string
-	playPath   string
-	http       *http.Client
-	go2rtc     *Go2RTCClient
+	device   *model.Device
+	channel  string
+	deviceID string
+	password string
+	baseURL  string
+	playPath string
+	http     *http.Client
+	go2rtc   *Go2RTCClient
 }
 
 // NewGB28181Adapter 构造 GB28181 适配器。
