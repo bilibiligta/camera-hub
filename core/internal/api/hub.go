@@ -276,15 +276,50 @@ func (h *Hub) RefreshStream(ctx context.Context, id string) (string, error) {
 		return "", model.ErrNotFound
 	}
 	streamURL, err := adapter.StreamURL(ctx)
+	h.mu.Lock()
+	if device, exists := h.devices[id]; exists {
+		if err != nil {
+			device.StreamReady = false
+			device.StreamError = sanitizeStreamError(err)
+		} else {
+			device.StreamReady = true
+			device.StreamError = ""
+			device.StreamURL = streamURL
+		}
+	}
+	h.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
-	h.mu.Lock()
-	if device, exists := h.devices[id]; exists {
-		device.StreamURL = streamURL
-	}
-	h.mu.Unlock()
 	return streamURL, nil
+}
+
+// sanitizeStreamError 把流注册错误收敛为不含凭据的稳定文案。
+// go2rtc 返回的错误可能含源地址（RTSP URL 可能带账号），必须先剥离 URL 与查询串再展示。
+func sanitizeStreamError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// 去掉任何 URL（含 userinfo/查询串），只保留错误类别描述。
+	if i := strings.Index(msg, "http://"); i >= 0 {
+		msg = strings.TrimSpace(msg[:i])
+	}
+	if i := strings.Index(msg, "rtsp://"); i >= 0 {
+		msg = strings.TrimSpace(msg[:i])
+	}
+	if i := strings.Index(msg, "xiaomi://"); i >= 0 {
+		msg = strings.TrimSpace(msg[:i])
+	}
+	if msg == "" {
+		return "流注册失败（源地址不可达或 go2rtc 未就绪）"
+	}
+	// 限制长度，避免把整个底层错误（可能含细节）抛给前端。
+	const maxLen = 120
+	if len(msg) > maxLen {
+		msg = msg[:maxLen]
+	}
+	return msg
 }
 
 // AddDevice 添加设备（写操作需人工管理员会话）。
@@ -311,9 +346,17 @@ func (h *Hub) AddDevice(ctx context.Context, cfg model.DeviceConfig) error {
 		return err
 	}
 	// 尽力注册流；离线设备仍可保存配置，不影响摄像头本地可用性。
-	_, _ = adapter.StreamURL(ctx)
+	// 但注册结果必须如实记录：不再静默吞错误，前端据此显示"离线/原因"而非假的"在线"。
+	dev := adapter.Device()
+	if _, err := adapter.StreamURL(ctx); err != nil {
+		dev.StreamReady = false
+		dev.StreamError = sanitizeStreamError(err)
+	} else {
+		dev.StreamReady = true
+		dev.StreamError = ""
+	}
 	h.mu.Lock()
-	h.devices[cfg.ID] = adapter.Device()
+	h.devices[cfg.ID] = dev
 	h.adapters[cfg.ID] = adapter
 	h.configs[cfg.ID] = cfg
 	h.mu.Unlock()
