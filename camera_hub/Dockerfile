@@ -26,5 +26,6 @@ RUN set -eux; \
     fi
 
 COPY run.sh /opt/camera-hub/run.sh
+COPY web/ /opt/camera-hub/web/
 RUN chmod +x /opt/camera-hub/run.sh
 CMD ["/opt/camera-hub/run.sh"]
