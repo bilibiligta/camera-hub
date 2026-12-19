@@ -1,0 +1,122 @@
+// camera-hub 主程序。
+// 定位说明：本平台是摄像头本地能力的增强层，不是唯一访问路径。
+// 平台停用、故障、断电或断网时，摄像头仍可由厂商客户端 / 本地 RTSP 访问（SEC-WAF-02）。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"camera-hub/internal/api"
+	"camera-hub/internal/control"
+	"camera-hub/internal/model"
+)
+
+// resolveStaticDir 定位 Web UI 静态目录。优先使用显式参数；否则从常见启动目录
+// （仓库根、core/、core/cmd/camera-hub/）逐级探测实际存在的 web/index.html。
+func resolveStaticDir(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	candidates := []string{
+		"web",
+		"../web",
+		"../../web",
+		"../../../web",
+		"../web/dist",
+		"../../web/dist",
+		"../../../web/dist",
+	}
+	for _, candidate := range candidates {
+		info, err := os.Stat(filepath.Join(candidate, "index.html"))
+		if err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "" // 未找到时 API 仍可用，静态页面返回 404
+}
+
+func main() {
+	configPath := flag.String("config", "config.yaml", "配置文件路径")
+	// 默认留空并自动探测：仓库静态资源在根目录 web/（无 dist 子目录），
+	// 且从仓库根或 core/cmd/camera-hub 启动时的相对路径不同，自动探测保证开箱可用。
+	staticDir := flag.String("web", "", "Web UI 静态资源目录（留空则自动探测仓库 web/ 目录）")
+	flag.Parse()
+	webDir := resolveStaticDir(*staticDir)
+
+	cfg, err := model.LoadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
+	// MQTT 与 HTTP 出站共用同一套白名单 dialer，杜绝任何绕过。
+	egressDialer, err := control.NewEgressDialer(cfg.Safety.EgressAllowlist)
+	if err != nil {
+		log.Fatalf("初始化出站白名单失败: %v", err)
+	}
+	publisher, err := api.NewPublisher(cfg.MQTT, egressDialer)
+	if err != nil {
+		log.Fatalf("初始化事件发布器失败: %v", err)
+	}
+	hub, err := api.NewHub(cfg, publisher)
+	if err != nil {
+		log.Fatalf("初始化设备中枢失败: %v", err)
+	}
+	auth, err := api.NewAuthenticator(cfg.Auth)
+	if err != nil {
+		log.Fatalf("初始化鉴权失败: %v", err)
+	}
+	if auth.FirstRun() {
+		log.Printf("首次启动：请通过 POST /api/v1/setup 设置管理员令牌后再使用业务接口")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hub.Start(ctx)
+
+	server := &http.Server{
+		Addr:              cfg.Server.Listen,
+		Handler:           api.NewServer(hub, auth, webDir).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutMS) * time.Millisecond,
+		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMS) * time.Millisecond,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serverErrors := make(chan error, 1)
+	go func() {
+		serverErrors <- server.ListenAndServe()
+	}()
+	log.Printf("camera-hub 已启动，监听 %s，Web UI 静态目录 %s", cfg.Server.Listen, webDir)
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	select {
+	case <-signals:
+		log.Printf("收到退出信号，进入安全默认态")
+	case err := <-serverErrors:
+		if err != nil && err != http.ErrServerClosed {
+			log.Printf("HTTP 服务异常退出: %v", err)
+		}
+	}
+
+	// 退出时先取消后台任务并一键安全停，确保不残留转动或拾音。
+	cancel()
+	hub.SafetyStop()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("关闭 HTTP 服务失败: %v", err)
+	}
+	if err := hub.Close(); err != nil {
+		log.Printf("释放资源失败: %v", err)
+	}
+	fmt.Println("camera-hub 已安全退出")
+}
