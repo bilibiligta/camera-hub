@@ -23,6 +23,9 @@ type Server struct {
 	staticDir string
 	// xiaomiPTZ 是小米云台代理；执行器只在人工会话下动作，复用与 PTZController 相同的安全约束。
 	xiaomiPTZ *XiaomiPTZProxy
+	// embedTokens 管理外部自动化（HA 等）使用的专用嵌入令牌。
+	// 管理接口走管理员会话鉴权，受限接口走令牌自身鉴权，二者互不混用。
+	embedTokens *EmbedTokenManager
 	// gb28181 是可选的国标平台服务；默认 nil 时相关接口返回 404。
 	gb28181 GB28181Service
 }
@@ -35,6 +38,12 @@ func NewServer(hub *Hub, auth *Authenticator, staticDir string) *Server {
 		staticDir: staticDir,
 		xiaomiPTZ: NewXiaomiPTZProxy(hub.go2rtc, hub.Safety(), hub.config.Safety),
 	}
+}
+
+// SetEmbedTokens 注入嵌入令牌管理器。由 main 在加载配置后调用；
+// 未注入时所有 /api/v1/embed/** 接口返回 503，绝不降级为"无鉴权放行"。
+func (s *Server) SetEmbedTokens(manager *EmbedTokenManager) {
+	s.embedTokens = manager
 }
 
 // Handler 返回路由处理器。
@@ -72,6 +81,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/gb28181/devices", s.authRequired(s.handleGB28181Devices))
 	mux.HandleFunc("/api/v1/gb28181/status", s.authRequired(s.handleGB28181Status))
 	mux.HandleFunc("/api/v1/gb28181/channels/", s.authRequired(s.handleGB28181Play))
+	// 嵌入令牌接口：/api/v1/embed/** 一律不使用 authRequired 全局包装。
+	// 管理接口内部自行 requireAdmin（真人会话），受限接口内部自行校验 Bearer 令牌 + IP + feature + 设备范围。
+	mux.HandleFunc("/api/v1/embed/tokens", s.authRequired(s.handleEmbedTokens))
+	mux.HandleFunc("/api/v1/embed/tokens/", s.authRequired(s.handleEmbedTokenDelete))
+	mux.HandleFunc("/api/v1/embed/devices", s.handleEmbedDevices)
+	mux.HandleFunc("/api/v1/embed/devices/", s.handleEmbedDevice)
+	mux.HandleFunc("/api/v1/embed/events", s.handleEmbedEvents)
 	mux.HandleFunc("/api/v1/", s.authRequired(s.handleNotFound))
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
