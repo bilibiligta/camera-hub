@@ -1,0 +1,12 @@
+# 运行期本地数据：含设备凭据与账号摘要，绝不入库、不上传云端。
+devices.json
+devices.json.tmp
+settings.json
+settings.json.tmp
+auth_users.json
+auth_users.json.tmp
+
+# 部署者填写的真实配置（含环境变量引用）与录像文件。
+config.yaml
+recordings/
+*.mp4
