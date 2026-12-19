@@ -1,0 +1,381 @@
+package model
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config 是平台配置。所有凭据字段只允许通过 ${ENV_VAR} 从环境变量注入。
+type Config struct {
+	Server ServerConfig
+	Go2RTC Go2RTCConfig
+	Devices []DeviceConfig
+	Record RecordConfig
+	Transcode TranscodeConfig
+	MQTT MQTTConfig
+	Auth AuthConfig
+	Safety SafetyConfig
+}
+
+// TranscodeConfig 控制 H.265 -> H.264 转码路数。
+// J3455 硬转码能力有限，默认最多 1 路，超出路数的流回退为不转码。
+type TranscodeConfig struct {
+	Enabled       bool
+	MaxConcurrent int
+	TargetCodec   string
+}
+
+// ServerConfig 只监听配置指定的地址；config.example.yaml 使用占位符，部署时改为内网地址。
+type ServerConfig struct {
+	Listen         string
+	ReadTimeoutMS  int
+	WriteTimeoutMS int
+}
+
+// Go2RTCConfig 指向本地 go2rtc 实例的 REST API，用于动态增删流。
+type Go2RTCConfig struct {
+	Enabled bool
+	APIURL  string
+}
+
+// DeviceConfig 是单个设备的配置；协议专有字段按 protocol 取用。
+type DeviceConfig struct {
+	ID           string
+	Name         string
+	Protocol     Protocol
+	Enabled      bool
+	StreamURL    string
+	SubStreamURL string
+
+	// RTSP 原始源（由 go2rtc 消费，平台不实现 RTSP/RTP 协议栈）。
+	RTSPURL string
+
+	// ONVIF 专有字段。
+	ONVIFEndpoint string
+	ONVIFProfile  string
+	Username      string
+	Password      string
+
+	// GB28181 专有字段：外部媒体服务器（如 ZLMediaKit）REST 适配器。
+	// 设备编号与密码均为占位符，密码只从环境变量注入，不硬编码。
+	GB28181Channel      string
+	GB28181DeviceID     string
+	GB28181Password     string
+	MediaServerURL      string
+	MediaServerPlayPath string
+
+	// 小米专有字段：仅保存设备本地标识，账号由用户本地填入，平台不硬编码。
+	XiaomiDeviceID string
+	XiaomiModel    string
+
+	// 小米原生 H.265 需转 H.264；是否为本设备启用转码由配置决定。
+	TranscodeH264 bool
+
+	// 每设备独立录像保留策略（优先级高于全局 Record 配置）。
+	RetentionDays int
+	MaxBytes      int64
+
+	Capabilities Capabilities
+}
+
+// RecordConfig 控制本地录像。Audio 默认 false，且开启需管理员会话（见 control/session.go）。
+type RecordConfig struct {
+	Dir                 string
+	Days                int
+	MaxGB               int
+	SegmentSeconds      int
+	Audio               bool
+	MotionRecordSeconds int
+}
+
+// MQTTConfig 仅用于本地 MQTT  brokers；凭据从环境变量注入。
+type MQTTConfig struct {
+	Enabled   bool
+	BrokerURL string
+	ClientID  string
+	Username  string
+	Password  string
+}
+
+// AuthConfig 管理管理员令牌。Token 为空时进入首次启动设置流程，拒绝一切业务接口。
+type AuthConfig struct {
+	Token     string
+	TokenFile string
+}
+
+// SafetyConfig 是安全策略。所有默认值偏向安全，且运行期"一键安全停"优先级最高。
+type SafetyConfig struct {
+	PTZMaxDurationMS int
+	PTZCooldownMS    int
+	PTZMinX          float64
+	PTZMaxX          float64
+	PTZMinY          float64
+	PTZMaxY          float64
+	TalkMaxDurationMS int
+
+	// EgressAllowlist 是出站白名单（IP 或 CIDR）。默认仅允许环回与 RFC1918 私网。
+	EgressAllowlist []string
+}
+
+// PTZMaxDuration 返回云台单次动作硬上限。
+func (c SafetyConfig) PTZMaxDuration() time.Duration {
+	if c.PTZMaxDurationMS <= 0 {
+		return 2 * time.Second
+	}
+	return time.Duration(c.PTZMaxDurationMS) * time.Millisecond
+}
+
+// PTZCooldown 返回连续云台指令冷却间隔。
+func (c SafetyConfig) PTZCooldown() time.Duration {
+	if c.PTZCooldownMS <= 0 {
+		return time.Second
+	}
+	return time.Duration(c.PTZCooldownMS) * time.Millisecond
+}
+
+// TalkMaxDuration 返回对讲 push-to-talk 会话硬上限。
+func (c SafetyConfig) TalkMaxDuration() time.Duration {
+	if c.TalkMaxDurationMS <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.TalkMaxDurationMS) * time.Millisecond
+}
+
+// DefaultConfig 返回安全默认值。默认不启用任何执行器、不录制音频、不出站。
+func DefaultConfig() *Config {
+	return &Config{
+		Server: ServerConfig{Listen: "127.0.0.1:8080", ReadTimeoutMS: 10000, WriteTimeoutMS: 10000},
+		Go2RTC: Go2RTCConfig{Enabled: true},
+		Record: RecordConfig{Dir: "recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
+		Transcode: TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
+		Safety: SafetyConfig{
+			PTZMaxDurationMS: 2000,
+			PTZCooldownMS:    1000,
+			PTZMinX:          -1,
+			PTZMaxX:          1,
+			PTZMinY:          -1,
+			PTZMaxY:          1,
+			TalkMaxDurationMS: 30000,
+		},
+	}
+}
+
+// LoadConfig 读取并解析配置文件。
+func LoadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取配置失败: %w", err)
+	}
+	root, err := parseYAML(data)
+	if err != nil {
+		return nil, fmt.Errorf("解析配置失败: %w", err)
+	}
+	cfg := DefaultConfig()
+
+	if section := getMap(root, "server"); section != nil {
+		cfg.Server.Listen = getString(section, "listen", cfg.Server.Listen)
+		cfg.Server.ReadTimeoutMS = getInt(section, "read_timeout_ms", cfg.Server.ReadTimeoutMS)
+		cfg.Server.WriteTimeoutMS = getInt(section, "write_timeout_ms", cfg.Server.WriteTimeoutMS)
+	}
+	if section := getMap(root, "go2rtc"); section != nil {
+		cfg.Go2RTC.Enabled = getBool(section, "enabled", cfg.Go2RTC.Enabled)
+		cfg.Go2RTC.APIURL = getString(section, "api_url", cfg.Go2RTC.APIURL)
+	}
+	if section := getMap(root, "record"); section != nil {
+		cfg.Record.Dir = getString(section, "dir", cfg.Record.Dir)
+		cfg.Record.Days = getInt(section, "days", cfg.Record.Days)
+		cfg.Record.MaxGB = getInt(section, "max_gb", cfg.Record.MaxGB)
+		cfg.Record.SegmentSeconds = getInt(section, "segment_seconds", cfg.Record.SegmentSeconds)
+		cfg.Record.Audio = getBool(section, "audio", cfg.Record.Audio)
+		cfg.Record.MotionRecordSeconds = getInt(section, "motion_record_seconds", cfg.Record.MotionRecordSeconds)
+	}
+	// record.dir 支持 ${CAMERA_HUB_RECORD_PATH} 环境变量（部署层挂载 NAS 后的本地路径）。
+	// 环境变量未设置时 ExpandEnv 会得到空串；未替换的示例占位符也要回退，保证开箱可用。
+	if cfg.Record.Dir == "" || strings.HasPrefix(cfg.Record.Dir, "<") {
+		cfg.Record.Dir = "recordings"
+	}
+	if section := getMap(root, "transcode"); section != nil {
+		cfg.Transcode.Enabled = getBool(section, "enabled", cfg.Transcode.Enabled)
+		cfg.Transcode.MaxConcurrent = getInt(section, "max_concurrent", cfg.Transcode.MaxConcurrent)
+		cfg.Transcode.TargetCodec = getString(section, "target_codec", cfg.Transcode.TargetCodec)
+	}
+	if cfg.Transcode.MaxConcurrent < 1 {
+		cfg.Transcode.MaxConcurrent = 1
+	}
+	if cfg.Transcode.MaxConcurrent > 2 {
+		cfg.Transcode.MaxConcurrent = 2 // J3455 硬转码能力上限
+	}
+	if section := getMap(root, "mqtt"); section != nil {
+		cfg.MQTT.Enabled = getBool(section, "enabled", cfg.MQTT.Enabled)
+		cfg.MQTT.BrokerURL = getString(section, "broker_url", cfg.MQTT.BrokerURL)
+		cfg.MQTT.ClientID = getString(section, "client_id", cfg.MQTT.ClientID)
+		cfg.MQTT.Username = getString(section, "username", cfg.MQTT.Username)
+		cfg.MQTT.Password = getString(section, "password", cfg.MQTT.Password)
+	}
+	if section := getMap(root, "auth"); section != nil {
+		cfg.Auth.Token = getString(section, "token", cfg.Auth.Token)
+		cfg.Auth.TokenFile = getString(section, "token_file", cfg.Auth.TokenFile)
+	}
+	if section := getMap(root, "safety"); section != nil {
+		cfg.Safety.PTZMaxDurationMS = getInt(section, "ptz_max_duration_ms", cfg.Safety.PTZMaxDurationMS)
+		cfg.Safety.PTZCooldownMS = getInt(section, "ptz_cooldown_ms", cfg.Safety.PTZCooldownMS)
+		cfg.Safety.PTZMinX = getFloat(section, "ptz_min_x", cfg.Safety.PTZMinX)
+		cfg.Safety.PTZMaxX = getFloat(section, "ptz_max_x", cfg.Safety.PTZMaxX)
+		cfg.Safety.PTZMinY = getFloat(section, "ptz_min_y", cfg.Safety.PTZMinY)
+		cfg.Safety.PTZMaxY = getFloat(section, "ptz_max_y", cfg.Safety.PTZMaxY)
+		cfg.Safety.TalkMaxDurationMS = getInt(section, "talk_max_duration_ms", cfg.Safety.TalkMaxDurationMS)
+		cfg.Safety.EgressAllowlist = getStringList(section, "egress_allowlist")
+	}
+	// 硬上限：配置文件不得把单次动作放宽到 2 秒以上。
+	if cfg.Safety.PTZMaxDurationMS <= 0 || cfg.Safety.PTZMaxDurationMS > 2000 {
+		cfg.Safety.PTZMaxDurationMS = 2000
+	}
+	for _, raw := range getList(root, "devices") {
+		section, ok := raw.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("配置项 devices 的元素必须是映射")
+		}
+		device := DeviceConfig{
+			ID:             getString(section, "id", ""),
+			Name:           getString(section, "name", ""),
+			Protocol:       Protocol(getString(section, "protocol", "")),
+			Enabled:        getBool(section, "enabled", false),
+			StreamURL:      getString(section, "stream_url", ""),
+			SubStreamURL:   getString(section, "sub_stream_url", ""),
+			RTSPURL:        getString(section, "rtsp_url", ""),
+			ONVIFEndpoint:  getString(section, "onvif_endpoint", ""),
+			ONVIFProfile:   getString(section, "onvif_profile", ""),
+			Username:       getString(section, "username", ""),
+			Password:       getString(section, "password", ""),
+			GB28181Channel:      getString(section, "gb28181_channel", ""),
+			GB28181DeviceID:     getString(section, "gb28181_device_id", ""),
+			GB28181Password:     getString(section, "gb28181_password", ""),
+			MediaServerURL:      getString(section, "media_server_url", ""),
+			MediaServerPlayPath: getString(section, "media_server_play_path", "/api/play"),
+			XiaomiDeviceID: getString(section, "xiaomi_device_id", ""),
+			XiaomiModel:    getString(section, "xiaomi_model", ""),
+			TranscodeH264:  getBool(section, "transcode_h264", false),
+			RetentionDays:  getInt(section, "retention_days", cfg.Record.Days),
+			MaxBytes:       int64(getInt(section, "max_bytes_mb", cfg.Record.MaxGB*1024)) * 1024 * 1024,
+		}
+		if caps := getMap(section, "capabilities"); caps != nil {
+			device.Capabilities = Capabilities{
+				PTZ:    getBool(caps, "ptz", false),
+				Audio:  getBool(caps, "audio", false),
+				Talk:   getBool(caps, "talk", false),
+				Record: getBool(caps, "record", false),
+				Events: getBool(caps, "events", false),
+			}
+		}
+		if device.ID == "" || !device.Protocol.Valid() {
+			return nil, fmt.Errorf("设备配置项缺少合法 id 或 protocol")
+		}
+		cfg.Devices = append(cfg.Devices, device)
+	}
+	return cfg, nil
+}
+
+func getString(m map[string]interface{}, key, def string) string {
+	if m == nil {
+		return def
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return def
+	}
+	s, ok := v.(string)
+	if !ok {
+		return def
+	}
+	return os.ExpandEnv(s)
+}
+
+func getBool(m map[string]interface{}, key string, def bool) bool {
+	if m == nil {
+		return def
+	}
+	switch v := m[key].(type) {
+	case bool:
+		return v
+	case string:
+		s := os.ExpandEnv(v)
+		if s == "" {
+			return def
+		}
+		b, err := strconv.ParseBool(s)
+		if err == nil {
+			return b
+		}
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	}
+	return def
+}
+
+func getInt(m map[string]interface{}, key string, def int) int {
+	if m == nil {
+		return def
+	}
+	switch v := m[key].(type) {
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case string:
+		s := os.ExpandEnv(v)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return int(i)
+		}
+	}
+	return def
+}
+
+func getFloat(m map[string]interface{}, key string, def float64) float64 {
+	if m == nil {
+		return def
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case int64:
+		return float64(v)
+	case string:
+		s := os.ExpandEnv(v)
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return f
+		}
+	}
+	return def
+}
+
+func getMap(m map[string]interface{}, key string) map[string]interface{} {
+	if m == nil {
+		return nil
+	}
+	mapValue, _ := m[key].(map[string]interface{})
+	return mapValue
+}
+
+func getList(m map[string]interface{}, key string) []interface{} {
+	if m == nil {
+		return nil
+	}
+	listValue, _ := m[key].([]interface{})
+	return listValue
+}
+
+func getStringList(m map[string]interface{}, key string) []string {
+	values := getList(m, key)
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if s, ok := value.(string); ok {
+			out = append(out, os.ExpandEnv(s))
+		}
+	}
+	return out
+}
