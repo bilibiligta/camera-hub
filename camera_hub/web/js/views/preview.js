@@ -15,6 +15,7 @@
   var ptzCooldownUntil = 0;
   var ptzTickTimer = null;
   var ptzGlobalBound = false;
+  var playerGlobalBound = false;
 
   var DIRECTIONS = {
     up: { cmd: 'up', label: '向上', icon: 'up' },
@@ -41,14 +42,19 @@
     var talking = s.talkActiveDeviceId === d.ID;
     var streamURL = s.streamProfile === 'sub' ? d.SubStreamURL : d.StreamURL;
 
+    // 真实流不可用时显示明确原因；可用时挂载 WebRTC 播放器（见 mount）。
+    var streamUsable = !!(d.StreamReady || streamURL);
+    var stage = streamUsable
+      ? '<div class="player-stage" id="player-stage"></div>'
+      : '<div class="player-placeholder">' + CH.icon('camera') +
+          '<strong>暂无可用视频流</strong>' +
+          '<p>' + u.esc(d.StreamError || '流尚未注册成功，请检查设备地址与 go2rtc 连接后重试。') + '</p>' +
+        '</div>';
+
     var player =
       '<section class="card" style="overflow:hidden">' +
         '<div class="player-shell">' +
-          '<div class="player-placeholder">' + CH.icon('camera') +
-            '<strong>WebRTC 播放器占位</strong>' +
-            '<p>对接 go2rtc 的 WebRTC 播放组件在此挂载。未连接后端或 go2rtc 时显示占位画面，不会向外部服务器发起请求。</p>' +
-            '<code class="mono" style="color:#b7bcbd">' + u.esc(streamURL) + '</code>' +
-          '</div>' +
+          stage +
           '<div class="player-hud">' +
             '<span class="badge">' + u.esc(d.Name) + '</span>' +
             '<span class="badge">' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</span>' +
@@ -362,6 +368,33 @@
   /* ---------- mount ---------- */
 
   function mount() {
+    // 切换设备/码流或重绘本页时，先释放上一路 WebRTC，避免多路连接占用资源。
+    if (CH.WebRTCPlayer && typeof CH.WebRTCPlayer.dispose === 'function') CH.WebRTCPlayer.dispose();
+
+    // 挂载实时画面播放器（仅当流可用）。
+    var stageEl = document.getElementById('player-stage');
+    if (stageEl && CH.WebRTCPlayer && typeof CH.WebRTCPlayer.attach === 'function') {
+      var selected = device();
+      CH.WebRTCPlayer.attach({
+        container: stageEl,
+        deviceId: selected ? selected.ID : '',
+        onStatus: function (state, detail) {
+          // 仅更新状态条文案；不整页重绘，避免播放器被重建。
+        }
+      });
+    }
+
+    // 离开实时画面页时释放播放器连接（全局一次绑定）。
+    if (!playerGlobalBound) {
+      playerGlobalBound = true;
+      global.addEventListener('hashchange', function () {
+        var hash = (global.location.hash || '').replace(/^#\/?/, '').split('?')[0];
+        if (hash !== 'preview' && CH.WebRTCPlayer && typeof CH.WebRTCPlayer.dispose === 'function') {
+          CH.WebRTCPlayer.dispose();
+        }
+      });
+    }
+
     CH.ui.bindDevicePicker(function () { CH.router.render(); });
 
     document.querySelectorAll('#stream-switch button').forEach(function (btn) {
