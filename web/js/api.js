@@ -38,6 +38,7 @@
     recordStorage: PREFIX + '/record/storage',
     record: function (id) { return PREFIX + '/record/' + encodeURIComponent(id); },
     events: PREFIX + '/events',
+    eventList: PREFIX + '/events/list',
     eventRules: PREFIX + '/events/rules',
     settings: PREFIX + '/settings',
     safety: PREFIX + '/safety',
@@ -276,7 +277,8 @@
       session: session,
 
       loadDevices: function () { return read(ENDPOINTS.devices); },
-      loadEvents: function () { return read(ENDPOINTS.events); },
+      /* 事件历史快照：普通 JSON 接口，页面初始化用；/events 是 SSE 长连接，不可用于一次性加载 */
+      loadEvents: function () { return read(ENDPOINTS.eventList); },
       loadSettings: function () { return read(ENDPOINTS.settings); },
       loadRecordings: function () { return read(ENDPOINTS.recordings); },
       loadStorage: function () { return read(ENDPOINTS.recordStorage); },
