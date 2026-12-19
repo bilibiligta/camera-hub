@@ -71,7 +71,7 @@
           '<tbody>' + policyRows + '</tbody>' +
         '</table></div>' +
         '<div class="card-foot">' +
-          (stopped ? '安全停已生效：所有设备录像策略暂停，配置仍可查看。'
+          (stopped ? '执行器已停用：所有设备录像策略暂停，配置仍可查看。'
             : isAdmin ? '修改后自动保存；超限按设备独立上限循环覆盖，不会挤占其他设备配额。'
             : '仅查看：策略修改需管理员解锁。') +
         '</div>' +
@@ -83,7 +83,7 @@
           (stopped || !s.settings.recordEnabled ? '<span class="badge badge-warn">已关闭</span>' : '<span class="badge badge-ok">运行中</span>') +
         '</div>' +
         '<div class="mt-3">' + u.switchHTML('record-master', '允许录像',
-          s.settings.recordEnabled && !stopped, '管理员操作 · 安全停优先', stopped || !isAdmin) + '</div>' +
+          s.settings.recordEnabled && !stopped, '管理员操作 · 停用优先', stopped || !isAdmin) + '</div>' +
         '<div class="mt-3">' + u.noteBox(
           '默认不录制音频。对讲音频与画面分开管理，开启音频录制需单独授权与显著提示；当前状态：<strong>不录制音频</strong>。',
           'warn', 'micOff') + '</div>' +
@@ -97,14 +97,14 @@
         '<div class="progress' + usageClass(totalPct) + '"><span style="width:' + Math.min(totalPct, 100) + '%"></span></div>' +
         '<div class="storage-bar-labels"><span>合计已用 ' + totalPct + '%</span><span>' + s.recordPolicies.length + ' 台设备独立配额</span></div>' +
         '<dl class="key-value mt-3">' +
-          '<dt>存储路径</dt><dd>&lt;RECORDING_PATH&gt;</dd>' +
-          '<dt>挂载方式</dt><dd>部署层挂载</dd>' +
+          '<dt>存储路径</dt><dd class="mono">' + u.esc(s.settings.recordingPath) + '</dd>' +
+          '<dt>挂载方式</dt><dd>部署层挂载本地目录</dd>' +
           '<dt>后端汇总</dt><dd>' + s.storage.usedGB + ' GB / ' + s.storage.quotaGB + ' GB</dd>' +
           '<dt>音频留存</dt><dd>默认关闭</dd>' +
         '</dl>' +
         '<div class="mt-3">' + u.noteBox(
-          '<strong>&lt;RECORDING_PATH&gt;</strong> 是可配置本地路径占位符，由部署层把局域网 NAS 挂载为本地目录后填入；' +
-          '界面不保存 NAS 地址、账号或口令，录像数据不上传云端。', 'info', 'storage') + '</div>' +
+          '存储路径可在 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a> 修改；' +
+          '由部署层把局域网 NAS 挂载为本地目录后填写本地路径，界面不保存 NAS 地址、账号或口令，录像数据不上传云端。', 'info', 'storage') + '</div>' +
         '<div class="mt-3">' + u.noteBox(
           '每台设备按自己的保留天数与容量上限循环覆盖；删除需显式确认。', 'warn') + '</div>' +
       '</section>';
@@ -147,7 +147,7 @@
     }).join('');
 
     return u.pageHead('录像管理',
-      '每台设备独立策略；存储路径为本地挂载占位符，数据不上传云端。') +
+      '每台设备独立策略；存储路径为本地挂载目录，数据不上传云端。') +
       '<div class="grid" style="grid-template-columns:minmax(0,1fr) 300px;align-items:start" id="record-grid">' +
         '<div>' + policyCard +
           '<div class="section-title">录像计划</div>' + planCard +
