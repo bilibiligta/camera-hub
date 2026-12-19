@@ -15,10 +15,10 @@ import (
 
 // Reminder 是一条提醒。它只面向人，不含任何执行器命令。
 type Reminder struct {
-	DeviceID  string        `json:"device_id"`
+	DeviceID  string          `json:"device_id"`
 	Type      model.EventType `json:"type"`
-	Text      string        `json:"text"`
-	Timestamp time.Time     `json:"timestamp"`
+	Text      string          `json:"text"`
+	Timestamp time.Time       `json:"timestamp"`
 }
 
 // ReminderSink 是提醒输出接口（可由 Web UI 推送、MQTT 或本地日志实现）。
@@ -64,7 +64,9 @@ func (r *EventRouter) Route(ctx context.Context, event model.Event) error {
 	r.mu.Unlock()
 
 	text := reminderText(event.Type)
-	if event.Type.IsReminderOnly() {
+	// 婴儿哭声使用专用文案；其他"仅提醒"事件（如国标告警）保留各自文案，
+	// 一律不得触发执行器，只通知人工查看。
+	if event.Type == model.EventBabyCry {
 		text = BabyCryReminderText()
 	}
 	return r.sink.Notify(ctx, Reminder{
@@ -91,6 +93,8 @@ func reminderText(eventType model.EventType) string {
 		return "检测到逗留，请人工查看确认。"
 	case model.EventBabyCry:
 		return BabyCryReminderText()
+	case model.EventGB28181Alarm:
+		return "国标设备上报告警，请人工查看确认。"
 	default:
 		return "检测到事件，请人工查看确认。"
 	}
