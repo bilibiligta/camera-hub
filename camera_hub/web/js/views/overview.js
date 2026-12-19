@@ -1,4 +1,4 @@
-/* 总览：家人第一眼看到的内容 + 安全停入口 */
+/* 总览：家人第一眼看到的内容 + 执行器状态提示（无顶栏全局停用按钮） */
 (function (global) {
   'use strict';
 
@@ -17,26 +17,22 @@
       '<div class="stat-grid">' +
         statTile('camera', '在线设备', online + ' <small>/ ' + s.devices.length + ' 台</small>', '四类协议统一接入') +
         statTile('bell', '近 24 小时事件', String(todayEvents) + ' <small>条</small>', '仅提醒，需人工确认') +
-        statTile('shield', '当前安全态', safetyStopped ? '已停用' : '控制可用', safetyStopped ? '云台 / 对讲 / 录像已停' : '可在设置中逐项关闭') +
+        statTile('shield', '执行器状态', safetyStopped ? '已停用' : '人工可控', safetyStopped ? '可在设置页恢复' : '云台按住才动 · 对讲按压发声') +
         statTile('storage', '录像占用', storagePct + '<small>%</small>', s.storage.usedGB + ' GB / ' + s.storage.quotaGB + ' GB') +
       '</div>';
 
     var safetyCard =
       '<section class="card card-pad">' +
         '<div class="row-between">' +
-          '<div><h2 style="margin:0;font-size:16px">一键安全停</h2>' +
-          '<p class="muted small" style="margin:4px 0 0">遇到异常时，任何人都能在这里立即停用控制。</p></div>' +
-          (safetyStopped ? '<span class="badge badge-danger badge-dot">已停用</span>' : '<span class="badge badge-ok">控制可用</span>') +
+          '<div><h2 style="margin:0;font-size:16px">执行器使用说明</h2>' +
+          '<p class="muted small" style="margin:4px 0 0">云台按住才动、松开即停；对讲按住说话、松开结束。</p></div>' +
+          (safetyStopped ? '<span class="badge badge-danger badge-dot">已停用</span>' : '<span class="badge badge-ok">人工可控</span>') +
         '</div>' +
-        '<button class="button button-danger button-lg mt-4" id="overview-stop" type="button" style="width:100%">' +
-          CH.icon('stop') + (safetyStopped ? '当前已安全停（再次确认可查看说明）' : '立即停用云台 / 对讲 / 录像') +
-        '</button>' +
-        '<button class="button mt-2" id="overview-restore" type="button" style="width:100%">' +
-          CH.icon('lock') + '恢复安全默认（管理员）' +
-        '</button>' +
         '<div class="mt-3">' + u.noteBox(
-          '<strong>平台不是唯一访问路径：</strong>停用只影响本平台的云台、对讲和录像，' +
-          '摄像头厂商客户端与本地 RTSP 仍可正常使用。', 'warn') + '</div>' +
+          '算法事件<strong>只会提醒</strong>，不会自动转动云台或发起对讲。' +
+          '如需停用全部执行器，请到 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a>（管理员）。', 'info', 'shield') + '</div>' +
+        '<div class="mt-3">' + u.noteBox(
+          '<strong>平台不是唯一访问路径：</strong>厂商客户端与本地 RTSP 始终可正常使用，平台停用不影响摄像头本体。', 'warn') + '</div>' +
       '</section>';
 
     var babyCard =
@@ -70,7 +66,7 @@
       '</div>';
 
     return u.pageHead('家里的事，一眼看清',
-      '常用设备与提醒都在这里；异常时右上角「一键安全停」随时可用。',
+      '常用设备与提醒都在这里；云台按住才动、松开即停，算法只提醒不动作。',
       '<a class="button" href="#/devices">' + CH.icon('grid') + '管理设备</a>' +
       '<a class="button button-primary" href="#/preview">' + CH.icon('play') + '看实时画面</a>') + layout;
   }
@@ -88,8 +84,6 @@
   }
 
   function mount() {
-    document.getElementById('overview-stop').addEventListener('click', CH.safety.stop);
-    document.getElementById('overview-restore').addEventListener('click', CH.safety.restore);
     var grid = document.getElementById('overview-grid');
     if (grid && window.innerWidth < 1100) grid.style.gridTemplateColumns = '1fr';
   }
