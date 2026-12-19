@@ -32,8 +32,8 @@ type TalkController struct {
 	config   model.SafetyConfig
 	control  *ControlLock
 
-	mu      sync.Mutex
-	active  map[string]*talkState
+	mu     sync.Mutex
+	active map[string]*talkState
 }
 
 // NewTalkController 构造对讲控制器。
