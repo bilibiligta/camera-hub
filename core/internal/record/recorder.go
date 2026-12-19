@@ -37,9 +37,9 @@ type Recorder struct {
 	safety   *control.SafetyState
 	config   model.RecordConfig
 
-	mu      sync.Mutex
-	active  map[string]*recording
-	plans   map[string]model.RecordingPlan
+	mu     sync.Mutex
+	active map[string]*recording
+	plans  map[string]model.RecordingPlan
 }
 
 // NewRecorder 构造录像管理器。
