@@ -21,6 +21,10 @@ go2rtc:
 # 本地持久化文件（相对工作目录；HAOS 加载项建议置于 /data 下）。
 devices_file: "devices.json"
 settings_file: "settings.json"
+# 嵌入令牌文件：只存 sha256+盐摘要，绝不存明文；权限 0600、父目录 0700。
+# 供 Home Assistant 等外部自动化通过 POST /api/v1/embed/tokens 签发专用令牌后使用，
+# 令牌绑定 features / ip_allowlist / device_ids。命令行 -embed-token-file 优先。
+embed_token_file: "/data/camera-hub/embed_tokens.json"
 
 record:
   # 录像根路径必须是本地目录；若存到 NAS，由部署层（Docker volume / HAOS 挂载 / fstab）
