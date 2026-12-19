@@ -23,13 +23,13 @@ import (
 // 登录失败锁定与哑哈希防枚举。零第三方依赖，仅用 Go 标准库 crypto 系列。
 
 const (
-	defaultPBKDF2Iterations = 100000          // 密码派生迭代次数（安全下限）
-	minPasswordLength       = 12              // 密码最小长度（安全评审 AUTH-01）
-	minUsernameLength       = 3               // 用户名最小长度
+	defaultPBKDF2Iterations = 100000           // 密码派生迭代次数（安全下限）
+	minPasswordLength       = 12               // 密码最小长度（安全评审 AUTH-01）
+	minUsernameLength       = 3                // 用户名最小长度
 	sessionIdleTimeout      = 30 * time.Minute // 会话空闲超时
-	sessionAbsoluteTTL      = 24 * time.Hour  // 会话绝对超时
-	maxFailedAttempts       = 5               // 连续失败次数上限
-	lockDuration            = 5 * time.Minute // 超限锁定时长
+	sessionAbsoluteTTL      = 24 * time.Hour   // 会话绝对超时
+	maxFailedAttempts       = 5                // 连续失败次数上限
+	lockDuration            = 5 * time.Minute  // 超限锁定时长
 	hashPrefix              = "pbkdf2-sha256"
 )
 
