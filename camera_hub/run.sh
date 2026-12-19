@@ -62,6 +62,11 @@ record:
 YAML
 fi
 
+# 持久化文件绝对路径：通过命令行参数强制覆盖，优先级高于 config.yaml。
+# 这样即使 /data/camera-hub/config.yaml 是旧版本（无持久化路径）也能正确写盘，
+# 避免相对路径在非 root 用户的工作目录下不可写导致首启设置失败。
+PERSIST_ARGS="-user-file ${CONF_DIR}/auth_users.json -devices-file ${CONF_DIR}/devices.json -settings-file ${CONF_DIR}/settings.json"
+
 # ---------------- 非 root 执行 ----------------
 # 新版 base 镜像（3.24）：无 su-exec、无 gosu；setpriv 是 BusyBox 版不支持 --reuid。
 # 可行方案：s6-setuidgid + 用户名 abc（Dockerfile 构建时已创建，UID/GID 1000）。
@@ -100,4 +105,5 @@ if bashio::config.true 'go2rtc_enabled'; then
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
-exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web
+# shellcheck disable=SC2086
+exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web ${PERSIST_ARGS}
