@@ -6,9 +6,9 @@ import "sync"
 // J3455 硬转码能力约 1–2 路，额度用尽后新流回退为不转码（H.265 直出），
 // 避免 CPU 打满导致全部摄像头卡顿。
 type TranscodeLimiter struct {
-	mu     sync.Mutex
-	slots  chan struct{}
-	used   int
+	mu    sync.Mutex
+	slots chan struct{}
+	used  int
 }
 
 // NewTranscodeLimiter 构造转码额度管理器。max <= 0 时视为 1。
