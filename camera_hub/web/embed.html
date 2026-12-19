@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>摄像头中心 · 嵌入卡片</title>
+  <!-- 复用主 UI 的设计令牌与组件样式，保证视觉一致；不修改任何现有样式文件 -->
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/base.css">
+  <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/views.css">
+  <style>
+    /* 仅嵌入页的页面级外框，不覆盖组件样式；颜色全部走设计令牌 */
+    body { padding: 12px; }
+    #embed-root { max-width: 760px; margin: 0 auto; }
+    .embed-fatal { max-width: 760px; margin: 0 auto; padding: 24px; text-align: center; color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <main id="embed-root" aria-label="摄像头嵌入卡片"></main>
+
+  <script src="./js/embed-core.js"></script>
+  <script src="./js/embed.js"></script>
+</body>
+</html>
