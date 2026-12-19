@@ -106,7 +106,9 @@
       opts.body = JSON.stringify(body);
     }
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 5000) : null;
+    // 默认 5 秒；存储统计类接口（NAS 目录遍历）可放宽到 15 秒，由 options.timeoutMs 指定。
+    var timeoutMs = (options && options.timeoutMs) || 5000;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
     if (controller) opts.signal = controller.signal;
 
     return fetch(base + path, opts)
@@ -136,9 +138,9 @@
       .finally(function () { if (timer) clearTimeout(timer); });
   }
 
-  function read(path) {
+  function read(path, options) {
     if (demo) return Promise.resolve(null);
-    return request('GET', path);
+    return request('GET', path, undefined, options);
   }
 
   function write(method, path, body, payload) {
@@ -290,8 +292,9 @@
       loadEvents: function () { return read(ENDPOINTS.eventList); },
       loadSettings: function () { return read(ENDPOINTS.settings); },
       loadRecordings: function () { return read(ENDPOINTS.recordings); },
-      loadStorage: function () { return read(ENDPOINTS.recordStorage); },
-      loadRecordPolicies: function () { return read(ENDPOINTS.recordPolicies); },
+      // 存储统计需遍历录像目录（可能在 NAS 上），放宽到 15 秒
+      loadStorage: function () { return read(ENDPOINTS.recordStorage, { timeoutMs: 15000 }); },
+      loadRecordPolicies: function () { return read(ENDPOINTS.recordPolicies, { timeoutMs: 15000 }); },
       loadSafetyStatus: function () { return read(ENDPOINTS.safetyStatus); },
       loadEventRules: function () { return read(ENDPOINTS.eventRules); },
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
