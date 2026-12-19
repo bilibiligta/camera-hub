@@ -122,6 +122,14 @@
     }
     // 事件列表单独容错：即使事件接口异常也不能拖垮整批加载、误报"后端连接失败"。
     var eventsPromise = api.loadEvents().catch(function () { return []; });
+    // GB28181 状态单独容错：老版本后端无此接口时忽略，不影响主流程。
+    api.loadGbStatus().then(function (gb) {
+      if (gb && typeof gb === 'object') {
+        CH.store.set({ gb28181: Object.assign({ enabled: false, devices: [] }, gb) }, 'change');
+        // GB 卡片在设备页渲染，状态可能晚于主批次返回，需在此补一次重渲染。
+        if (typeof CH.router.currentView === 'function' && CH.router.currentView() === 'devices') CH.router.render();
+      }
+    }).catch(function () { /* 后端未启用国标或老版本无此接口，忽略 */ });
     return Promise.all([
       api.loadDevices(),
       eventsPromise,
