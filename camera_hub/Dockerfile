@@ -19,7 +19,11 @@ RUN set -eux; \
     mkdir -p /opt/camera-hub/bin /data; \
     cp "/bin/camera-hub-${TARGETARCH}" "/opt/camera-hub/bin/camera-hub-${S}"; \
     cp "/bin/go2rtc-${TARGETARCH}" "/opt/camera-hub/bin/go2rtc-${S}"; \
-    chmod +x /opt/camera-hub/bin/camera-hub-${S} /opt/camera-hub/bin/go2rtc-${S}
+    chmod +x /opt/camera-hub/bin/camera-hub-${S} /opt/camera-hub/bin/go2rtc-${S}; \
+    if ! id abc >/dev/null 2>&1; then \
+      addgroup -g 1000 -S abc 2>/dev/null || true; \
+      adduser -u 1000 -G abc -S -D -H abc 2>/dev/null || true; \
+    fi
 
 COPY run.sh /opt/camera-hub/run.sh
 RUN chmod +x /opt/camera-hub/run.sh
