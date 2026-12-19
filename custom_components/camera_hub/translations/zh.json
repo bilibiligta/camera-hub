@@ -1,0 +1,61 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接 Camera Hub",
+        "description": "请先在 camera-hub Web 界面生成嵌入令牌（embed token），再填写地址与令牌。令牌只保存在 Home Assistant 中，前端卡片不会接触。",
+        "data": {
+          "base_url": "Camera Hub 地址（如 http://10.0.0.5:8020）",
+          "token": "嵌入令牌（embed token）",
+          "scan_interval": "扫描间隔（分钟）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "无法连接 camera-hub，请检查地址与端口。",
+      "invalid_auth": "令牌无效或权限不足（403）。",
+      "unknown": "发生未知错误，请查看 Home Assistant 日志。"
+    },
+    "abort": {
+      "already_configured": "该地址已配置。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Camera Hub 选项",
+        "description": "调整轮询间隔，令牌不可在此查看或修改。",
+        "data": {
+          "scan_interval": "扫描间隔（分钟）"
+        }
+      }
+    }
+  },
+  "services": {
+    "ptz": {
+      "name": "云台控制（按压式）",
+      "description": "发送一次短时云台指令，时长上限 2000 毫秒，仅限人工触发。",
+      "fields": {
+        "device_id": {"name": "设备 ID", "description": "camera-hub 中的设备 ID。"},
+        "direction": {"name": "方向", "description": "云台移动方向。"},
+        "duration_ms": {"name": "按压时长（毫秒）", "description": "50-2000 毫秒，超出自动钳制。"}
+      }
+    },
+    "talk": {
+      "name": "对讲（按压式）",
+      "description": "开启或关闭对讲，按住开启、松开关闭，切勿常开。",
+      "fields": {
+        "device_id": {"name": "设备 ID", "description": "camera-hub 中的设备 ID。"},
+        "on": {"name": "开启", "description": "true 开启对讲，false 关闭对讲。"}
+      }
+    },
+    "play_recordings": {
+      "name": "播放录像",
+      "description": "读取录像列表并把待播放地址广播给前端卡片，载荷不含令牌。",
+      "fields": {
+        "device_id": {"name": "设备 ID", "description": "camera-hub 中的设备 ID。"},
+        "recording_id": {"name": "录像 ID", "description": "可选，指定要播放的录像。"}
+      }
+    }
+  }
+}
