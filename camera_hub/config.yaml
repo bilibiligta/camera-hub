@@ -2,7 +2,7 @@
 # 不含任何真实账号/令牌/密码；凭据由用户在加载项配置页填写。
 
 name: "Camera Hub"
-version: "1.0.0"
+version: "1.1.0"
 slug: "camera_hub"
 description: "多协议摄像头统一接入平台（GB28181 / RTSP / ONVIF / 小米）"
 url: "https://github.com/bilibiligta/camera-hub"
@@ -26,6 +26,9 @@ ports:
   "8020/tcp": 8020
   "1984/tcp": 1984
   "8554/tcp": 8554
+  # GB28181 SIP 注册端口（UDP/TCP）；设备填写本服务器信息时使用
+  "5060/tcp": 5060
+  "5060/udp": 5060
 
 # 侧边栏入口（核心在 http_port 提供 Web UI）
 ingress: false
@@ -54,6 +57,14 @@ options:
   record_path: "/data/record"
   recording_path: "/data/recordings"
   log_level: "info"
+  # GB28181 平台端（SIP UAS）：让国标设备直接注册进本程序，默认关闭
+  gb28181_enabled: false
+  gb28181_server_id: "34020000002000000001"
+  gb28181_realm: "3402000000"
+  gb28181_password: ""
+  gb28181_media_transport: "udp"
+  gb28181_port_range: "30000-30050"
+  gb28181_strict_auth: true
 
 schema:
   mqtt_host: "str"
@@ -68,3 +79,10 @@ schema:
   record_path: "str"
   recording_path: "str"
   log_level: "list(trace|debug|info|warning|error)"
+  gb28181_enabled: "bool"
+  gb28181_server_id: "str"
+  gb28181_realm: "str"
+  gb28181_password: "str"
+  gb28181_media_transport: "list(udp|tcp-passive|tcp-active)"
+  gb28181_port_range: "str"
+  gb28181_strict_auth: "bool"
