@@ -120,8 +120,14 @@
       CH.router.render();
       return Promise.resolve();
     }
-    // 事件列表单独容错：即使事件接口异常也不能拖垮整批加载、误报"后端连接失败"。
-    var eventsPromise = api.loadEvents().catch(function () { return []; });
+    // 每个接口独立容错：任一慢接口（如 NAS 录像统计）超时都不拖垮整批、不误报"后端连接失败"。
+    // 记录每个失败项供诊断，但只有核心设备列表失败才视为真正的连接故障。
+    var softFail = function (fn, fallback, label) {
+      return fn().catch(function (err) {
+        console.warn('[camera-hub] 数据加载降级：' + label + ' →', err && err.message ? err.message : err);
+        return fallback;
+      });
+    };
     // GB28181 状态单独容错：老版本后端无此接口时忽略，不影响主流程。
     api.loadGbStatus().then(function (gb) {
       if (gb && typeof gb === 'object') {
@@ -130,16 +136,17 @@
         if (typeof CH.router.currentView === 'function' && CH.router.currentView() === 'devices') CH.router.render();
       }
     }).catch(function () { /* 后端未启用国标或老版本无此接口，忽略 */ });
+    // 设备列表是核心：失败要冒泡到 catch 显示连接故障；其余接口降级为空值。
     return Promise.all([
       api.loadDevices(),
-      eventsPromise,
-      api.loadSettings(),
-      api.loadRecordings(),
-      api.loadStorage(),
-      api.loadRecordPolicies(),
-      api.loadSafetyStatus(),
-      api.loadEventRules(),
-      api.loadAlgorithms()
+      softFail(api.loadEvents, [], '事件列表'),
+      softFail(api.loadSettings, null, '设置'),
+      softFail(api.loadRecordings, [], '录像列表'),
+      softFail(api.loadStorage, null, '存储占用'),
+      softFail(api.loadRecordPolicies, [], '录像策略'),
+      softFail(api.loadSafetyStatus, null, '执行器状态'),
+      softFail(api.loadEventRules, null, '事件规则'),
+      softFail(api.loadAlgorithms, null, '算法配置')
     ]).then(function (res) {
       var devices = res[0], events = res[1], settings = res[2], recordings = res[3],
           storage = res[4], policies = res[5], safety = res[6], rulesResp = res[7], algoResp = res[8];
@@ -232,6 +239,10 @@
         return;
       }
       var message = (err && err.message) || '未知错误';
+      // 设备列表是核心接口，只有它失败才到这里；带上提示便于区分超时/鉴权/连接失败。
+      if (String(message).indexOf('超时') >= 0) {
+        message = '设备列表请求超时（后端 5 秒内未响应）：' + message;
+      }
       CH.store.set({ demoMode: false, backendError: message }, 'change');
       CH.ui.toast('后端连接或鉴权失败：' + message, 'error');
       CH.safety.renderChrome();
