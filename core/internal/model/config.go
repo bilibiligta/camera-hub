@@ -10,15 +10,18 @@ import (
 
 // Config 是平台配置。所有凭据字段只允许通过 ${ENV_VAR} 从环境变量注入。
 type Config struct {
-	Server ServerConfig
-	Go2RTC Go2RTCConfig
-	Devices []DeviceConfig
-	Record RecordConfig
-	Transcode TranscodeConfig
-	MQTT MQTTConfig
-	Auth AuthConfig
-	Safety SafetyConfig
+	Server     ServerConfig
+	Go2RTC     Go2RTCConfig
+	Devices    []DeviceConfig
+	Record     RecordConfig
+	Transcode  TranscodeConfig
+	MQTT       MQTTConfig
+	Auth       AuthConfig
+	Safety     SafetyConfig
 	Algorithms AlgorithmConfig
+	// GB28181 是国标平台侧（SIP UAS）配置。默认关闭，只有显式启用才监听 SIP 端口。
+	// 安全约束：本段仅用于视频接入与点流，不提供任何执行器入口；告警只转提醒。
+	GB28181 GB28181Config
 
 	// DevicesFile 是设备配置的本地持久化文件（仅存 /data 本地，权限 0600）。
 	DevicesFile string
@@ -48,6 +51,105 @@ func NormalizeAlgorithm(cfg AlgorithmConfig) AlgorithmConfig {
 
 // ValidAlgorithmAction 判断事件动作是否合法（仅 notify）。
 func ValidAlgorithmAction(action string) bool { return action == "notify" }
+
+// GB28181Config 是 GB/T 28181 平台侧（SIP UAS）配置。
+// 安全约束：
+//  1. 默认禁用，只有显式启用才会绑定 SIP 端口与 RTP 端口；
+//  2. 密码只能来自 ${ENV_VAR} 占位符或环境变量，绝不写入配置文件/日志；
+//  3. 启用但没有密码时由服务层拒绝启动（fail-closed），不接受匿名注册；
+//  4. 本服务只做视频接入与点流，不驱动云台/对讲/门锁等执行器，告警只转提醒。
+type GB28181Config struct {
+	Enabled            bool
+	SIPListen          string   // SIP UDP 监听地址，默认 ":5060"
+	ServerID           string   // 20 位平台国标编号
+	Realm              string   // SIP Digest 认证域
+	Password           string   // 认证密钥，只允许环境变量注入
+	MediaTransport     string   // udp | tcp-passive | tcp-active
+	PortRange          string   // RTP 端口池 "lo-hi"
+	HeartbeatInterval  string   // 心跳期望间隔（Go duration 字符串）
+	CatalogInterval    string   // 目录刷新间隔（Go duration 字符串）
+	AllowedDeviceIDs   []string // 设备编号白名单，空表示不限制
+	StrictAuth         bool     // 未配置密码时拒绝注册
+	StreamSourceListen string   // 本地 H264 Annex-B over HTTP 源监听，仅允许环回地址
+	AutoPlayOnRegister bool     // 设备目录上线后是否自动点流并注册进 go2rtc
+}
+
+// GB28181EnvPrefix 是国标配置的环境变量前缀。
+// 加载项 /data 下的旧 config.yaml 不会被覆盖，因此这些环境变量必须优先于文件值。
+const GB28181EnvPrefix = "CAMERA_HUB_GB28181_"
+
+// ApplyGB28181Env 让环境变量优先于 config.yaml：环境变量存在即生效。
+// 布尔值解析失败时保留文件值，避免拼写错误把服务意外打开。
+func ApplyGB28181Env(cfg GB28181Config) GB28181Config {
+	for _, item := range []struct {
+		env string
+		dst *string
+	}{
+		{"SIP_LISTEN", &cfg.SIPListen},
+		{"SERVER_ID", &cfg.ServerID},
+		{"REALM", &cfg.Realm},
+		{"PASSWORD", &cfg.Password},
+		{"MEDIA_TRANSPORT", &cfg.MediaTransport},
+		{"PORT_RANGE", &cfg.PortRange},
+		{"STREAM_SOURCE_LISTEN", &cfg.StreamSourceListen},
+	} {
+		if value, ok := os.LookupEnv(GB28181EnvPrefix + item.env); ok {
+			*item.dst = value
+		}
+	}
+	for _, item := range []struct {
+		env string
+		dst *bool
+	}{
+		{"ENABLED", &cfg.Enabled},
+		{"STRICT_AUTH", &cfg.StrictAuth},
+		{"AUTO_PLAY_ON_REGISTER", &cfg.AutoPlayOnRegister},
+	} {
+		if value, ok := os.LookupEnv(GB28181EnvPrefix + item.env); ok {
+			if parsed, err := strconv.ParseBool(strings.TrimSpace(value)); err == nil {
+				*item.dst = parsed
+			}
+		}
+	}
+	return cfg
+}
+
+// NormalizeGB28181 把国标配置归一化到安全默认值。
+// 未显式启用时不做严格校验，避免历史配置中的占位符影响主程序启动。
+func NormalizeGB28181(cfg GB28181Config) GB28181Config {
+	if strings.TrimSpace(cfg.SIPListen) == "" {
+		cfg.SIPListen = ":5060"
+	}
+	if strings.TrimSpace(cfg.ServerID) == "" {
+		cfg.ServerID = "34020000002000000001"
+	}
+	if strings.TrimSpace(cfg.Realm) == "" {
+		cfg.Realm = "3402000000"
+	}
+	if strings.TrimSpace(cfg.MediaTransport) == "" {
+		cfg.MediaTransport = "udp"
+	}
+	if strings.TrimSpace(cfg.PortRange) == "" {
+		cfg.PortRange = "30000-30050"
+	}
+	if strings.TrimSpace(cfg.HeartbeatInterval) == "" {
+		cfg.HeartbeatInterval = "60s"
+	}
+	if strings.TrimSpace(cfg.CatalogInterval) == "" {
+		cfg.CatalogInterval = "30m"
+	}
+	if strings.TrimSpace(cfg.StreamSourceListen) == "" {
+		cfg.StreamSourceListen = "127.0.0.1:19850"
+	}
+	// 示例占位符视为未配置，防止把 "<...>" 当作真实密码或端口范围。
+	if strings.HasPrefix(strings.TrimSpace(cfg.Password), "<") {
+		cfg.Password = ""
+	}
+	if strings.HasPrefix(strings.TrimSpace(cfg.PortRange), "<") {
+		cfg.PortRange = "30000-30050"
+	}
+	return cfg
+}
 
 // TranscodeConfig 控制 H.265 -> H.264 转码路数。
 // J3455 硬转码能力有限，默认最多 1 路，超出路数的流回退为不转码。
@@ -152,12 +254,12 @@ type AuthConfig struct {
 
 // SafetyConfig 是安全策略。所有默认值偏向安全，且运行期"一键安全停"优先级最高。
 type SafetyConfig struct {
-	PTZMaxDurationMS int
-	PTZCooldownMS    int
-	PTZMinX          float64
-	PTZMaxX          float64
-	PTZMinY          float64
-	PTZMaxY          float64
+	PTZMaxDurationMS  int
+	PTZCooldownMS     int
+	PTZMinX           float64
+	PTZMaxX           float64
+	PTZMinY           float64
+	PTZMaxY           float64
 	TalkMaxDurationMS int
 
 	// EgressAllowlist 是出站白名单（IP 或 CIDR）。默认仅允许环回与 RFC1918 私网。
@@ -194,19 +296,32 @@ func DefaultConfig() *Config {
 		Server: ServerConfig{Listen: "127.0.0.1:8080", ReadTimeoutMS: 10000, WriteTimeoutMS: 10000},
 		Go2RTC: Go2RTCConfig{Enabled: true},
 		// 录像默认落在 HA 加载项 /data 挂载点；部署层可挂载 NAS 到该目录。
-		Record:       RecordConfig{Dir: "/data/recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
-		Transcode:    TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
-		Algorithms:   AlgorithmConfig{Enabled: false, Model: "", Confidence: 0.7, Action: "notify"},
+		Record:     RecordConfig{Dir: "/data/recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
+		Transcode:  TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
+		Algorithms: AlgorithmConfig{Enabled: false, Model: "", Confidence: 0.7, Action: "notify"},
+		// 国标平台端默认关闭；密码不设默认值，启用时必须由环境变量注入。
+		GB28181: GB28181Config{
+			Enabled:            false,
+			SIPListen:          ":5060",
+			ServerID:           "34020000002000000001",
+			Realm:              "3402000000",
+			MediaTransport:     "udp",
+			PortRange:          "30000-30050",
+			HeartbeatInterval:  "60s",
+			CatalogInterval:    "30m",
+			StrictAuth:         true,
+			StreamSourceListen: "127.0.0.1:19850",
+		},
 		Auth:         AuthConfig{PBKDF2Iterations: 100000},
 		DevicesFile:  "devices.json",
 		SettingsFile: "settings.json",
 		Safety: SafetyConfig{
-			PTZMaxDurationMS: 2000,
-			PTZCooldownMS:    1000,
-			PTZMinX:          -1,
-			PTZMaxX:          1,
-			PTZMinY:          -1,
-			PTZMaxY:          1,
+			PTZMaxDurationMS:  2000,
+			PTZCooldownMS:     1000,
+			PTZMinX:           -1,
+			PTZMaxX:           1,
+			PTZMinY:           -1,
+			PTZMaxY:           1,
 			TalkMaxDurationMS: 30000,
 		},
 	}
@@ -285,6 +400,25 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Algorithms.Action = getString(section, "action", cfg.Algorithms.Action)
 	}
 	cfg.Algorithms = NormalizeAlgorithm(cfg.Algorithms)
+	// 国标平台端：先读 config.yaml，再让环境变量覆盖（兼容未更新配置文件的老用户）。
+	if section := getMap(root, "gb28181"); section != nil {
+		cfg.GB28181.Enabled = getBool(section, "enabled", cfg.GB28181.Enabled)
+		cfg.GB28181.SIPListen = getString(section, "sip_listen", cfg.GB28181.SIPListen)
+		cfg.GB28181.ServerID = getString(section, "server_id", cfg.GB28181.ServerID)
+		cfg.GB28181.Realm = getString(section, "realm", cfg.GB28181.Realm)
+		cfg.GB28181.Password = getString(section, "password", cfg.GB28181.Password)
+		cfg.GB28181.MediaTransport = getString(section, "media_transport", cfg.GB28181.MediaTransport)
+		cfg.GB28181.PortRange = getString(section, "port_range", cfg.GB28181.PortRange)
+		cfg.GB28181.HeartbeatInterval = getString(section, "heartbeat_interval", cfg.GB28181.HeartbeatInterval)
+		cfg.GB28181.CatalogInterval = getString(section, "catalog_interval", cfg.GB28181.CatalogInterval)
+		cfg.GB28181.AllowedDeviceIDs = getStringList(section, "allowed_device_ids")
+		cfg.GB28181.StrictAuth = getBool(section, "strict_auth", cfg.GB28181.StrictAuth)
+		cfg.GB28181.StreamSourceListen = getString(section, "stream_source_listen", cfg.GB28181.StreamSourceListen)
+		cfg.GB28181.AutoPlayOnRegister = getBool(section, "auto_play_on_register", cfg.GB28181.AutoPlayOnRegister)
+	}
+	cfg.GB28181 = NormalizeGB28181(ApplyGB28181Env(cfg.GB28181))
+	// 注意：这里不做"启用但无密码则报错"的硬失败。国标服务会在启动时自行拒绝并记日志，
+	// 避免一个错误的环境变量导致整个摄像头平台（含 RTSP/ONVIF）不可用。
 	cfg.DevicesFile = getString(root, "devices_file", cfg.DevicesFile)
 	cfg.SettingsFile = getString(root, "settings_file", cfg.SettingsFile)
 	if cfg.DevicesFile == "" || strings.HasPrefix(cfg.DevicesFile, "<") {
@@ -313,27 +447,27 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("配置项 devices 的元素必须是映射")
 		}
 		device := DeviceConfig{
-			ID:             getString(section, "id", ""),
-			Name:           getString(section, "name", ""),
-			Protocol:       Protocol(getString(section, "protocol", "")),
-			Enabled:        getBool(section, "enabled", false),
-			StreamURL:      getString(section, "stream_url", ""),
-			SubStreamURL:   getString(section, "sub_stream_url", ""),
-			RTSPURL:        getString(section, "rtsp_url", ""),
-			ONVIFEndpoint:  getString(section, "onvif_endpoint", ""),
-			ONVIFProfile:   getString(section, "onvif_profile", ""),
-			Username:       getString(section, "username", ""),
-			Password:       getString(section, "password", ""),
+			ID:                  getString(section, "id", ""),
+			Name:                getString(section, "name", ""),
+			Protocol:            Protocol(getString(section, "protocol", "")),
+			Enabled:             getBool(section, "enabled", false),
+			StreamURL:           getString(section, "stream_url", ""),
+			SubStreamURL:        getString(section, "sub_stream_url", ""),
+			RTSPURL:             getString(section, "rtsp_url", ""),
+			ONVIFEndpoint:       getString(section, "onvif_endpoint", ""),
+			ONVIFProfile:        getString(section, "onvif_profile", ""),
+			Username:            getString(section, "username", ""),
+			Password:            getString(section, "password", ""),
 			GB28181Channel:      getString(section, "gb28181_channel", ""),
 			GB28181DeviceID:     getString(section, "gb28181_device_id", ""),
 			GB28181Password:     getString(section, "gb28181_password", ""),
 			MediaServerURL:      getString(section, "media_server_url", ""),
 			MediaServerPlayPath: getString(section, "media_server_play_path", "/api/play"),
-			XiaomiDeviceID: getString(section, "xiaomi_device_id", ""),
-			XiaomiModel:    getString(section, "xiaomi_model", ""),
-			TranscodeH264:  getBool(section, "transcode_h264", false),
-			RetentionDays:  getInt(section, "retention_days", cfg.Record.Days),
-			MaxBytes:       int64(getInt(section, "max_bytes_mb", cfg.Record.MaxGB*1024)) * 1024 * 1024,
+			XiaomiDeviceID:      getString(section, "xiaomi_device_id", ""),
+			XiaomiModel:         getString(section, "xiaomi_model", ""),
+			TranscodeH264:       getBool(section, "transcode_h264", false),
+			RetentionDays:       getInt(section, "retention_days", cfg.Record.Days),
+			MaxBytes:            int64(getInt(section, "max_bytes_mb", cfg.Record.MaxGB*1024)) * 1024 * 1024,
 		}
 		if caps := getMap(section, "capabilities"); caps != nil {
 			device.Capabilities = Capabilities{
