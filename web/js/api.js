@@ -1,16 +1,19 @@
 /* REST 客户端：默认连接真实后端，显式开关才进入离线演示模式
- * 所有地址均为相对路径，源码不含任何真实地址、令牌或凭据。
+ * 所有地址均为相对路径，源码不含任何真实地址、会话标识或凭据。
+ * V2：认证改为用户名/密码（会话标识由后端签发），新增设备 CRUD / 算法配置 / 录像路径。
  */
 (function (global) {
   'use strict';
 
   var PREFIX = '/api/v1';
-  var TOKEN_KEY = 'camera-hub-token';
+  var SESSION_KEY = 'camera-hub-session';
+  var LEGACY_TOKEN_KEY = 'camera-hub-token'; // 仅用于迁移旧会话标识，界面文案已统一为"会话"
   var DEMO_KEY = 'camera-hub-demo';
 
   var ENDPOINTS = {
     setup: PREFIX + '/setup',
     authSession: PREFIX + '/auth/session',
+    authLogout: PREFIX + '/auth/logout',
     devices: PREFIX + '/devices',
     device: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id); },
     stream: function (id, profile) {
@@ -57,9 +60,17 @@
     try { global.localStorage.removeItem(key); } catch (e) { /* 忽略 */ }
   }
 
-  function getToken() { return storageGet(TOKEN_KEY); }
-  function setToken(token) { storageSet(TOKEN_KEY, token || ''); }
-  function clearToken() { storageRemove(TOKEN_KEY); }
+  function getToken() {
+    var value = storageGet(SESSION_KEY);
+    if (!value) {
+      // 兼容旧版本已保存的会话标识：迁移后清除旧键
+      var legacy = storageGet(LEGACY_TOKEN_KEY);
+      if (legacy) { storageSet(SESSION_KEY, legacy); storageRemove(LEGACY_TOKEN_KEY); value = legacy; }
+    }
+    return value;
+  }
+  function setToken(token) { storageSet(SESSION_KEY, token || ''); }
+  function clearToken() { storageRemove(SESSION_KEY); storageRemove(LEGACY_TOKEN_KEY); }
 
   function setBase(value) {
     base = typeof value === 'string' ? value.trim().replace(/\/$/, '') : '';
@@ -131,16 +142,23 @@
     });
   }
 
-  function login(token) {
-    return request('POST', ENDPOINTS.authSession, { token: token }, { skipAuthChallenge: true })
+  /* 登录：用户名 + 密码；会话标识由后端返回，仅保存在本机浏览器 */
+  function login(username, password) {
+    return request('POST', ENDPOINTS.authSession, { username: username, password: password }, { skipAuthChallenge: true })
       .then(function (data) {
-        setToken(token);
+        if (data && data.token) setToken(data.token);
         return data;
       });
   }
 
-  function setup(token) {
-    return request('POST', ENDPOINTS.setup, { token: token }, { skipAuthChallenge: true });
+  /* 首次设置管理员账号：用户名 + 密码（≥12 位） */
+  function setup(username, password) {
+    return request('POST', ENDPOINTS.setup, { username: username, password: password }, { skipAuthChallenge: true });
+  }
+
+  function logout() {
+    var call = write('POST', ENDPOINTS.authLogout, {});
+    return call.then(function (res) { clearToken(); return res; });
   }
 
   function session() {
@@ -156,6 +174,7 @@
   var SAFETY_KEYS = {
     ptzEnabled: 'ptz',
     talkEnabled: 'talk',
+    audioEnabled: 'audio',
     recordEnabled: 'record',
     automationEnabled: 'automation'
   };
@@ -170,7 +189,26 @@
       if (SAFETY_KEYS[key]) {
         calls.push({ key: key, promise: write('POST', ENDPOINTS.safety, { key: SAFETY_KEYS[key], enabled: !!value }) });
       } else if (key === 'algorithmEnabled') {
-        calls.push({ key: key, promise: write('POST', ENDPOINTS.algorithms, { enabled: !!value }) });
+        calls.push({
+          key: key,
+          promise: write('POST', ENDPOINTS.algorithms, {
+            enabled: !!value,
+            model: s.algorithmModel || 'baby-cry-basic',
+            confidence: Number(s.algorithmConfidence) || 0.7,
+            action: 'notify'
+          })
+        });
+      } else if (key === 'recordingPath') {
+        calls.push({
+          key: key,
+          promise: write('POST', ENDPOINTS.settings, {
+            record: {
+              days: s.retentionDays || 14,
+              max_gb: s.storageQuotaGB || 256
+            },
+            recording_path: String(value || '/data/recordings')
+          })
+        });
       } else if (key === 'retentionDays' || key === 'storageQuotaGB') {
         calls.push({
           key: key,
@@ -178,7 +216,8 @@
             record: {
               days: key === 'retentionDays' ? Number(value) : (s.retentionDays || 14),
               max_gb: key === 'storageQuotaGB' ? Number(value) : (s.storageQuotaGB || 256)
-            }
+            },
+            recording_path: s.recordingPath || '/data/recordings'
           })
         });
       } else {
@@ -210,6 +249,16 @@
     return out;
   }
 
+  /* 算法配置：事件动作恒为 notify，绝不接受执行器动作 */
+  function saveAlgorithm(config) {
+    return write('POST', ENDPOINTS.algorithms, {
+      enabled: !!config.enabled,
+      model: config.model || 'baby-cry-basic',
+      confidence: Math.max(0, Math.min(1, Number(config.confidence) || 0)),
+      action: 'notify'
+    });
+  }
+
   function api() {
     return {
       ENDPOINTS: ENDPOINTS,
@@ -223,6 +272,7 @@
       request: request,
       login: login,
       setup: setup,
+      logout: logout,
       session: session,
 
       loadDevices: function () { return read(ENDPOINTS.devices); },
@@ -235,7 +285,24 @@
       loadEventRules: function () { return read(ENDPOINTS.eventRules); },
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
 
-      safetyStop: function () { return write('POST', ENDPOINTS.safetyStop, { reason: 'web_ui_one_tap' }); },
+      /* 设备 CRUD */
+      createDevice: function (config) { return write('POST', ENDPOINTS.devices, config); },
+      updateDevice: function (id, config) { return write('PUT', ENDPOINTS.device(id), config); },
+      deleteDevice: function (id) { return write('DELETE', ENDPOINTS.device(id)); },
+
+      /* 仅在用户显式执行需要该执行器的动作时按需开启对应闸门（cold start 全关，不在启动时自动开）。
+       * keys 省略时开启 ptz+audio；安全停锁存时后端拒绝，不重试。 */
+      enableActuatorGates: function (keys) {
+        if (demo) return Promise.resolve({ ok: true, demo: true });
+        var list = Array.isArray(keys) && keys.length ? keys : ['ptz', 'audio'];
+        return Promise.all(list.map(function (key) {
+          return write('POST', ENDPOINTS.safety, { key: key, enabled: true });
+        })).then(function (results) {
+          return { ok: results.every(function (r) { return r.ok; }), demo: false };
+        });
+      },
+
+      safetyStop: function () { return write('POST', ENDPOINTS.safetyStop, { reason: 'web_ui_admin_disable' }); },
       safetyRestore: function () { return write('POST', ENDPOINTS.safetyRestore, {}); },
       ptz: function (id, command, durationMs, speed) {
         var map = { zoom_in: 'in', zoom_out: 'out' };
@@ -254,6 +321,7 @@
         return write('POST', ENDPOINTS.talk, { device_id: id, on: start, source: 'web_ui_manual' });
       },
       saveSettings: saveSettings,
+      saveAlgorithm: saveAlgorithm,
       saveEventRules: function (rules) {
         var automation = global.CH && global.CH.store ? global.CH.store.state.settings.automationEnabled : false;
         return write('POST', ENDPOINTS.eventRules, { rules: toBoolRules(rules), automation: !!automation });
