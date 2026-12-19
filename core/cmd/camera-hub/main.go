@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -49,12 +50,26 @@ func main() {
 	// 默认留空并自动探测：仓库静态资源在根目录 web/（无 dist 子目录），
 	// 且从仓库根或 core/cmd/camera-hub 启动时的相对路径不同，自动探测保证开箱可用。
 	staticDir := flag.String("web", "", "Web UI 静态资源目录（留空则自动探测仓库 web/ 目录）")
+	// 持久化文件绝对路径：命令行优先于配置文件，供 HAOS 加载项强制把状态写入 /data，
+	// 避免相对路径在非 root 用户的工作目录下不可写（会导致首启设置失败）。
+	userFile := flag.String("user-file", "", "账号文件路径（覆盖配置 auth.user_file）")
+	devicesFile := flag.String("devices-file", "", "设备文件路径（覆盖配置 devices_file）")
+	settingsFile := flag.String("settings-file", "", "设置文件路径（覆盖配置 settings_file）")
 	flag.Parse()
 	webDir := resolveStaticDir(*staticDir)
 
 	cfg, err := model.LoadConfig(*configPath)
 	if err != nil {
 		log.Fatalf("加载配置失败: %v", err)
+	}
+	if strings.TrimSpace(*userFile) != "" {
+		cfg.Auth.UserFile = strings.TrimSpace(*userFile)
+	}
+	if strings.TrimSpace(*devicesFile) != "" {
+		cfg.DevicesFile = strings.TrimSpace(*devicesFile)
+	}
+	if strings.TrimSpace(*settingsFile) != "" {
+		cfg.SettingsFile = strings.TrimSpace(*settingsFile)
 	}
 	// MQTT 与 HTTP 出站共用同一套白名单 dialer，杜绝任何绕过。
 	egressDialer, err := control.NewEgressDialer(cfg.Safety.EgressAllowlist)
