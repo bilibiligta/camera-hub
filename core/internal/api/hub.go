@@ -1,0 +1,401 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"camera-hub/internal/algorithm"
+	"camera-hub/internal/control"
+	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
+	"camera-hub/internal/record"
+)
+
+// Hub 组装所有子系统，是 REST 层与底层协议/控制/录像/算法之间的唯一中介。
+type Hub struct {
+	config *model.Config
+
+	mu       sync.RWMutex
+	devices  map[string]*model.Device
+	adapters map[string]protocol.Adapter
+	configs  map[string]model.DeviceConfig
+
+	safety     *control.SafetyState
+	controlLock *control.ControlLock
+	ptz        *control.PTZController
+	audio      *control.AudioController
+	talk       *control.TalkController
+	recorder   *record.Recorder
+	algorithms *algorithm.Registry
+	router     *algorithm.EventRouter
+	publisher  Publisher
+	go2rtc     *protocol.Go2RTCClient
+
+	transcode       model.TranscodeConfig
+	transcodeLimiter *protocol.TranscodeLimiter
+
+	events      chan model.Event
+	subMu       sync.Mutex
+	subscribers map[chan model.Event]struct{}
+
+	// 事件规则只控制"是否产生提醒/录像"，绝不驱动执行器。
+	rulesMu sync.RWMutex
+	rules   map[string]bool
+}
+
+// mqttReminderSink 把提醒发布到本地 MQTT；无网络依赖，MQTT 未启用时为 Noop。
+type mqttReminderSink struct {
+	publisher Publisher
+}
+
+func (s *mqttReminderSink) Notify(ctx context.Context, reminder algorithm.Reminder) error {
+	return s.publisher.Publish(TopicReminders+reminder.DeviceID, reminder)
+}
+
+// NewHub 构造并组装 Hub。
+// 注意：构造过程不调用任何执行器、不注册流、不联网，满足冷启动默认安全态。
+func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("配置为空")
+	}
+	client, err := control.NewEgressHTTPClient(cfg.Safety.EgressAllowlist)
+	if err != nil {
+		return nil, err
+	}
+	go2rtc := &protocol.Go2RTCClient{BaseURL: cfg.Go2RTC.APIURL, HTTP: client}
+
+	h := &Hub{
+		config:      cfg,
+		devices:     make(map[string]*model.Device),
+		adapters:    make(map[string]protocol.Adapter),
+		configs:     make(map[string]model.DeviceConfig),
+		safety:      control.NewSafetyState(),
+		controlLock: &control.ControlLock{},
+		publisher:   publisher,
+		go2rtc:      go2rtc,
+		transcode:   cfg.Transcode,
+		transcodeLimiter: protocol.NewTranscodeLimiter(cfg.Transcode.MaxConcurrent),
+		events:      make(chan model.Event, 64),
+		subscribers: make(map[chan model.Event]struct{}),
+		rules:       make(map[string]bool),
+	}
+	h.ptz = control.NewPTZController(h.adapters, h.safety, cfg.Safety, h.controlLock)
+	h.audio = control.NewAudioController(h.adapters, h.safety)
+	h.talk = control.NewTalkController(h.adapters, h.safety, cfg.Safety, h.controlLock)
+	h.recorder = record.NewRecorder(h.adapters, h.safety, cfg.Record)
+	h.algorithms = algorithm.NewRegistry(h.safety)
+	h.router = algorithm.NewEventRouter(&mqttReminderSink{publisher: publisher})
+
+	for _, deviceConfig := range cfg.Devices {
+		adapter, err := protocol.NewAdapter(deviceConfig, client, go2rtc, h.transcode, h.transcodeLimiter)
+		if err != nil {
+			return nil, err
+		}
+		h.devices[deviceConfig.ID] = adapter.Device()
+		h.adapters[deviceConfig.ID] = adapter
+		h.configs[deviceConfig.ID] = deviceConfig
+		h.recorder.SetPlan(model.RecordingPlan{
+			DeviceID:      deviceConfig.ID,
+			Enabled:       true,
+			RetentionDays: deviceConfig.RetentionDays,
+			MaxBytes:      deviceConfig.MaxBytes,
+		})
+		if deviceConfig.Protocol == model.ProtocolONVIF && deviceConfig.Capabilities.Events {
+			_ = h.algorithms.Register(algorithm.NewONVIFEventDetector(adapter))
+		}
+	}
+	return h, nil
+}
+
+// Start 启动后台事件循环与保留策略。算法默认不启动，需人工显式启用。
+func (h *Hub) Start(ctx context.Context) {
+	go h.eventLoop(ctx)
+	record.StartRetentionLoop(ctx, h.recorder, h.safety, h.config.Record)
+	go record.NewMotionRecordSupervisor(h.recorder, h.safety, h.config.Record).Run(ctx, h.Subscribe(ctx))
+	_ = h.algorithms.StartAll(ctx, h.Devices(), h.events)
+}
+
+func (h *Hub) eventLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event := <-h.events:
+			h.emit(event)
+			_ = h.publisher.Publish(TopicEvents+event.DeviceID, event)
+			_ = h.router.Route(ctx, event)
+		}
+	}
+}
+
+// Subscribe 返回一个事件订阅通道；取消 ctx 时自动注销并关闭通道。
+func (h *Hub) Subscribe(ctx context.Context) <-chan model.Event {
+	channel := make(chan model.Event, 32)
+	h.subMu.Lock()
+	h.subscribers[channel] = struct{}{}
+	h.subMu.Unlock()
+	go func() {
+		<-ctx.Done()
+		h.unsubscribe(channel)
+	}()
+	return channel
+}
+
+func (h *Hub) unsubscribe(channel chan model.Event) {
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
+	if _, ok := h.subscribers[channel]; ok {
+		delete(h.subscribers, channel)
+		close(channel)
+	}
+}
+
+func (h *Hub) emit(event model.Event) {
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
+	for channel := range h.subscribers {
+		select {
+		case channel <- event:
+		default:
+			// 订阅者处理不过来时丢弃，避免阻塞事件源。
+		}
+	}
+}
+
+// Emit 供外部适配器注入事件（事件只产生提醒与可选录像，不驱动执行器）。
+func (h *Hub) Emit(event model.Event) {
+	select {
+	case h.events <- event:
+	default:
+	}
+}
+
+// Devices 返回设备列表快照。
+func (h *Hub) Devices() []*model.Device {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]*model.Device, 0, len(h.devices))
+	for _, device := range h.devices {
+		copyValue := *device
+		out = append(out, &copyValue)
+	}
+	return out
+}
+
+// Device 返回单个设备快照。
+func (h *Hub) Device(id string) (*model.Device, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	device, ok := h.devices[id]
+	if !ok {
+		return nil, model.ErrNotFound
+	}
+	copyValue := *device
+	return &copyValue, nil
+}
+
+// RefreshStream 确保设备流已注册进 go2rtc，并刷新设备模型中的播放地址。
+func (h *Hub) RefreshStream(ctx context.Context, id string) (string, error) {
+	h.mu.RLock()
+	adapter, ok := h.adapters[id]
+	h.mu.RUnlock()
+	if !ok {
+		return "", model.ErrNotFound
+	}
+	streamURL, err := adapter.StreamURL(ctx)
+	if err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	if device, exists := h.devices[id]; exists {
+		device.StreamURL = streamURL
+	}
+	h.mu.Unlock()
+	return streamURL, nil
+}
+
+// AddDevice 添加设备（写操作需人工管理员会话）。
+func (h *Hub) AddDevice(ctx context.Context, cfg model.DeviceConfig) error {
+	if _, err := control.RequireHumanSession(ctx); err != nil {
+		return err
+	}
+	if !cfg.Protocol.Valid() {
+		return fmt.Errorf("不支持的协议: %s", cfg.Protocol)
+	}
+	h.mu.Lock()
+	if _, exists := h.devices[cfg.ID]; exists {
+		h.mu.Unlock()
+		return fmt.Errorf("设备已存在")
+	}
+	h.mu.Unlock()
+
+	adapter, err := protocol.NewAdapter(cfg, h.go2rtc.HTTP, h.go2rtc, h.transcode, h.transcodeLimiter)
+	if err != nil {
+		return err
+	}
+	// 尽力注册流；离线设备仍可保存配置，不影响摄像头本地可用性。
+	_, _ = adapter.StreamURL(ctx)
+	h.mu.Lock()
+	h.devices[cfg.ID] = adapter.Device()
+	h.adapters[cfg.ID] = adapter
+	h.configs[cfg.ID] = cfg
+	h.mu.Unlock()
+	return nil
+}
+
+// UpdateDevice 更新设备配置（写操作需人工管理员会话）。
+func (h *Hub) UpdateDevice(ctx context.Context, id string, cfg model.DeviceConfig) error {
+	if _, err := control.RequireHumanSession(ctx); err != nil {
+		return err
+	}
+	if err := h.DeleteDevice(ctx, id); err != nil {
+		return err
+	}
+	cfg.ID = id
+	return h.AddDevice(ctx, cfg)
+}
+
+// DeleteDevice 删除设备（写操作需人工管理员会话）。
+func (h *Hub) DeleteDevice(ctx context.Context, id string) error {
+	if _, err := control.RequireHumanSession(ctx); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	adapter, exists := h.adapters[id]
+	if !exists {
+		h.mu.Unlock()
+		return model.ErrNotFound
+	}
+	delete(h.devices, id)
+	delete(h.adapters, id)
+	delete(h.configs, id)
+	h.mu.Unlock()
+
+	// 归还适配器持有的资源（小米转码额度等），避免删除/重建设备造成泄漏。
+	if closer, ok := adapter.(protocol.Closer); ok {
+		_ = closer.Close()
+	}
+
+	h.recorder.StopInternal(id)
+	_ = h.go2rtc.DeleteStream(context.Background(), id)
+	return nil
+}
+
+// SafetyStop 落实 SEC-WAF-01 一键安全停：禁用全部执行器与录像，并强制结束进行中的会话。
+func (h *Hub) SafetyStop() {
+	h.safety.StopAll()
+	h.talk.ForceStopAll()
+	h.ptz.ForceStopAll()
+	h.audio.ForceOffAll()
+	h.recorder.ForceStopAll()
+	_ = h.publisher.Publish(TopicStatus, h.safety.Snapshot())
+}
+
+// Safety 返回安全状态机。
+func (h *Hub) Safety() *control.SafetyState { return h.safety }
+
+// PTZ 返回云台控制器。
+func (h *Hub) PTZ() *control.PTZController { return h.ptz }
+
+// Audio 返回声音控制器。
+func (h *Hub) Audio() *control.AudioController { return h.audio }
+
+// Talk 返回对讲控制器。
+func (h *Hub) Talk() *control.TalkController { return h.talk }
+
+// Recorder 返回录像管理器。
+func (h *Hub) Recorder() *record.Recorder { return h.recorder }
+
+// Algorithms 返回算法注册表。
+func (h *Hub) Algorithms() *algorithm.Registry { return h.algorithms }
+
+// SetEventRules 保存事件规则。规则只影响提醒与录像，不影响执行器。
+func (h *Hub) SetEventRules(rules map[string]bool) {
+	h.rulesMu.Lock()
+	defer h.rulesMu.Unlock()
+	h.rules = make(map[string]bool, len(rules))
+	for key, value := range rules {
+		h.rules[key] = value
+	}
+}
+
+// EventRules 返回事件规则快照。
+func (h *Hub) EventRules() map[string]bool {
+	h.rulesMu.RLock()
+	defer h.rulesMu.RUnlock()
+	out := make(map[string]bool, len(h.rules))
+	for key, value := range h.rules {
+		out[key] = value
+	}
+	return out
+}
+
+// Settings 返回可安全展示的设置快照（不含任何凭据或原始地址）。
+func (h *Hub) Settings() map[string]interface{} {
+	h.mu.RLock()
+	days := h.config.Record.Days
+	maxGB := h.config.Record.MaxGB
+	transcodeEnabled := h.config.Transcode.Enabled
+	maxConcurrent := h.config.Transcode.MaxConcurrent
+	h.mu.RUnlock()
+	return map[string]interface{}{
+		"record": map[string]interface{}{
+			"days":   days,
+			"max_gb": maxGB,
+			"audio":  h.config.Record.Audio,
+		},
+		"transcode": map[string]interface{}{
+			"enabled":        transcodeEnabled,
+			"max_concurrent": maxConcurrent,
+		},
+		"safety":     h.safety.Snapshot(),
+		"algorithms": map[string]bool{"enabled": h.algorithms.Enabled()},
+	}
+}
+
+// UpdateRecordSettings 更新全局录像兜底值（写操作需人工会话）。
+func (h *Hub) UpdateRecordSettings(ctx context.Context, days, maxGB int) error {
+	if _, err := control.RequireHumanSession(ctx); err != nil {
+		return err
+	}
+	if days < 0 || maxGB < 0 {
+		return fmt.Errorf("保留天数与容量配额不能为负数")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if days > 0 {
+		h.config.Record.Days = days
+	}
+	if maxGB > 0 {
+		h.config.Record.MaxGB = maxGB
+	}
+	return nil
+}
+
+// RecordDir 返回录像根路径（部署层挂载 NAS 后的本地目录）。
+func (h *Hub) RecordDir() string { return h.config.Record.Dir }
+
+// RecordMaxGB 返回全局录像容量配额（GB），仅作未配置设备计划的兜底。
+func (h *Hub) RecordMaxGB() int { return h.config.Record.MaxGB }
+
+// TranscodeUsed 返回当前占用转码额度，供状态展示。
+func (h *Hub) TranscodeUsed() int { return h.transcodeLimiter.Used() }
+
+// Close 释放资源。
+func (h *Hub) Close() error {
+	h.algorithms.CloseAll()
+	h.recorder.ForceStopAll()
+	h.mu.RLock()
+	adapters := make([]protocol.Adapter, 0, len(h.adapters))
+	for _, adapter := range h.adapters {
+		adapters = append(adapters, adapter)
+	}
+	h.mu.RUnlock()
+	for _, adapter := range adapters {
+		if closer, ok := adapter.(protocol.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	return h.publisher.Close()
+}
