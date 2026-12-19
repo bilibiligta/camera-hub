@@ -13,9 +13,9 @@ arch:
   - amd64
   - aarch64
 
-# Dockerfile 的 CMD 直接运行 run.sh（由 run.sh 自行启动 go2rtc 与核心），
-# 使用 Docker 默认 init；新版 init 为布尔值。
-init: true
+# base 镜像自带 S6 overlay；必须 init: false，否则 s6-overlay-suexec 报
+# "can only run as pid 1" 导致容器退出（exit 100）。
+init: false
 
 # 宿主机网络：GB28181/ONVIF 发现与 UDP 端口需直连摄像头网段
 host_network: true
