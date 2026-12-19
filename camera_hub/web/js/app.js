@@ -4,18 +4,76 @@
 
   var CH = global.CH = global.CH || {};
 
+  CH.toggleDeviceAudio = toggleDeviceAudio;
+  CH.normalizeDevice = normalizeDevice;
+
   function normalizeDevice(d) {
     return {
       ID: d.ID || d.id || 'device-PLACEHOLDER',
-      Name: d.Name || d.name || '占位设备',
+      Name: d.Name || d.name || '未命名设备',
       Protocol: d.Protocol || d.protocol || 'rtsp',
-      StreamURL: d.StreamURL || '<stream-main-placeholder>',
-      SubStreamURL: d.SubStreamURL || '<stream-sub-placeholder>',
+      StreamURL: d.StreamURL || d.stream_url || '',
+      SubStreamURL: d.SubStreamURL || d.sub_stream_url || '',
       Enabled: d.Enabled !== false,
       Online: d.Online !== false,
-      Capabilities: Object.assign({ PTZ: false, Audio: false, Talk: false, Record: false, Events: false }, d.Capabilities || {}),
-      AudioEnabled: false
+      Capabilities: Object.assign({ PTZ: false, Audio: false, Talk: false, Record: false, Events: false },
+        normalizeCaps(d.Capabilities || d.capabilities)),
+      // 静音状态从后端回读，默认静音；不依赖 localStorage 乐观更新
+      AudioEnabled: !!(d.AudioEnabled || d.audio_enabled)
     };
+  }
+
+  function normalizeCaps(c) {
+    function val(upper, lower) { return c[upper] !== undefined ? c[upper] : c[lower]; }
+    return {
+      PTZ: !!val('PTZ', 'ptz'),
+      Audio: !!val('Audio', 'audio'),
+      Talk: !!val('Talk', 'talk'),
+      Record: !!val('Record', 'record'),
+      Events: !!val('Events', 'events')
+    };
+  }
+
+  /* 静音切换：必须落后端 /api/v1/audio，并从 GET /devices 回读状态；不做 localStorage 乐观更新。
+   * 喇叭=设备输出/对讲静音；静音是安全动作，任何已鉴权用户可操作；取消静音需管理员。
+   * 取消静音不会自动开麦或自动发声，对讲仍需人工按压 PTT。 */
+  function toggleDeviceAudio(id) {
+    var d = CH.store.state.devices.find(function (x) { return x.ID === id; });
+    if (!d) return Promise.resolve();
+    var next = !d.AudioEnabled;
+    if (next && !CH.auth.requireAdmin('取消静音')) return Promise.resolve();
+    // 仅在此显式静音切换动作发生时按需开启音频闸门；冷启动/恢复默认后保持关闭，不自动开启。
+    return CH.api.enableActuatorGates(['audio']).then(function (gateRes) {
+      if (!gateRes.ok) {
+        CH.ui.toast('音频控制启用失败：' + (gateRes.error || '未知错误'), 'error');
+        return;
+      }
+      return CH.api.audio(id, next).then(function (res) {
+        if (!res.ok) {
+          CH.ui.toast('静音设置失败：' + (res.error || '未知错误'), 'error');
+          return;
+        }
+        if (res.demo) {
+          d.AudioEnabled = next;
+          CH.store.emit('device');
+          CH.ui.toast('演示模式：' + (next ? '已取消静音' : '已静音该设备'), next ? 'warn' : 'ok');
+          CH.router.render();
+          return;
+        }
+        return CH.api.loadDevices().then(function (list) {
+          if (Array.isArray(list)) CH.store.state.devices = list.map(normalizeDevice);
+          var after = CH.store.state.devices.find(function (x) { return x.ID === id; });
+          var raw = Array.isArray(list) ? list.find(function (x) { return (x.ID || x.id) === id; }) : null;
+          if (after) {
+            if (raw && raw.audio_enabled !== undefined) after.AudioEnabled = !!raw.audio_enabled;
+            else after.AudioEnabled = next; // 后端暂未返回该字段时按提交结果反馈，仍以接口成功为准
+          }
+          CH.store.emit('device');
+          CH.ui.toast(next ? '已取消静音 · 对讲仍需人工按压' : '已静音该设备', next ? 'warn' : 'ok');
+          CH.router.render();
+        });
+      });
+    });
   }
 
   /* 后端 record.RecordingInfo: {device_id, name, size, modified_at}
@@ -35,7 +93,7 @@
   }
 
   /* 后端首启拦截会返回 503，错误体为 "first run: admin credential not configured"。
-   * 这不是"连接失败"，应引导用户完成首次管理员令牌设置。 */
+   * 这不是"连接失败"，应引导用户完成首次管理员账号设置。 */
   function isFirstRunError(err) {
     if (!err) return false;
     if (Number(err.status) === 503) return true;
@@ -69,13 +127,26 @@
       if (Array.isArray(events) && events.length) CH.store.state.events = events;
       if (settings && typeof settings === 'object') {
         CH.store.state.settings = Object.assign({}, CH.store.defaultSettings(), settings);
+        // 后端字段 recording_path -> 前端 recordingPath
+        if (settings.recording_path) CH.store.state.settings.recordingPath = settings.recording_path;
+        if (settings.record && settings.record.days) CH.store.state.settings.retentionDays = settings.record.days;
+        if (settings.record && settings.record.max_gb) CH.store.state.settings.storageQuotaGB = settings.record.max_gb;
         api.setBase(CH.store.state.settings.apiBase || '');
       }
       if (Array.isArray(recordings) && recordings.length) {
         CH.store.state.recordings = recordings.map(normalizeRecording);
       }
       if (storage && typeof storage === 'object') {
-        CH.store.state.storage = Object.assign({}, CH.store.state.storage, storage);
+        var mergedStorage = Object.assign({}, CH.store.state.storage, storage);
+        // 后端 StorageInfo 返回字节 {used_bytes, quota_bytes, file_count}；
+        // 前端映射为 GiB（保留 1 位小数）供 recording.js 展示真实占用，不再使用演示假值。
+        if (storage.used_bytes !== undefined) {
+          mergedStorage.usedGB = Math.round(Number(storage.used_bytes) / (1024 * 1024 * 1024) * 10) / 10;
+        }
+        if (storage.quota_bytes !== undefined) {
+          mergedStorage.quotaGB = Math.round(Number(storage.quota_bytes) / (1024 * 1024 * 1024) * 10) / 10;
+        }
+        CH.store.state.storage = mergedStorage;
       }
       if (Array.isArray(policies) && policies.length) {
         CH.store.state.recordPolicies = policies.map(function (p) {
@@ -92,6 +163,7 @@
         CH.store.updateSettings({
           ptzEnabled: !!safety.ptz_enabled,
           talkEnabled: !!safety.talk_enabled,
+          audioEnabled: !!safety.audio_enabled,
           recordEnabled: !!safety.record_enabled,
           automationEnabled: !!safety.automation_enabled,
           safetyStopped: !!safety.safety_stopped
@@ -110,18 +182,26 @@
           CH.store.updateSettings({ automationEnabled: rulesResp.automation });
         }
       }
-      if (algoResp && typeof algoResp.enabled === 'boolean') {
-        CH.store.updateSettings({ algorithmEnabled: algoResp.enabled });
+      if (algoResp && typeof algoResp === 'object') {
+        var algoPatch = {};
+        if (typeof algoResp.enabled === 'boolean') algoPatch.algorithmEnabled = algoResp.enabled;
+        if (typeof algoResp.model === 'string' && algoResp.model) algoPatch.algorithmModel = algoResp.model;
+        if (typeof algoResp.confidence === 'number') algoPatch.algorithmConfidence = algoResp.confidence;
+        // 事件动作恒为仅提醒：即使后端返回其他值也不采纳，前端不接受执行器动作
+        algoPatch.algorithmAction = 'notify';
+        CH.store.updateSettings(algoPatch);
       }
       CH.store.set({ demoMode: false, backendError: null }, 'change');
+      // 执行器闸门（云台/声音采集）不在启动时自动开启：保持冷启动与"恢复安全默认"后的全关承诺。
+      // 需要时由管理员显式启用（POST /api/v1/safety {key,enabled:true}），物理动作仍依赖人工按压与硬上限。
       CH.safety.renderChrome();
       CH.router.render();
     }).catch(function (err) {
       if (isFirstRunError(err)) {
-        // 首启状态：不要显示成"后端连接失败/占位数据"，直接弹出管理员令牌设置向导
+        // 首启状态：不要显示成"后端连接失败"，直接弹出管理员账号设置向导
         CH.auth.markFirstRun();
         CH.store.set({ demoMode: false, backendError: null }, 'change');
-        CH.ui.toast('请先设置管理员令牌以完成首次启动', 'warn');
+        CH.ui.toast('请先设置管理员账号以完成首次启动', 'warn');
         CH.safety.renderChrome();
         CH.router.render();
         CH.auth.openModal('setup');
@@ -129,7 +209,7 @@
       }
       var message = (err && err.message) || '未知错误';
       CH.store.set({ demoMode: false, backendError: message }, 'change');
-      CH.ui.toast('后端连接或鉴权失败：' + message + '（当前显示占位数据，操作未生效）', 'error');
+      CH.ui.toast('后端连接或鉴权失败：' + message, 'error');
       CH.safety.renderChrome();
       CH.router.render();
     });
@@ -159,27 +239,6 @@
     });
   }
 
-  function initMute() {
-    var btn = document.getElementById('mute-toggle');
-    function render() {
-      var muted = CH.store.state.settings.muted;
-      btn.innerHTML = CH.icon(muted ? 'volumeOff' : 'volume');
-      btn.setAttribute('aria-pressed', muted ? 'true' : 'false');
-      btn.setAttribute('aria-label', muted ? '解除静音' : '一键静音');
-      btn.title = muted ? '当前已静音 · 点击解除' : '一键静音（常驻）';
-      btn.style.color = muted ? 'var(--danger)' : '';
-    }
-    render();
-    btn.addEventListener('click', function () {
-      var next = !CH.store.state.settings.muted;
-      CH.store.updateSettings({ muted: next });
-      CH.ui.toast(next ? '已一键静音，对讲与外放均已静音' : '已解除静音，请留意音量上限', next ? 'warn' : 'ok');
-      render();
-      CH.router.render();
-    });
-    CH.store.subscribe('settings', render);
-  }
-
   function initBadge() {
     var badge = document.getElementById('event-badge');
     function render() {
@@ -201,11 +260,10 @@
     if (/[?&]demo=1(?:&|$)/.test(global.location.search || '')) CH.api.setDemo(true);
     CH.api.setBase(CH.store.state.settings.apiBase || '');
     CH.auth.bindHeaderButton();
-    // 首次设置管理员令牌成功后，自动重新加载后端真实数据
+    // 首次设置管理员账号成功后，自动重新加载后端真实数据
     CH.auth.onSetupSuccess(function () { return loadFromBackend(); });
     CH.safety.bindHeader();
     initTheme();
-    initMute();
     initBadge();
     CH.router.bind();
     CH.router.render();
