@@ -32,7 +32,7 @@ type Publisher interface {
 type NoopPublisher struct{}
 
 func (NoopPublisher) Publish(topic string, payload interface{}) error { return nil }
-func (NoopPublisher) Close() error                                   { return nil }
+func (NoopPublisher) Close() error                                    { return nil }
 
 // MQTTPublisher 是一个仅支持 QoS0 发布的最小 MQTT 3.1.1 客户端（仅标准库）。
 // 连接是惰性的：构造时不联网，首次发布才连接，避免启动时产生任何网络动作。
