@@ -100,4 +100,4 @@ if bashio::config.true 'go2rtc_enabled'; then
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
-exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml"
+exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web
