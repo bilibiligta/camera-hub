@@ -1,15 +1,35 @@
-/* 实时预览：WebRTC 占位播放器 + 主/子码流 + 人工按压对讲（PTT） */
+/* 实时预览：WebRTC 播放器占位 + 主/子码流 + 每设备喇叭静音 + 云台(按压式) + 人工按压对讲(PTT)
+ * 云台已整合进本页实时画面下方；独立云台页已删除。执行器仅人工按压动作，松开/超时即停。 */
 (function (global) {
   'use strict';
 
   var CH = global.CH = global.CH || {};
+
   var talkTimer = null;
-  var globalBound = false;
+  var talkGlobalBound = false;
   var talkConfirmed = false;
+
+  // 云台按压状态
+  var ptzActiveDirection = null;
+  var ptzHoldTimer = null;
+  var ptzCooldownUntil = 0;
+  var ptzTickTimer = null;
+  var ptzGlobalBound = false;
+
+  var DIRECTIONS = {
+    up: { cmd: 'up', label: '向上', icon: 'up' },
+    down: { cmd: 'down', label: '向下', icon: 'down' },
+    left: { cmd: 'left', label: '向左', icon: 'left' },
+    right: { cmd: 'right', label: '向右', icon: 'right' },
+    zoomIn: { cmd: 'zoom_in', label: '拉近', icon: 'plus' },
+    zoomOut: { cmd: 'zoom_out', label: '拉远', icon: 'minus' }
+  };
+
+  function device() { return CH.store.selectedDevice(); }
 
   function render() {
     var s = CH.store.state;
-    var d = CH.store.selectedDevice();
+    var d = device();
     var u = CH.ui;
     if (!d) return u.pageHead('实时画面', '暂无设备') + u.emptyState('暂无设备', '请先在设备页添加设备');
 
@@ -17,8 +37,7 @@
     var night = CH.store.isNight();
     var maxVol = CH.store.effectiveMaxVolume();
     var talkOn = s.settings.talkEnabled && !stopped;
-    var muted = s.settings.muted;
-    var canTalk = d.Capabilities.Talk && d.Online && d.Enabled && talkOn && !muted && !stopped;
+    var canTalk = d.Capabilities.Talk && d.Online && d.Enabled && talkOn && !stopped;
     var talking = s.talkActiveDeviceId === d.ID;
     var streamURL = s.streamProfile === 'sub' ? d.SubStreamURL : d.StreamURL;
 
@@ -33,6 +52,12 @@
           '<div class="player-hud">' +
             '<span class="badge">' + u.esc(d.Name) + '</span>' +
             '<span class="badge">' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</span>' +
+            '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" ' +
+              'aria-label="' + (d.AudioEnabled ? '静音该设备' : '取消该设备静音') + '" ' +
+              'title="' + (d.AudioEnabled ? '点击静音' : '点击取消静音（需管理员）') + '">' +
+              CH.icon(d.AudioEnabled ? 'volume' : 'volumeOff') +
+              '<span>' + (d.AudioEnabled ? '声音开' : '已静音') + '</span>' +
+            '</button>' +
           '</div>' +
           '<div class="player-bar">' +
             '<div class="segmented" id="stream-switch" aria-label="码流切换">' +
@@ -45,10 +70,39 @@
         '</div>' +
       '</section>';
 
+    var g = ptzGates();
+    var ptzPanel =
+      '<section class="card card-pad" id="ptz-panel">' +
+        '<div class="row-between"><h2 style="margin:0;font-size:15px">云台控制（按压式）</h2>' +
+          (g.allowed ? '<span class="badge badge-ok">人工可控</span>' : '<span class="badge badge-warn">当前不可控</span>') +
+        '</div>' +
+        '<p class="muted small" style="margin:8px 0 0">按住方向键转动，松开立即停止；单次动作有上限，到达后自动停止并进入冷却。不会自动转动。</p>' +
+        '<div class="ptz-stage">' +
+          '<div class="ptz-controls">' +
+            '<div class="pad">' +
+              ptzPadButton('up', 'pad-up') + ptzPadButton('left', 'pad-left') +
+              '<button class="pad-button pad-center is-stop" type="button" id="pad-stop" aria-label="立即停止云台">停止</button>' +
+              ptzPadButton('right', 'pad-right') + ptzPadButton('down', 'pad-down') +
+            '</div>' +
+            '<div class="zoom-stack">' +
+              '<div class="zoom-label">变倍</div>' + ptzPadButton('zoomIn', '') + ptzPadButton('zoomOut', '') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="card-foot" id="ptz-status" role="status">状态：' + (g.reason || '待命 · 未执行任何动作') + '</div>' +
+        '<div class="mt-3">' + u.noteBox(
+          '本界面<strong>不提供</strong>任何自动化、定时任务或事件联动云台的入口。算法事件只会提醒，由人确认后手动操作。' +
+          '按住才动、松开即停，单次最长 ' + s.settings.ptzMaxDurationMs + ' ms，冷却 ' + s.settings.ptzCooldownMs + ' ms。',
+          'warn', 'shield') + '</div>' +
+        '<div class="mt-3">' + u.noteBox(
+          '控制锁：同一时间只允许一个控制源；冲突指令由后端拒绝并记录。云台遵循设备自身物理限位，状态时请查看设备回读。',
+          'info') + '</div>' +
+      '</section>';
+
     var talkPanel =
       '<section class="card card-pad">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲（人工按压）</h2>' +
-          (talkOn ? '<span class="badge badge-ok">' + (muted ? '已静音' : '待命') + '</span>' : '<span class="badge badge-warn">对讲已关闭</span>') +
+          (talkOn ? '<span class="badge badge-ok">' + (d.AudioEnabled ? '待命' : '设备已静音') + '</span>' : '<span class="badge badge-warn">对讲已关闭</span>') +
         '</div>' +
         '<p class="muted small" style="margin:8px 0 0">按住说话、松开结束；系统不会自动发起对讲，也不会因事件自动发声。</p>' +
         '<button class="ptt-button mt-3" id="ptt-button" type="button" ' + (canTalk || talking ? '' : 'disabled') + '>' +
@@ -62,14 +116,13 @@
           '<span class="mono">' + s.settings.talkVolume + '% / 上限 ' + maxVol + '%</span></div>' +
           '<input id="talk-volume" type="range" min="0" max="' + maxVol + '" value="' + Math.min(s.settings.talkVolume, maxVol) + '"' +
             (CH.auth.isAdmin() ? '' : ' disabled') + '>' +
-          '<span class="field-hint">默认静音；音量有上限，夜间自动收紧上限。对讲音频默认不录制。</span>' +
+          '<span class="field-hint">默认静音；音量有上限，夜间自动收紧上限。对讲音频默认不录制，仍未解除静音时不会外放。</span>' +
         '</div>' +
         (night ? '<div class="mt-4">' + u.noteBox(
           '<strong>夜间时段（' + s.settings.nightStart + '–' + s.settings.nightEnd + '）：</strong>最大音量已限制为 ' +
           s.settings.talkMaxNight + '%，请尽量降低音量，避免打扰家人。', 'warn') + '</div>' : '') +
-        (muted ? '<div class="mt-3">' + u.noteBox('当前为<strong>一键静音</strong>状态；需先解除静音才能对讲。', 'warn', 'volumeOff') + '</div>' : '') +
         (talkOn ? '' : '<div class="mt-3">' + u.noteBox(
-          '对讲默认关闭。管理员可在 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a> 手动开启。', 'info') + '</div>') +
+          '对讲当前已关闭。管理员可在 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a> 手动开启。', 'info') + '</div>') +
       '</section>';
 
     var infoPanel =
@@ -79,18 +132,20 @@
           '<dt>设备</dt><dd>' + u.esc(d.Name) + '</dd>' +
           '<dt>协议</dt><dd>' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</dd>' +
           '<dt>状态</dt><dd>' + (d.Online && d.Enabled ? '在线' : '离线 / 已停用') + '</dd>' +
-          '<dt>声音</dt><dd>' + (d.AudioEnabled ? '已开启' : '已关闭') + '</dd>' +
+          '<dt>声音</dt><dd>' + (d.AudioEnabled ? '已开启' : '已静音（默认）') + '</dd>' +
           '<dt>码流</dt><dd>' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</dd>' +
         '</dl>' +
         '<div class="mt-4">' + u.noteBox(
           '断网或平台故障时，本地流与本地录像继续工作；云台与对讲会明确标记为不可用，且不重放积压指令。', 'info') + '</div>' +
       '</section>';
 
-    return u.pageHead('实时画面', '人工查看画面；对讲需按住按钮，松开即结束。',
+    return u.pageHead('实时画面', '人工查看画面；云台按住才动、松开即停；对讲需按住按钮，松开即结束。',
       u.devicePickerHTML()) +
-      '<div class="preview-layout"><div>' + player + '</div>' +
+      '<div class="preview-layout"><div>' + player + '<div class="mt-4">' + ptzPanel + '</div></div>' +
       '<div class="stream-panel">' + talkPanel + infoPanel + '</div></div>';
   }
+
+  /* ---------- 对讲（PTT） ---------- */
 
   /* 只更新对讲控件，不整页重绘，避免按压过程中按钮被替换导致松手事件丢失 */
   function updateTalkUI() {
@@ -113,9 +168,9 @@
 
   function canTalkNow() {
     var s = CH.store.state;
-    var d = CH.store.selectedDevice();
+    var d = device();
     return !!(d && d.Capabilities.Talk && d.Online && d.Enabled &&
-      s.settings.talkEnabled && !s.settings.safetyStopped && !s.settings.muted && CH.auth.isAdmin());
+      s.settings.talkEnabled && !s.settings.safetyStopped && CH.auth.isAdmin());
   }
 
   function stopTalk(reason) {
@@ -140,10 +195,6 @@
     var s = CH.store.state;
     if (s.settings.safetyStopped || !s.settings.talkEnabled) {
       CH.ui.toast('对讲当前已停用，请先在设置中开启', 'warn');
-      return;
-    }
-    if (s.settings.muted) {
-      CH.ui.toast('当前为静音状态，请先解除静音', 'warn');
       return;
     }
     if (!talkConfirmed) {
@@ -176,6 +227,133 @@
     talkTimer = setTimeout(function () { stopTalk('timeout'); }, s.settings.talkTimeoutSec * 1000);
   }
 
+  /* ---------- 云台（按压式） ---------- */
+
+  function ptzGates() {
+    var s = CH.store.state;
+    var d = device();
+    return {
+      allowed: !!(d && d.Capabilities.PTZ && d.Online && d.Enabled &&
+        !s.settings.safetyStopped && CH.auth.isAdmin()),
+      reason: s.settings.safetyStopped ? '执行器已停用，云台不可用'
+        : !CH.auth.isAdmin() ? '需要管理员会话，且仅人工按压时才动作'
+        : !d || !d.Capabilities.PTZ ? '当前设备不支持云台'
+        : !d.Online || !d.Enabled ? '设备离线或已停用'
+        : ''
+    };
+  }
+
+  function ptzPadButton(key, cls) {
+    var d = DIRECTIONS[key];
+    return '<button class="pad-button ' + cls + '" type="button" data-dir="' + key + '" ' +
+      'aria-label="按住' + d.label + '" title="按住' + d.label + '，松开停止">' + CH.icon(d.icon) + '</button>';
+  }
+
+  function ptzSetStatus(text, isAlert) {
+    var el = document.getElementById('ptz-status');
+    if (!el) return;
+    el.innerHTML = '状态：' + CH.ui.esc(text);
+    el.style.color = isAlert ? 'var(--danger)' : '';
+  }
+
+  function ptzClearHold() {
+    if (ptzHoldTimer) { clearTimeout(ptzHoldTimer); ptzHoldTimer = null; }
+    document.querySelectorAll('.pad-button.is-pressed').forEach(function (b) { b.classList.remove('is-pressed'); });
+    ptzActiveDirection = null;
+  }
+
+  function ptzRelease(reason) {
+    if (!ptzActiveDirection) return;
+    var key = ptzActiveDirection;
+    var d = device();
+    ptzClearHold();
+    ptzCooldownUntil = Date.now() + CH.store.state.settings.ptzCooldownMs;
+    CH.store.set({ lastAction: '云台停止：' + DIRECTIONS[key].label }, 'ptz-state');
+    CH.api.ptzStop(d.ID).then(function (res) {
+      if (!res.ok) {
+        CH.ui.toast('停止云台失败：' + (res.error || '未知错误'), 'error');
+        ptzSetStatus('停止指令下发失败，请重试', true);
+        return;
+      }
+      ptzSetStatus((res.demo ? '演示模式：' : '') + '已停止 ' + DIRECTIONS[key].label +
+        '，冷却 ' + CH.store.state.settings.ptzCooldownMs + ' ms' + (reason === 'limit' ? '（到达单次上限）' : ''), reason === 'limit');
+      ptzUpdatePadUI();
+    });
+  }
+
+  function ptzPress(key) {
+    if (ptzActiveDirection) return;
+    var g = ptzGates();
+    if (!g.allowed) { CH.ui.toast(g.reason, 'warn'); return; }
+    if (Date.now() < ptzCooldownUntil) {
+      ptzSetStatus('冷却中，请稍候 ' + Math.ceil((ptzCooldownUntil - Date.now()) / 1000) + ' 秒', true);
+      return;
+    }
+    if (!CH.auth.requireAdmin('控制云台')) return;
+    var cfg = DIRECTIONS[key];
+    var d = device();
+    var maxMs = Math.min(CH.store.state.settings.ptzMaxDurationMs, 1000);
+    ptzActiveDirection = key;
+    var btn = document.querySelector('[data-dir="' + key + '"]');
+    if (btn) btn.classList.add('is-pressed');
+    CH.store.set({ lastAction: '人工云台动作：' + cfg.label }, 'ptz-state');
+    // 仅在此显式按压动作发生时按需开启云台闸门；冷启动/恢复默认后闸门保持关闭，
+    // 不自动开启，也不存在任何自动化触发入口。安全停锁存时后端拒绝，不重试。
+    CH.api.enableActuatorGates(['ptz']).then(function (gateRes) {
+      if (!gateRes.ok) {
+        CH.ui.toast('云台启用失败：' + (gateRes.error || '未知错误'), 'error');
+        ptzRelease('error');
+        return;
+      }
+      return CH.api.ptz(d.ID, cfg.cmd, maxMs).then(function (res) {
+        if (!res.ok) {
+          CH.ui.toast('云台动作失败：' + (res.error || '未知错误'), 'error');
+          ptzRelease('error');
+          return;
+        }
+        ptzSetStatus((res.demo ? '演示模式：' : '') + '正在 ' + cfg.label + ' · 最长 ' + maxMs + ' ms · 松开即停');
+      });
+    });
+    ptzHoldTimer = setTimeout(function () { ptzRelease('limit'); }, maxMs);
+  }
+
+  function ptzUpdatePadUI() {
+    var g = ptzGates();
+    var cooling = Date.now() < ptzCooldownUntil;
+    document.querySelectorAll('.pad-button[data-dir]').forEach(function (btn) {
+      btn.disabled = !g.allowed || cooling;
+    });
+    if (cooling) ptzSetStatus('冷却中 · 请稍候 ' + Math.ceil((ptzCooldownUntil - Date.now()) / 1000) + ' 秒', true);
+  }
+
+  function ptzBindPad() {
+    document.querySelectorAll('.pad-button[data-dir]').forEach(function (btn) {
+      var key = btn.getAttribute('data-dir');
+      btn.addEventListener('pointerdown', function (e) {
+        e.preventDefault();
+        if (btn.setPointerCapture) btn.setPointerCapture(e.pointerId);
+        ptzPress(key);
+      });
+      ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture'].forEach(function (evt) {
+        btn.addEventListener(evt, function () { ptzRelease(evt); });
+      });
+      btn.addEventListener('keydown', function (e) {
+        if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); ptzPress(key); }
+      });
+      btn.addEventListener('keyup', function (e) {
+        if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); ptzRelease('keyup'); }
+      });
+      btn.addEventListener('blur', function () { ptzRelease('blur'); });
+    });
+    var stop = document.getElementById('pad-stop');
+    if (stop) stop.addEventListener('click', function () {
+      ptzRelease('manual');
+      ptzSetStatus('已发送停止指令');
+    });
+  }
+
+  /* ---------- mount ---------- */
+
   function mount() {
     CH.ui.bindDevicePicker(function () { CH.router.render(); });
 
@@ -183,6 +361,13 @@
       btn.addEventListener('click', function () {
         CH.store.set({ streamProfile: btn.getAttribute('data-profile') }, 'stream');
         CH.router.render();
+      });
+    });
+
+    // 每设备喇叭静音：落后端并从后端回读（见 CH.toggleDeviceAudio）
+    document.querySelectorAll('[data-audio-toggle]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        CH.toggleDeviceAudio(btn.getAttribute('data-audio-toggle'));
       });
     });
 
@@ -210,27 +395,42 @@
     if (vol) {
       vol.addEventListener('change', function () {
         var value = Math.min(Number(vol.value), CH.store.effectiveMaxVolume());
-      CH.api.saveSettings({ talkVolume: value }).then(function (res) {
-        if (!res.ok) {
-          CH.ui.toast('音量设置失败：' + (res.error || '未知错误'), 'error');
-          CH.router.render();
-          return;
-        }
-        CH.store.updateSettings({ talkVolume: value });
-        CH.ui.toast((res.localOnly && res.localOnly.length ? '仅本机界面偏好：' : '') +
-          '对讲音量设为 ' + value + '%', 'ok');
+        CH.api.saveSettings({ talkVolume: value }).then(function (res) {
+          if (!res.ok) {
+            CH.ui.toast('音量设置失败：' + (res.error || '未知错误'), 'error');
+            CH.router.render();
+            return;
+          }
+          CH.store.updateSettings({ talkVolume: value });
+          CH.ui.toast((res.localOnly && res.localOnly.length ? '仅本机界面偏好：' : '') +
+            '对讲音量设为 ' + value + '%', 'ok');
           CH.router.render();
         });
       });
     }
 
-    if (!globalBound) {
-      globalBound = true;
+    // 云台面板绑定
+    ptzBindPad();
+    ptzUpdatePadUI();
+    if (ptzTickTimer) clearInterval(ptzTickTimer);
+    ptzTickTimer = setInterval(function () {
+      if (CH.router.currentView() !== 'preview') return;
+      ptzUpdatePadUI();
+    }, 500);
+
+    if (!talkGlobalBound) {
+      talkGlobalBound = true;
       window.addEventListener('blur', function () { stopTalk('blur'); });
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) stopTalk('hidden');
       });
       CH.store.subscribe('ptz-stop', function () { stopTalk('safety-stop'); });
+    }
+    if (!ptzGlobalBound) {
+      ptzGlobalBound = true;
+      window.addEventListener('blur', function () { ptzRelease('blur'); });
+      document.addEventListener('visibilitychange', function () { if (document.hidden) ptzRelease('hidden'); });
+      CH.store.subscribe('ptz-stop', function () { ptzRelease('safety-stop'); });
     }
   }
 
