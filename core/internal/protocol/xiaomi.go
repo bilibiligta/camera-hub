@@ -52,27 +52,43 @@ func (a *XiaomiAdapter) SourceURL(ctx context.Context) (string, error) {
 }
 
 // StreamURL 注册 xiaomi:// 源到 go2rtc。账号/令牌由 go2rtc 侧本地配置，不经过本平台。
+// XiaomiDeviceID 兼容两种写法：
+//  1. 裸设备标识（如 "123456"）→ 自动补 xiaomi:// 前缀与 model 参数；
+//  2. 完整源地址（如 "xiaomi://userID:region@ip?did=xxx&model=yyy"）→ 直接复用，
+//     由登录向导从 go2rtc 设备列表回填，避免重复拼接 scheme 导致拉流失败。
 func (a *XiaomiAdapter) StreamURL(ctx context.Context) (string, error) {
-	if strings.TrimSpace(a.deviceID) == "" {
+	raw := strings.TrimSpace(a.deviceID)
+	if raw == "" {
 		return "", fmt.Errorf("小米设备标识未配置")
 	}
-	query := url.Values{}
-	if strings.TrimSpace(a.modelID) != "" {
-		query.Set("model", a.modelID)
-	}
+
 	a.mu.Lock()
-	if a.transcode && !a.reservedSlot {
-		if a.limiter.TryAcquire() {
-			a.reservedSlot = true
-			query.Set("transcode", a.targetCodec)
-		}
+	if a.transcode && !a.reservedSlot && a.limiter.TryAcquire() {
+		a.reservedSlot = true
 		// 额度用尽时不转码，回退为设备原生编码，避免 CPU 过载。
 	}
+	transcode := a.reservedSlot
 	a.mu.Unlock()
-	source := "xiaomi://" + a.deviceID
-	if encoded := query.Encode(); encoded != "" {
-		source += "?" + encoded
+
+	// 完整 URL 与裸标识统一走 URL 解析，合并参数而非二次拼接。
+	source := raw
+	if !strings.HasPrefix(source, "xiaomi://") {
+		source = "xiaomi://" + source
 	}
+	parsed, err := url.Parse(source)
+	if err != nil {
+		return "", fmt.Errorf("小米设备地址非法: %w", err)
+	}
+	query := parsed.Query()
+	if strings.TrimSpace(a.modelID) != "" && query.Get("model") == "" {
+		query.Set("model", a.modelID)
+	}
+	if transcode && query.Get("transcode") == "" {
+		query.Set("transcode", a.targetCodec)
+	}
+	parsed.RawQuery = query.Encode()
+	source = parsed.String()
+
 	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, source); err != nil {
 		return "", err
 	}
