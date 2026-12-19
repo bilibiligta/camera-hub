@@ -17,6 +17,14 @@ HTTP_PORT="$(bashio::config 'http_port')"
 RECORD_PATH="$(bashio::config 'record_path')"           # go2rtc 本地临时/快照目录
 RECORDING_PATH="$(bashio::config 'recording_path')"     # 核心录像根路径（可指向 /share 下的 NAS 挂载）
 LOG_LEVEL="$(bashio::config 'log_level')"
+# GB28181 平台端（SIP UAS）：默认关闭，开启后国标设备可直接注册进本程序
+GB28181_ENABLED="$(bashio::config 'gb28181_enabled')"
+GB28181_SERVER_ID="$(bashio::config 'gb28181_server_id')"
+GB28181_REALM="$(bashio::config 'gb28181_realm')"
+GB28181_PASSWORD="$(bashio::config 'gb28181_password')"
+GB28181_MEDIA_TRANSPORT="$(bashio::config 'gb28181_media_transport')"
+GB28181_PORT_RANGE="$(bashio::config 'gb28181_port_range')"
+GB28181_STRICT_AUTH="$(bashio::config 'gb28181_strict_auth')"
 
 # ---------------- 导出给核心进程 ----------------
 export CAMERA_HUB_HTTP_ADDR=":${HTTP_PORT}"
@@ -31,6 +39,13 @@ export CAMERA_HUB_XIAOMI_PASSWORD="${XIAOMI_PASSWORD}"
 export CAMERA_HUB_RECORD_PATH="${RECORDING_PATH}"
 export CAMERA_HUB_GO2RTC_URL="http://127.0.0.1:1984"
 export CAMERA_HUB_LOG_LEVEL="${LOG_LEVEL}"
+export CAMERA_HUB_GB28181_ENABLED="${GB28181_ENABLED}"
+export CAMERA_HUB_GB28181_SERVER_ID="${GB28181_SERVER_ID}"
+export CAMERA_HUB_GB28181_REALM="${GB28181_REALM}"
+export CAMERA_HUB_GB28181_PASSWORD="${GB28181_PASSWORD}"
+export CAMERA_HUB_GB28181_MEDIA_TRANSPORT="${GB28181_MEDIA_TRANSPORT}"
+export CAMERA_HUB_GB28181_PORT_RANGE="${GB28181_PORT_RANGE}"
+export CAMERA_HUB_GB28181_STRICT_AUTH="${GB28181_STRICT_AUTH}"
 
 # ---------------- 目录准备 ----------------
 CONF_DIR="/data/camera-hub"
@@ -59,6 +74,15 @@ go2rtc:
   api_url: "${CAMERA_HUB_GO2RTC_URL}"
 record:
   dir: "${CAMERA_HUB_RECORD_PATH}"
+gb28181:
+  enabled: "${CAMERA_HUB_GB28181_ENABLED}"
+  sip_listen: ":5060"
+  server_id: "${CAMERA_HUB_GB28181_SERVER_ID}"
+  realm: "${CAMERA_HUB_GB28181_REALM}"
+  password: "${CAMERA_HUB_GB28181_PASSWORD}"
+  media_transport: "${CAMERA_HUB_GB28181_MEDIA_TRANSPORT}"
+  port_range: "${CAMERA_HUB_GB28181_PORT_RANGE}"
+  strict_auth: "${CAMERA_HUB_GB28181_STRICT_AUTH}"
 YAML
 fi
 
