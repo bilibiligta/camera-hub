@@ -108,7 +108,8 @@
       confirmText: opts.confirmText,
       cancelText: opts.cancelText,
       body: '<p style="margin:0">' + esc(opts.message || '') + '</p>' +
-        (opts.detail ? '<div class="note-box is-warn mt-3">' + CH.icon('info') + '<span>' + opts.detail + '</span></div>' : ''),
+        (opts.detail ? '<div class="mt-3">' + infoHint(opts.detail, 'warn', '补充说明') +
+          '<span class="small muted"> 补充说明</span></div>' : ''),
       onConfirm: opts.onConfirm
     });
   }
@@ -116,6 +117,15 @@
   function noteBox(text, tone, icon) {
     return '<div class="note-box' + (tone ? ' is-' + tone : '') + '">' +
       CH.icon(icon || 'info') + '<span>' + text + '</span></div>';
+  }
+
+  /* 信息按钮：默认只显示一个 ⓘ 图标，hover/focus 时才展开气泡，不占布局。
+   * text 允许 HTML（各视图传入的是静态安全文案）。tone 可选 warn/danger/ok。 */
+  function infoHint(text, tone, label) {
+    var cls = tone ? ' is-' + tone : '';
+    var aria = label ? esc(label) : '查看说明';
+    return '<span class="info-hint' + cls + '" tabindex="0" role="button" aria-label="' + aria + '">' +
+      'i<span class="info-hint-bubble' + cls + '" role="tooltip">' + text + '</span></span>';
   }
 
   function emptyState(title, desc, icon) {
@@ -172,6 +182,7 @@
     openModal: openModal,
     confirm: confirm,
     noteBox: noteBox,
+    infoHint: infoHint,
     emptyState: emptyState,
     pageHead: pageHead,
     devicePickerHTML: devicePickerHTML,
