@@ -168,7 +168,11 @@
 
   function statusBadge(device) {
     if (!device.Online || !device.Enabled) {
-      return '<span class="badge badge-danger badge-dot">离线</span>';
+      // 离线时把流注册失败原因挂到信息按钮 hover 显示，避免用户只看到笼统的"离线"。
+      var reason = device.StreamError
+        ? '流未就绪：' + esc(device.StreamError) + '。请检查设备地址与 go2rtc 连接。'
+        : '流尚未注册成功或设备已停用。';
+      return '<span class="badge badge-danger badge-dot">离线</span>' + infoHint(reason, 'warn', '离线原因');
     }
     return '<span class="badge badge-ok badge-dot">在线</span>';
   }
