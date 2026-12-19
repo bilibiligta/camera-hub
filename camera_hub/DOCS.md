@@ -33,6 +33,17 @@
 | `record_path` | str | `/data/record` | go2rtc 本地临时/快照目录（位于加载项 `/data` 内，不经过 NAS） |
 | `recording_path` | str | `/data/recordings` | **核心录像根路径**；默认写加载项 `/data`，用 NAS 时改为 `/share` 下的 NAS 挂载子目录（见第 9 节） |
 | `log_level` | enum | info | 日志级别：trace/debug/info/warning/error |
+| `gb28181_enabled` | bool | false | 是否启用 GB28181 国标服务器（SIP UAS），开启后国标设备可直接注册进本程序 |
+| `gb28181_server_id` | str | `34020000002000000001` | 20 位 SIP 服务器编号（设备端填写的"平台编号"） |
+| `gb28181_realm` | str | `3402000000` | SIP 摘要认证域 |
+| `gb28181_password` | str | 空 | 设备注册认证密码；启用国标时必填，仅存环境变量、不落盘 |
+| `gb28181_media_transport` | enum | udp | 媒体传输：udp / tcp-passive / tcp-active |
+| `gb28181_port_range` | str | `30000-30050` | RTP 媒体端口池范围 |
+| `gb28181_strict_auth` | bool | true | 严格认证；无密码时拒绝注册（fail-closed） |
+
+> **小米云台与对讲**：内置 go2rtc 为带小米 PTZ 补丁的 fork（PR #2531），支持小米云台方向控制与 cs2 双向对讲。云台仍遵循"人工按压才动"原则，算法事件不会驱动。小米账号登录需在 go2rtc WebUI（`http://<HA主机>:1984`）完成一次（可能需短信/邮件验证码），之后设备即可用 `xiaomi://` 源接入；账号凭据仅存 go2rtc 本地，不经过本平台。
+
+> **GB28181 国标服务器**：启用后本程序作为国标平台（SIP UAS）。在国标摄像头/录像机的"平台接入"页填写：SIP 服务器地址（HA 主机 IP）、端口 5060、服务器编号 `gb28181_server_id`、认证域 `gb28181_realm`、密码 `gb28181_password`，设备即可注册。注册成功的设备出现在"设备"页。国标设备仅用于视频点流，告警只提醒、不驱动执行器。启用前请确认 5060/30000-30050 端口未被占用。
 
 ---
 
@@ -43,6 +54,8 @@
 | 8020 | camera-hub | REST API `/api/v1` + Web UI（默认，可在配置页修改） |
 | 1984 | go2rtc | HTTP API / WebRTC 信令 |
 | 8554 | go2rtc | RTSP 流输出 |
+| 5060/tcp+udp | GB28181 | SIP 注册端口（仅 `gb28181_enabled=true` 时监听） |
+| 30000-30050/udp | GB28181 | RTP 媒体端口池（按 `gb28181_port_range` 配置） |
 
 - 以上端口使用宿主机网络直接监听。
 - **不要**在路由器上把这些端口映射到公网；仅在内网或 VPN 内访问管理界面。
