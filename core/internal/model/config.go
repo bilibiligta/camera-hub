@@ -27,6 +27,9 @@ type Config struct {
 	DevicesFile string
 	// SettingsFile 是可写设置的本地持久化文件（录像路径、算法配置等，权限 0600）。
 	SettingsFile string
+	// EmbedTokenFile 是嵌入令牌的本地持久化文件（只存摘要，权限 0600）。
+	// 命令行 -embed-token-file 优先；默认 /data/camera-hub/embed_tokens.json。
+	EmbedTokenFile string
 }
 
 // AlgorithmConfig 是算法配置。Action 只能是 notify（仅提醒），
@@ -312,9 +315,10 @@ func DefaultConfig() *Config {
 			StrictAuth:         true,
 			StreamSourceListen: "127.0.0.1:19850",
 		},
-		Auth:         AuthConfig{PBKDF2Iterations: 100000},
-		DevicesFile:  "devices.json",
-		SettingsFile: "settings.json",
+		Auth:           AuthConfig{PBKDF2Iterations: 100000},
+		DevicesFile:    "devices.json",
+		SettingsFile:   "settings.json",
+		EmbedTokenFile: "/data/camera-hub/embed_tokens.json",
 		Safety: SafetyConfig{
 			PTZMaxDurationMS:  2000,
 			PTZCooldownMS:     1000,
@@ -421,11 +425,16 @@ func LoadConfig(path string) (*Config, error) {
 	// 避免一个错误的环境变量导致整个摄像头平台（含 RTSP/ONVIF）不可用。
 	cfg.DevicesFile = getString(root, "devices_file", cfg.DevicesFile)
 	cfg.SettingsFile = getString(root, "settings_file", cfg.SettingsFile)
+	// 嵌入令牌文件路径：命令行 -embed-token-file 优先级更高（在 main 中覆盖）。
+	cfg.EmbedTokenFile = getString(root, "embed_token_file", cfg.EmbedTokenFile)
 	if cfg.DevicesFile == "" || strings.HasPrefix(cfg.DevicesFile, "<") {
 		cfg.DevicesFile = "devices.json"
 	}
 	if cfg.SettingsFile == "" || strings.HasPrefix(cfg.SettingsFile, "<") {
 		cfg.SettingsFile = "settings.json"
+	}
+	if cfg.EmbedTokenFile == "" || strings.HasPrefix(cfg.EmbedTokenFile, "<") {
+		cfg.EmbedTokenFile = "/data/camera-hub/embed_tokens.json"
 	}
 	if section := getMap(root, "safety"); section != nil {
 		cfg.Safety.PTZMaxDurationMS = getInt(section, "ptz_max_duration_ms", cfg.Safety.PTZMaxDurationMS)
