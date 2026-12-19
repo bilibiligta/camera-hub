@@ -71,6 +71,23 @@ func (r *Recorder) Plan(deviceID string) (model.RecordingPlan, bool) {
 	return plan, ok
 }
 
+// DeletePlan 移除某设备的录像策略（设备删除时清理，避免残留僵尸策略）。
+func (r *Recorder) DeletePlan(deviceID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.plans, deviceID)
+}
+
+// SetDir 更新录像根路径（recording_path 变化时调用，后续录像写入新目录）。
+func (r *Recorder) SetDir(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.config.Dir = dir
+}
+
 // Plans 返回所有录像计划快照。
 func (r *Recorder) Plans() []model.RecordingPlan {
 	r.mu.Lock()
