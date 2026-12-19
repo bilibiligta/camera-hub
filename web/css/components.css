@@ -239,6 +239,81 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .note-box.is-ok { background: var(--ok-soft); color: var(--ok); }
 .note-box strong { font-weight: 700; }
 
+/* 信息按钮 + 悬浮气泡：默认只显示一个 ⓘ 图标，不占布局；
+ * 鼠标 hover 或键盘 focus 时才展开气泡，移开即收起。 */
+.info-hint {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  vertical-align: middle;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: help;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+.info-hint:hover, .info-hint:focus-visible {
+  color: var(--primary);
+  border-color: var(--primary);
+  outline: none;
+}
+.info-hint:focus-visible { box-shadow: var(--ring); }
+.info-hint svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; }
+.info-hint.is-warn { color: var(--warn); border-color: var(--warn); }
+.info-hint.is-danger { color: var(--danger); border-color: var(--danger); }
+.info-hint.is-ok { color: var(--ok); border-color: var(--ok); }
+
+.info-hint-bubble {
+  position: absolute;
+  z-index: 60;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 300px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.6;
+  text-align: left;
+  white-space: normal;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s ease;
+}
+.info-hint-bubble.is-warn { border-left: 3px solid var(--warn); }
+.info-hint-bubble.is-danger { border-left: 3px solid var(--danger); }
+.info-hint-bubble.is-ok { border-left: 3px solid var(--ok); }
+.info-hint-bubble strong { font-weight: 700; }
+.info-hint:hover .info-hint-bubble,
+.info-hint:focus .info-hint-bubble,
+.info-hint:focus-within .info-hint-bubble {
+  visibility: visible;
+  opacity: 1;
+}
+.info-hint-bubble::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 6px solid transparent;
+  border-top-color: var(--border);
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
