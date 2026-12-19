@@ -6,6 +6,7 @@
   var state = { role: 'view', unlocked: false, configured: false, firstRun: false };
   var restoring = false;
   var lastUnauthorized = 0;
+  var setupSuccessHandlers = [];
 
   var ROLE_LABELS = {
     admin: '管理员', view: '仅查看', viewer: '仅查看',
@@ -21,6 +22,18 @@
   function roleLabel(role) { return ROLE_LABELS[role] || '仅查看'; }
   function isAdmin() { return state.unlocked && state.role === 'admin'; }
   function emit() { CH.store.emit('auth'); }
+
+  /* 后端返回 503 首启状态时标记向导态；供非鉴权路径（如数据加载）复用 */
+  function markFirstRun() {
+    state.firstRun = true;
+    state.configured = false;
+    emit();
+  }
+
+  /* 首次设置成功后的回调：让数据加载方重新拉取真实数据 */
+  function onSetupSuccess(fn) {
+    if (typeof fn === 'function' && setupSuccessHandlers.indexOf(fn) < 0) setupSuccessHandlers.push(fn);
+  }
 
   function gateHTML() {
     if (isAdmin()) {
@@ -76,8 +89,7 @@
       return false;
     }).catch(function (err) {
       if (err.status === 503) {
-        state.firstRun = true;
-        state.configured = false;
+        markFirstRun();
         CH.ui.toast('后端处于首次启动状态，请先设置管理员令牌', 'warn');
         openModal('setup');
       } else if (err.status === 401) {
@@ -92,6 +104,8 @@
 
   function openModal(mode) {
     var setup = mode === 'setup';
+    // restore() 与数据加载可能同时识别出首启状态，避免重复叠加两个设置弹窗
+    if (setup && document.querySelector('[data-auth-modal="setup"]')) return function () {};
     var body =
       '<div class="note-box is-warn">' + CH.icon('info') +
         '<span>令牌由后端配置或首次启动向导生成；输入后仅保存在<strong>本机浏览器 localStorage</strong>，' +
@@ -104,7 +118,7 @@
       '<p class="field-hint mt-2">角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
       '「一键安全停」仍需有效令牌，但任何角色的家庭成员都可使用。</p>';
 
-    CH.ui.openModal({
+    var closeFn = CH.ui.openModal({
       title: setup ? '首次设置管理员令牌' : '使用令牌登录',
       subtitle: setup ? '后端首次启动，必须设置管理员令牌' : '写操作需要管理员令牌',
       icon: 'key',
@@ -133,6 +147,11 @@
           CH.ui.toast(setup ? '管理员令牌已设置并登录' :
             '已登录，当前角色：' + roleLabel(state.role), 'ok');
           CH.router.render();
+          if (setup) {
+            setupSuccessHandlers.slice().forEach(function (fn) {
+              try { fn(data); } catch (e) { console.error('[auth setup handler]', e); }
+            });
+          }
           return false;
         }).catch(function (err) {
           if (err.status === 503) return fail('后端尚未设置管理员令牌，请改为首启设置');
@@ -140,6 +159,13 @@
         });
       }
     });
+    // 标记首启弹窗，供去重判断；关闭时元素随之移除，标记自动失效
+    if (setup) {
+      var backdrops = document.querySelectorAll('.modal-backdrop');
+      var active = backdrops[backdrops.length - 1];
+      if (active) active.setAttribute('data-auth-modal', 'setup');
+    }
+    return closeFn;
   }
 
   function requireAdmin(actionName) {
@@ -197,6 +223,8 @@
     gateHTML: gateHTML,
     firstRunHTML: firstRunHTML,
     openModal: openModal,
+    markFirstRun: markFirstRun,
+    onSetupSuccess: onSetupSuccess,
     requireAdmin: requireAdmin,
     logout: logout,
     restore: restore,
