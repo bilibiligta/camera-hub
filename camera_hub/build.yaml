@@ -1,12 +1,8 @@
 # camera-hub HAOS 加载项构建定义
-# 基础镜像使用 Home Assistant 官方 base（内置 bashio / su-exec，便于非 root 运行）。
+# 基础镜像走南京大学 ghcr 加速源（大陆网络可达，实测返回多架构 manifest）。
+# 内置 bashio / su-exec，便于非 root 运行。
 build_from:
-  amd64: "ghcr.io/home-assistant/base:3.24"
-  aarch64: "ghcr.io/home-assistant/base:3.24"
+  amd64: "ghcr.nju.edu.cn/home-assistant/base:3.24"
+  aarch64: "ghcr.nju.edu.cn/home-assistant/base:3.24"
 
-# 构建参数
-args:
-  GO2RTC_VERSION: "1.11.0"
-
-# 源码随加载项目录自带（camera_hub/core/），构建时无需联网拉取仓库源码。
-# go2rtc 二进制在构建阶段从官方 release 下载（见 Dockerfile）。
+# 预编译二进制随仓库分发，无需 GO2RTC_VERSION 等构建参数。
