@@ -148,6 +148,8 @@
       { deviceId: 'device-YOUR_GATE', days: [1, 2, 3, 4, 5, 6, 0], start: '00:00', end: '24:00', enabled: false }
     ],
     settings: defaultSettings(),
+    // GB28181 平台端状态：由后端 /api/v1/gb28181/status 填充，默认未启用
+    gb28181: { enabled: false, devices: [] },
     eventRules: defaultRules(),
     selectedDeviceId: 'device-YOUR_DOORBELL',
     streamProfile: 'main',
