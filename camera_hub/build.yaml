@@ -6,7 +6,7 @@ build_from:
 
 # 构建参数
 args:
-  GO2RTC_VERSION: "1.15.0"
+  GO2RTC_VERSION: "1.11.0"
 
 # 源码随加载项目录自带（camera_hub/core/），构建时无需联网拉取仓库源码。
 # go2rtc 二进制在构建阶段从官方 release 下载（见 Dockerfile）。
