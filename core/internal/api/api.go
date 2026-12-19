@@ -46,6 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/events/rules", s.authRequired(s.handleEventRules))
 	mux.HandleFunc("/api/v1/settings", s.authRequired(s.handleSettings))
 	mux.HandleFunc("/api/v1/auth/session", s.handleAuthSession)
+	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/v1/safety/status", s.authRequired(s.handleSafetyStatus))
 	mux.HandleFunc("/api/v1/safety/stop", s.authRequired(s.handleSafetyStop))
 	mux.HandleFunc("/api/v1/safety/restore", s.authRequired(s.handleSafetyRestore))
@@ -98,8 +99,10 @@ func writeError(w http.ResponseWriter, status int, err error) {
 
 func statusForError(err error) int {
 	switch {
-	case errors.Is(err, model.ErrUnauthorized):
+	case errors.Is(err, model.ErrUnauthorized), errors.Is(err, model.ErrInvalidCredentials):
 		return http.StatusUnauthorized
+	case errors.Is(err, model.ErrAccountLocked):
+		return http.StatusTooManyRequests
 	case errors.Is(err, model.ErrNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, model.ErrDisabled):
@@ -130,24 +133,25 @@ func decodeJSON(r *http.Request, target interface{}) error {
 	return nil
 }
 
-// handleSetup 首次启动时设置管理员令牌，无默认口令。
+// handleSetup 首次启动时设置管理员账号（用户名+密码），无默认口令。
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST"))
 		return
 	}
 	if !s.auth.FirstRun() {
-		writeError(w, http.StatusForbidden, fmt.Errorf("管理员凭据已设置"))
+		writeError(w, http.StatusForbidden, fmt.Errorf("管理员账号已设置"))
 		return
 	}
 	var body struct {
-		Token string `json:"token"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		handleError(w, err)
 		return
 	}
-	if err := s.auth.Setup(body.Token); err != nil {
+	if err := s.auth.Setup(body.Username, body.Password); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -167,12 +171,15 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
-		var cfg model.DeviceConfig
-		if err := decodeJSON(r, &cfg); err != nil {
+		var payload devicePayload
+		if err := decodeJSON(r, &payload); err != nil {
 			handleError(w, err)
 			return
 		}
-		if err := s.hub.AddDevice(r.Context(), cfg); err != nil {
+		if strings.TrimSpace(payload.ID) == "" {
+			payload.ID = fmt.Sprintf("dev-%d", time.Now().UnixNano())
+		}
+		if err := s.hub.AddDevice(r.Context(), payload.toConfig()); err != nil {
 			handleError(w, err)
 			return
 		}
@@ -221,12 +228,14 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
-		var cfg model.DeviceConfig
-		if err := decodeJSON(r, &cfg); err != nil {
+		var payload devicePayload
+		if err := decodeJSON(r, &payload); err != nil {
 			handleError(w, err)
 			return
 		}
-		if err := s.hub.UpdateDevice(r.Context(), id, cfg); err != nil {
+		// 路径 id 为权威；凭据字段留空表示保留原值（由 Hub.UpdateDevice 合并）。
+		payload.ID = id
+		if err := s.hub.UpdateDevice(r.Context(), id, payload.toConfig()); err != nil {
 			handleError(w, err)
 			return
 		}
@@ -753,12 +762,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				Days  int `json:"days"`
 				MaxGB int `json:"max_gb"`
 			} `json:"record"`
+			RecordingPath string `json:"recording_path"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			handleError(w, err)
 			return
 		}
-		if err := s.hub.UpdateRecordSettings(r.Context(), body.Record.Days, body.Record.MaxGB); err != nil {
+		if err := s.hub.UpdateRecordSettings(r.Context(), body.Record.Days, body.Record.MaxGB, body.RecordingPath); err != nil {
 			handleError(w, err)
 			return
 		}
@@ -768,26 +778,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleAuthSession 提供鉴权占位：POST 校验令牌，GET 返回当前会话角色。
-// 本接口没有 authRequired 包装，否则前端无法用它登录。
+// handleAuthSession 提供登录与会话查询：POST 校验用户名密码并签发会话 token，
+// GET 返回当前会话角色。本接口没有 authRequired 包装，否则前端无法用它登录。
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		_, role, err := s.auth.Authenticate(r.Header.Get("Authorization"))
-		if err != nil {
-			handleError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"authenticated": true, "role": string(role)})
-	case http.MethodPost:
-		var body struct {
-			Token string `json:"token"`
-		}
-		if err := decodeJSON(r, &body); err != nil {
-			handleError(w, err)
-			return
-		}
-		userID, role, err := s.auth.Authenticate("Bearer " + strings.TrimSpace(body.Token))
+		userID, role, err := s.auth.Authenticate(r.Header.Get("Authorization"))
 		if err != nil {
 			handleError(w, err)
 			return
@@ -797,9 +793,42 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 			"role":          string(role),
 			"user_id":       userID,
 		})
+	case http.MethodPost:
+		var body struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			handleError(w, err)
+			return
+		}
+		token, userID, role, err := s.auth.Login(body.Username, body.Password)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"authenticated": true,
+			"role":          string(role),
+			"token":         token,
+			"user_id":       userID,
+		})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET/POST"))
 	}
+}
+
+// handleAuthLogout 使当前会话 token 立即失效（登出/401 调用）。
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST"))
+		return
+	}
+	if err := s.auth.Logout(r.Header.Get("Authorization")); err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -917,24 +946,37 @@ func (s *Server) handleSafety(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": s.hub.Algorithms().Enabled()})
+		writeJSON(w, http.StatusOK, s.hub.AlgorithmSettings())
 	case http.MethodPost:
 		if err := requireAdmin(r); err != nil {
 			handleError(w, err)
 			return
 		}
 		var body struct {
-			Enabled bool `json:"enabled"`
+			Enabled    bool    `json:"enabled"`
+			Model      string  `json:"model"`
+			Confidence float64 `json:"confidence"`
+			Action     string  `json:"action"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			handleError(w, err)
 			return
 		}
-		if err := s.hub.Algorithms().SetEnabled(r.Context(), body.Enabled); err != nil {
+		if body.Action != "" && !model.ValidAlgorithmAction(body.Action) {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作"))
+			return
+		}
+		cfg := model.AlgorithmConfig{
+			Enabled:    body.Enabled,
+			Model:      body.Model,
+			Confidence: body.Confidence,
+			Action:     body.Action,
+		}
+		if err := s.hub.UpdateAlgorithmSettings(r.Context(), cfg); err != nil {
 			handleError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"enabled": s.hub.Algorithms().Enabled()})
+		writeJSON(w, http.StatusOK, s.hub.AlgorithmSettings())
 	default:
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET/POST"))
 	}
