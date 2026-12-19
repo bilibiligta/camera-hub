@@ -92,6 +92,18 @@
     };
   }
 
+  /* 后端 Event 使用 snake_case（device_id/type/timestamp/data），前端统一为驼峰。 */
+  function normalizeEvent(e) {
+    var ts = e.Timestamp || e.timestamp || new Date().toISOString();
+    return {
+      ID: e.ID || e.id || ('event-' + ts),
+      DeviceID: e.DeviceID || e.device_id || '',
+      Type: e.Type || e.type || 'motion',
+      Timestamp: ts,
+      Data: e.Data || e.data || {}
+    };
+  }
+
   /* 后端首启拦截会返回 503，错误体为 "first run: admin credential not configured"。
    * 这不是"连接失败"，应引导用户完成首次管理员账号设置。 */
   function isFirstRunError(err) {
@@ -108,9 +120,11 @@
       CH.router.render();
       return Promise.resolve();
     }
+    // 事件列表单独容错：即使事件接口异常也不能拖垮整批加载、误报"后端连接失败"。
+    var eventsPromise = api.loadEvents().catch(function () { return []; });
     return Promise.all([
       api.loadDevices(),
-      api.loadEvents(),
+      eventsPromise,
       api.loadSettings(),
       api.loadRecordings(),
       api.loadStorage(),
@@ -124,7 +138,9 @@
       if (Array.isArray(devices) && devices.length) {
         CH.store.state.devices = devices.map(normalizeDevice);
       }
-      if (Array.isArray(events) && events.length) CH.store.state.events = events;
+      if (Array.isArray(events)) {
+        CH.store.state.events = events.length ? events.map(normalizeEvent) : [];
+      }
       if (settings && typeof settings === 'object') {
         CH.store.state.settings = Object.assign({}, CH.store.defaultSettings(), settings);
         // 后端字段 recording_path -> 前端 recordingPath
