@@ -18,7 +18,36 @@ type Config struct {
 	MQTT MQTTConfig
 	Auth AuthConfig
 	Safety SafetyConfig
+	Algorithms AlgorithmConfig
+
+	// DevicesFile 是设备配置的本地持久化文件（仅存 /data 本地，权限 0600）。
+	DevicesFile string
+	// SettingsFile 是可写设置的本地持久化文件（录像路径、算法配置等，权限 0600）。
+	SettingsFile string
 }
+
+// AlgorithmConfig 是算法配置。Action 只能是 notify（仅提醒），
+// 永不接受任何执行器动作，从结构层面杜绝算法驱动云台/对讲。
+type AlgorithmConfig struct {
+	Enabled    bool
+	Model      string  // 预留：模型标识，当前版本不加载任何模型
+	Confidence float64 // 置信度阈值，范围 (0,1]
+	Action     string  // 只允许 "notify"
+}
+
+// NormalizeAlgorithm 把算法配置归一化到安全默认；非法动作一律回退为 notify。
+func NormalizeAlgorithm(cfg AlgorithmConfig) AlgorithmConfig {
+	if cfg.Confidence <= 0 || cfg.Confidence > 1 {
+		cfg.Confidence = 0.7
+	}
+	if cfg.Action != "notify" {
+		cfg.Action = "notify"
+	}
+	return cfg
+}
+
+// ValidAlgorithmAction 判断事件动作是否合法（仅 notify）。
+func ValidAlgorithmAction(action string) bool { return action == "notify" }
 
 // TranscodeConfig 控制 H.265 -> H.264 转码路数。
 // J3455 硬转码能力有限，默认最多 1 路，超出路数的流回退为不转码。
@@ -81,6 +110,18 @@ type DeviceConfig struct {
 	Capabilities Capabilities
 }
 
+// IsPlaceholder 判断是否为示例配置中的占位设备（关键字段以 < 开头）。
+// 此类设备不应加载，避免前端出现"演示设备"占位提示。
+func (c DeviceConfig) IsPlaceholder() bool {
+	fields := []string{c.ID, c.Name, c.RTSPURL, c.ONVIFEndpoint, c.GB28181DeviceID, c.XiaomiDeviceID, c.Username}
+	for _, value := range fields {
+		if strings.HasPrefix(strings.TrimSpace(value), "<") {
+			return true
+		}
+	}
+	return false
+}
+
 // RecordConfig 控制本地录像。Audio 默认 false，且开启需管理员会话（见 control/session.go）。
 type RecordConfig struct {
 	Dir                 string
@@ -100,10 +141,13 @@ type MQTTConfig struct {
 	Password  string
 }
 
-// AuthConfig 管理管理员令牌。Token 为空时进入首次启动设置流程，拒绝一切业务接口。
+// AuthConfig 管理管理员账号。UserFile 只保存用户名与密码摘要，绝不保存明文。
+// TokenFile 仅为兼容旧配置占位符而保留，作为 UserFile 的回退来源。
+// PBKDF2Iterations 为密码派生迭代次数，<=0 时使用安全默认（10 万次）。
 type AuthConfig struct {
-	Token     string
-	TokenFile string
+	UserFile         string
+	TokenFile        string
+	PBKDF2Iterations int
 }
 
 // SafetyConfig 是安全策略。所有默认值偏向安全，且运行期"一键安全停"优先级最高。
@@ -149,8 +193,13 @@ func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{Listen: "127.0.0.1:8080", ReadTimeoutMS: 10000, WriteTimeoutMS: 10000},
 		Go2RTC: Go2RTCConfig{Enabled: true},
-		Record: RecordConfig{Dir: "recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
-		Transcode: TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
+		// 录像默认落在 HA 加载项 /data 挂载点；部署层可挂载 NAS 到该目录。
+		Record:       RecordConfig{Dir: "/data/recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
+		Transcode:    TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
+		Algorithms:   AlgorithmConfig{Enabled: false, Model: "", Confidence: 0.7, Action: "notify"},
+		Auth:         AuthConfig{PBKDF2Iterations: 100000},
+		DevicesFile:  "devices.json",
+		SettingsFile: "settings.json",
 		Safety: SafetyConfig{
 			PTZMaxDurationMS: 2000,
 			PTZCooldownMS:    1000,
@@ -195,7 +244,7 @@ func LoadConfig(path string) (*Config, error) {
 	// record.dir 支持 ${CAMERA_HUB_RECORD_PATH} 环境变量（部署层挂载 NAS 后的本地路径）。
 	// 环境变量未设置时 ExpandEnv 会得到空串；未替换的示例占位符也要回退，保证开箱可用。
 	if cfg.Record.Dir == "" || strings.HasPrefix(cfg.Record.Dir, "<") {
-		cfg.Record.Dir = "recordings"
+		cfg.Record.Dir = "/data/recordings"
 	}
 	if section := getMap(root, "transcode"); section != nil {
 		cfg.Transcode.Enabled = getBool(section, "enabled", cfg.Transcode.Enabled)
@@ -216,8 +265,33 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.MQTT.Password = getString(section, "password", cfg.MQTT.Password)
 	}
 	if section := getMap(root, "auth"); section != nil {
-		cfg.Auth.Token = getString(section, "token", cfg.Auth.Token)
-		cfg.Auth.TokenFile = getString(section, "token_file", cfg.Auth.TokenFile)
+		cfg.Auth.UserFile = getString(section, "user_file", cfg.Auth.UserFile)
+		// 兼容旧配置：token_file 占位符视为 user_file 的回退来源。
+		if cfg.Auth.UserFile == "" || strings.HasPrefix(cfg.Auth.UserFile, "<") {
+			cfg.Auth.UserFile = getString(section, "token_file", cfg.Auth.UserFile)
+		}
+		cfg.Auth.PBKDF2Iterations = getInt(section, "pbkdf2_iterations", cfg.Auth.PBKDF2Iterations)
+	}
+	if cfg.Auth.PBKDF2Iterations < 1 {
+		cfg.Auth.PBKDF2Iterations = 100000
+	}
+	if cfg.Auth.PBKDF2Iterations > 1000000 {
+		cfg.Auth.PBKDF2Iterations = 1000000 // 防止配置把登录耗时拖到不可用
+	}
+	if section := getMap(root, "algorithms"); section != nil {
+		cfg.Algorithms.Enabled = getBool(section, "enabled", cfg.Algorithms.Enabled)
+		cfg.Algorithms.Model = getString(section, "model", cfg.Algorithms.Model)
+		cfg.Algorithms.Confidence = getFloat(section, "confidence", cfg.Algorithms.Confidence)
+		cfg.Algorithms.Action = getString(section, "action", cfg.Algorithms.Action)
+	}
+	cfg.Algorithms = NormalizeAlgorithm(cfg.Algorithms)
+	cfg.DevicesFile = getString(root, "devices_file", cfg.DevicesFile)
+	cfg.SettingsFile = getString(root, "settings_file", cfg.SettingsFile)
+	if cfg.DevicesFile == "" || strings.HasPrefix(cfg.DevicesFile, "<") {
+		cfg.DevicesFile = "devices.json"
+	}
+	if cfg.SettingsFile == "" || strings.HasPrefix(cfg.SettingsFile, "<") {
+		cfg.SettingsFile = "settings.json"
 	}
 	if section := getMap(root, "safety"); section != nil {
 		cfg.Safety.PTZMaxDurationMS = getInt(section, "ptz_max_duration_ms", cfg.Safety.PTZMaxDurationMS)
@@ -269,6 +343,10 @@ func LoadConfig(path string) (*Config, error) {
 				Record: getBool(caps, "record", false),
 				Events: getBool(caps, "events", false),
 			}
+		}
+		// 示例配置中的 <...> 占位设备不加载，避免前端出现"演示设备"占位提示。
+		if device.IsPlaceholder() {
+			continue
 		}
 		if device.ID == "" || !device.Protocol.Valid() {
 			return nil, fmt.Errorf("设备配置项缺少合法 id 或 protocol")
