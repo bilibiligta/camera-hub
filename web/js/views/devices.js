@@ -160,9 +160,10 @@
     }).join('');
 
     var body =
-      '<div class="note-box">' + CH.icon('info') +
-        '<span>设备凭据由后端保存在本机 /data，前端不留存；编辑时密码留空即保留原凭据。' +
-        '小米设备由用户本地的 <strong>go2rtc 账号</strong>方式接入，请在“设备本地标识”填写 go2rtc 中的流标识。</span></div>' +
+      '<div>' + CH.ui.infoHint(
+        '设备凭据由后端保存在本机 /data，前端不留存；编辑时密码留空即保留原凭据。' +
+        '小米设备由用户本地的 <strong>go2rtc 账号</strong>方式接入，请在“设备本地标识”填写 go2rtc 中的流标识。', '', '设备填写说明') +
+        '<span class="small muted"> 填写说明</span></div>' +
       '<div class="field mt-4"><label for="dev-name">设备名称</label>' +
         '<input id="dev-name" name="name" type="text" placeholder="给设备起个好记的名字" ' +
         'value="' + CH.ui.esc(editing ? d.Name : '') + '" required></div>' +
