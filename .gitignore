@@ -3,6 +3,7 @@
 **/.env
 *.env.local
 config.yaml
+!camera_hub/config.yaml
 !deploy/haos-addon/config.yaml
 deploy/docker/config/
 deploy/docker/record/
@@ -12,6 +13,9 @@ auth_tokens.json
 # --- 二进制产物（体积大，由构建流程生成）---
 bin/
 **/bin/
+# HAOS 加载项需要随仓库分发预编译二进制（大陆网络无法在线编译）
+!camera_hub/bin/
+!camera_hub/bin/*
 *.exe
 *.dll
 *.so
