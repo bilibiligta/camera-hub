@@ -16,19 +16,14 @@
     var alerts = s.events.filter(function (e) { return e.Type === 'baby_cry'; });
     var dnd = s.settings.nightDND;
 
-    var disclaimer =
-      '<section class="baby-disclaimer" role="note">' +
-        CH.icon('alert') +
-        '<div><h2>仅提醒 · 非安全保证 · 不可无人值守依赖</h2>' +
-        '<p>哭声识别属于算法辅助提醒，<strong>不是安全保证，也不是医疗或监护设备</strong>。' +
-        '算法存在漏报与误报：没有提醒不代表没有情况，请按家庭看护习惯定期人工查看。' +
-        '任何提醒都<strong>请人工查看确认</strong>，不要把提醒当作孩子已经得到照顾。</p></div>' +
-      '</section>';
+    var disclaimerText =
+      '<strong>仅提醒 · 非安全保证 · 不可无人值守依赖。</strong>' +
+      '哭声识别属于算法辅助提醒，<strong>不是安全保证，也不是医疗或监护设备</strong>。' +
+      '算法存在漏报与误报：没有提醒不代表没有情况，请按家庭看护习惯定期人工查看。' +
+      '任何提醒都<strong>请人工查看确认</strong>，不要把提醒当作孩子已经得到照顾。' +
+      '<br>本页提醒<strong>不会</strong>驱动云台转动，<strong>不会</strong>自动发起对讲或自动发声安抚；如需操作，必须由人手动完成。';
 
-    var noActuator =
-      '<div class="note-box is-warn">' + CH.icon('shield') +
-        '<span>本页提醒<strong>不会</strong>驱动云台转动，<strong>不会</strong>自动发起对讲或自动发声安抚。' +
-        '如需操作，必须由人手动完成。</span></div>';
+    var disclaimer = CH.ui.infoHint(disclaimerText, 'warn', '安全说明：仅提醒、非安全保证');
 
     var feed = alerts.length ? alerts.map(function (e) {
       return '<div class="event-item">' +
@@ -58,23 +53,24 @@
               '<p>关闭后不再产生该类提醒；不影响画面查看与本地录像。</p></div>' +
             CH.ui.switchHTML('algo-enabled', '启用', s.settings.algorithmEnabled, '', !isAdmin) +
           '</div>' +
-          '<div class="field mt-3"><label for="algo-model">识别模型</label>' +
-            '<select id="algo-model"' + (isAdmin ? '' : ' disabled') + '>' + modelOptions + '</select>' +
-            '<span class="field-hint">预留下拉，可插拔模型；增强模型为占位项，实际以本地部署为准。</span></div>' +
+          '<div class="field mt-3"><label for="algo-model">识别模型 ' +
+            CH.ui.infoHint('预留下拉，可插拔模型；增强模型为占位项，实际以本地部署为准。', '', '识别模型说明') + '</label>' +
+            '<select id="algo-model"' + (isAdmin ? '' : ' disabled') + '>' + modelOptions + '</select></div>' +
           '<div class="volume-row mt-4">' +
-            '<div class="row-between"><label class="small strong" for="algo-confidence">置信度阈值</label>' +
+            '<div class="row-between"><label class="small strong" for="algo-confidence">置信度阈值 ' +
+            CH.ui.infoHint('阈值越高越保守（漏报可能增加）；所有提醒仍需人工确认。', '', '置信度说明') + '</label>' +
             '<span class="mono" id="algo-confidence-value">' + confidencePct + '%</span></div>' +
             '<input id="algo-confidence" type="range" min="30" max="95" step="5" value="' + confidencePct + '"' +
               (isAdmin ? '' : ' disabled') + '>' +
-            '<span class="field-hint">阈值越高越保守（漏报可能增加）；所有提醒仍需人工确认。</span>' +
           '</div>' +
-          '<div class="field mt-4"><label for="algo-action">事件动作</label>' +
-            '<input id="algo-action" type="text" value="仅提醒（notify）" readonly>' +
-            '<span class="field-hint">算法事件<strong>只能提醒</strong>，不提供云台、对讲、发声等执行器动作选项；由人确认后手动操作。</span></div>' +
+          '<div class="field mt-4"><label for="algo-action">事件动作 ' +
+            CH.ui.infoHint('算法事件<strong>只能提醒</strong>，不提供云台、对讲、发声等执行器动作选项；由人确认后手动操作。', '', '事件动作说明') + '</label>' +
+            '<input id="algo-action" type="text" value="仅提醒（notify）" readonly></div>' +
           (isAdmin ? '<div class="row mt-4"><button class="button button-primary" type="button" id="algo-save">' +
             CH.icon('check') + '保存算法配置</button></div>' : '') +
-          '<div class="mt-3">' + u.noteBox(
-            '<strong>仅提醒 · 非安全保证 · 不可无人值守依赖。</strong>算法配置不提供任何执行器动作，注入的事件只产生提醒。', 'warn') + '</div>' +
+          '<div class="mt-3">' + CH.ui.infoHint(
+            '<strong>仅提醒 · 非安全保证 · 不可无人值守依赖。</strong>算法配置不提供任何执行器动作，注入的事件只产生提醒。', 'warn', '算法配置安全说明') +
+            '<span class="small muted"> 安全说明</span></div>' +
         '</div>' +
       '</section>';
 
@@ -101,10 +97,9 @@
         '</div>' +
       '</section>';
 
-    return u.pageHead('婴儿监测',
-      '算法提醒仅作辅助，请人工查看确认。',
-      '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>') +
-      disclaimer + noActuator +
+    var headActions = disclaimer +
+      '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
+    return u.pageHead('婴儿监测', '', headActions) +
       '<div class="event-layout"><div>' +
         '<div class="section-title">哭声提醒（' + alerts.length + '）</div>' +
         '<section class="card"><div class="event-feed">' + feed + '</div></section>' +
