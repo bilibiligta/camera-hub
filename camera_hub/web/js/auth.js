@@ -46,9 +46,10 @@
 
   function firstRunHTML() {
     if (!state.firstRun && state.configured) return '';
-    return '<div class="note-box is-warn">' + CH.icon('key') +
-      '<span><strong>首次启动：</strong>后端尚未设置管理员账号，请点击下方「首次设置管理员账号」完成初始化。' +
-      '用户名不可为空，密码至少 12 位且不能与用户名相同，服务端只保存摘要。</span></div>';
+    return '<div>' + CH.ui.infoHint(
+      '<strong>首次启动：</strong>后端尚未设置管理员账号，请点击下方「首次设置管理员账号」完成初始化。' +
+      '用户名不可为空，密码至少 12 位且不能与用户名相同，服务端只保存摘要。', 'warn', '首次启动说明') +
+      '<span class="small muted"> 首次启动 · 点击查看说明</span></div>';
   }
 
   function setSession(data) {
@@ -108,9 +109,11 @@
     // restore() 与数据加载可能同时识别出首启状态，避免重复叠加两个设置弹窗
     if (setup && document.querySelector('[data-auth-modal="setup"]')) return function () {};
     var body =
-      '<div class="note-box is-warn">' + CH.icon('info') +
-        '<span>账号由后端首次启动向导设置；登录成功后会话标识由后端签发，仅保存在<strong>本机浏览器 localStorage</strong>，' +
-        '不会写入源码、不会上传云端。校验接口：<span class="mono">/api/v1/auth/session</span>。</span></div>' +
+      '<div>' + CH.ui.infoHint(
+        '账号由后端首次启动向导设置；登录成功后会话标识由后端签发，仅保存在本机浏览器 localStorage，' +
+        '不会写入源码、不会上传云端。角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
+        '执行器仅在人工按压时动作，算法事件只提醒、不驱动任何物理动作。', 'warn', '登录说明') +
+        '<span class="small muted"> 登录与角色说明</span></div>' +
       '<div class="field mt-4"><label for="auth-username">用户名</label>' +
         '<input id="auth-username" type="text" autocomplete="username" placeholder="请输入用户名"></div>' +
       '<div class="field mt-3"><label for="auth-password">' + (setup ? '设置密码（至少 12 位）' : '密码') + '</label>' +
@@ -118,9 +121,7 @@
         '" placeholder="' + (setup ? '至少 12 位，不能与用户名相同' : '请输入密码') + '"></div>' +
       (setup ? '<div class="field mt-3"><label for="auth-password-2">确认密码</label>' +
         '<input id="auth-password-2" type="password" autocomplete="new-password" placeholder="再次输入密码"></div>' : '') +
-      '<p class="field-hint mt-3" data-auth-error style="color:var(--danger);font-weight:700"></p>' +
-      '<p class="field-hint mt-2">角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
-      '执行器仅在人工按压时动作，算法事件只提醒、不驱动任何物理动作。</p>';
+      '<p class="field-hint mt-3" data-auth-error style="color:var(--danger);font-weight:700"></p>';
 
     var closeFn = CH.ui.openModal({
       title: setup ? '首次设置管理员账号' : '使用用户名密码登录',
@@ -148,7 +149,15 @@
         }
 
         var flow = setup
-          ? CH.api.setup(username, password).then(function () { return CH.api.login(username, password); })
+          ? CH.api.setup(username, password)
+              .catch(function (err) {
+                // 首启设置阶段尚无账号可枚举，后端返回的是校验/落盘真实原因，
+                // 包装后单独抛出，避免被登录阶段的统一文案吞掉。
+                var wrapped = new Error('setup failed');
+                wrapped.setupError = err;
+                throw wrapped;
+              })
+              .then(function () { return CH.api.login(username, password); })
           : CH.api.login(username, password);
         return flow.then(function (data) {
           setSession(data);
@@ -162,9 +171,15 @@
           }
           return false;
         }).catch(function (err) {
+          if (err && err.setupError) {
+            var se = err.setupError;
+            if (se.status === 503) return fail('后端尚未设置管理员账号，请改为首启设置');
+            if (se.status === 429) return fail('尝试次数过多，请 5 分钟后再试');
+            return fail('设置失败：' + (se.message || AUTH_ERROR));
+          }
           if (err.status === 503) return fail('后端尚未设置管理员账号，请改为首启设置');
           if (err.status === 429) return fail('尝试次数过多，请 5 分钟后再试');
-          return fail(AUTH_ERROR); // 统一文案，不做枚举提示
+          return fail(AUTH_ERROR); // 登录阶段统一文案，不区分用户名不存在/密码错误/锁定
         });
       }
     });
