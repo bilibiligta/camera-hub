@@ -64,26 +64,68 @@ type StorageInfo struct {
 	FileCount  int   `json:"file_count"`
 }
 
-// StorageUsage 统计录像目录已用空间与配置配额。
-func StorageUsage(dir string, maxGB int) StorageInfo {
-	used := int64(0)
-	count := 0
-	if dir != "" {
-		_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
-			if err != nil || entry.IsDir() {
-				return nil
-			}
-			if info, err := entry.Info(); err == nil {
-				used += info.Size()
-				count++
-			}
-			return nil
-		})
+// storageUsageCache 缓存目录统计结果，避免页面每次加载都递归遍历录像目录。
+// 录像目录常位于 NAS（SMB/NFS），每个 stat 都是网络往返；文件多时遍历可达数秒，
+// 会拖垮前端 5 秒的加载超时。缓存按目录路径隔离，30 秒内复用。
+var storageUsageCache = struct {
+	sync.Mutex
+	entries map[string]storageUsageEntry
+}{entries: make(map[string]storageUsageEntry)}
+
+type storageUsageEntry struct {
+	info      StorageInfo
+	expireAt  time.Time
+}
+
+const storageUsageTTL = 30 * time.Second
+
+// walkStorageUsage 实际递归统计目录；供缓存未命中时调用。
+func walkStorageUsage(dir string) (used int64, count int) {
+	if dir == "" {
+		return 0, 0
 	}
-	return StorageInfo{
-		UsedBytes:  used,
-		QuotaBytes: int64(maxGB) * 1024 * 1024 * 1024,
-		FileCount:  count,
+	_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil
+		}
+		if info, err := entry.Info(); err == nil {
+			used += info.Size()
+			count++
+		}
+		return nil
+	})
+	return used, count
+}
+
+// StorageUsage 统计录像目录已用空间与配置配额。
+// 结果按目录缓存 30 秒：页面加载可能同时请求 /record/storage 与每台设备的
+// /record/policies，缓存保证同一目录只遍历一次，避免 NAS 上的 stat 风暴。
+func StorageUsage(dir string, maxGB int) StorageInfo {
+	storageUsageCache.Lock()
+	defer storageUsageCache.Unlock()
+	quota := int64(maxGB) * 1024 * 1024 * 1024
+	if entry, ok := storageUsageCache.entries[dir]; ok && time.Now().Before(entry.expireAt) {
+		// 配额可能变化，始终用当前 maxGB 覆盖，只复用遍历得到的 used/count。
+		entry.info.QuotaBytes = quota
+		storageUsageCache.entries[dir] = entry
+		return entry.info
+	}
+	used, count := walkStorageUsage(dir)
+	info := StorageInfo{UsedBytes: used, QuotaBytes: quota, FileCount: count}
+	storageUsageCache.entries[dir] = storageUsageEntry{info: info, expireAt: time.Now().Add(storageUsageTTL)}
+	return info
+}
+
+// InvalidateStorageUsage 在录像写入/删除后主动失效缓存，避免占用数滞后。
+func InvalidateStorageUsage(dir ...string) {
+	storageUsageCache.Lock()
+	defer storageUsageCache.Unlock()
+	if len(dir) == 0 {
+		storageUsageCache.entries = make(map[string]storageUsageEntry)
+		return
+	}
+	for _, d := range dir {
+		delete(storageUsageCache.entries, d)
 	}
 }
 
