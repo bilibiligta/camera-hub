@@ -48,10 +48,12 @@
             '<button class="button" type="button" id="settings-restore">' +
               CH.icon('lock') + '恢复安全默认</button>' +
           '</div>' : '<div class="lock-inline">' + CH.icon('lock') + '仅管理员可停用/恢复执行器</div>') +
-          '<div class="mt-3">' + u.noteBox(
-            '管理员可随时停用所有执行器；恢复安全默认仅解除停用锁存，云台与对讲仍保持停用、录像不自动开始，需逐项手动启用。', 'info') + '</div>' +
-          '<div class="mt-3">' + u.noteBox(
-            '<strong>平台停用不影响摄像头本地可用：</strong>厂商客户端与本地 RTSP 仍可访问，平台不是唯一路径。', 'warn') + '</div>' +
+          '<div class="mt-3">' + CH.ui.infoHint(
+            '管理员可随时停用所有执行器；恢复安全默认仅解除停用锁存，云台与对讲仍保持停用、录像不自动开始，需逐项手动启用。', '', '执行器说明') +
+            '<span class="small muted"> 执行器说明</span></div>' +
+          '<div class="mt-3">' + CH.ui.infoHint(
+            '<strong>平台停用不影响摄像头本地可用：</strong>厂商客户端与本地 RTSP 仍可访问，平台不是唯一路径。', 'warn', '本地可用性说明') +
+            '<span class="small muted"> 本地可用性说明</span></div>' +
         '</div>' +
       '</section>';
 
@@ -59,14 +61,12 @@
       '<section class="card">' +
         '<div class="card-head"><h2>录像存储位置</h2><span class="sub">本地路径</span></div>' +
         '<div class="card-pad">' +
-          '<div class="field"><label for="recording-path">录像根目录（recording_path）</label>' +
+          '<div class="field"><label for="recording-path">录像根目录（recording_path） ' +
+            CH.ui.infoHint('部署层把局域网 NAS 挂载为本地目录后在此填写本地路径；界面不保存 NAS 地址、账号或口令，录像数据不上传云端。默认路径 /data/recordings。修改后即时更新并持久化；每设备独立保留天数与容量上限见录像管理页。', '', '录像路径说明') + '</label>' +
             '<input id="recording-path" type="text" value="' + u.esc(s.settings.recordingPath) + '" placeholder="/data/recordings"' +
-            (isAdmin ? '' : ' disabled') + '>' +
-            '<span class="field-hint">部署层把局域网 NAS 挂载为本地目录后在此填写本地路径；界面不保存 NAS 地址、账号或口令，录像数据不上传云端。</span></div>' +
+            (isAdmin ? '' : ' disabled') + '></div>' +
           (isAdmin ? '<div class="row mt-3"><button class="button button-primary" type="button" id="recording-path-save">' +
             CH.icon('check') + '保存存储路径</button></div>' : '') +
-          '<div class="mt-3">' + u.noteBox(
-            '默认路径 <span class="mono">/data/recordings</span>。修改后即时更新录像根路径并持久化；每设备独立保留天数与容量上限见录像管理页。', 'info', 'storage') + '</div>' +
         '</div>' +
       '</section>';
 
@@ -90,7 +90,8 @@
             '<div class="field"><label for="set-night-end">夜间结束</label>' +
               '<input id="set-night-end" type="time" value="' + s.settings.nightEnd + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
-          '<p class="field-hint mt-3">夜间最大音量始终不高于日间上限；每台设备默认静音，需按设备单独取消静音。对讲音频默认不录制。</p>' +
+          '<div class="mt-3">' + CH.ui.infoHint('夜间最大音量始终不高于日间上限；每台设备默认静音，需按设备单独取消静音。对讲音频默认不录制。', '', '音量与静音说明') +
+            '<span class="small muted"> 音量与静音说明</span></div>' +
         '</div>' +
       '</section>';
 
@@ -99,9 +100,9 @@
         '<div class="card-head"><h2>账号与接入</h2><span class="sub">用户名密码登录</span></div>' +
         '<div class="card-pad">' +
           CH.auth.firstRunHTML() +
-          '<div class="field mt-3"><label for="api-base">API 基址（相对路径）</label>' +
-            '<input id="api-base" type="text" value="' + u.esc(s.settings.apiBase) + '" placeholder="/api/v1"' + (isAdmin ? '' : ' disabled') + '>' +
-            '<span class="field-hint">留空即使用当前站点的相对路径；禁止填写任何真实地址。</span></div>' +
+          '<div class="field mt-3"><label for="api-base">API 基址（相对路径） ' +
+            CH.ui.infoHint('留空即使用当前站点的相对路径；禁止填写任何真实地址。', '', 'API 基址说明') + '</label>' +
+            '<input id="api-base" type="text" value="' + u.esc(s.settings.apiBase) + '" placeholder="/api/v1"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '<div class="row mt-3">' +
             '<button class="button" type="button" id="auth-open">' + CH.icon('key') + '使用用户名密码登录</button>' +
             '<button class="button" type="button" id="auth-setup">' + CH.icon('shield') + '首次设置管理员账号</button>' +
@@ -111,10 +112,11 @@
               '<p>仅本机预览演示数据，不连接后端；控制指令不会下发设备。可通过 URL 参数 ?demo=1 临时开启。</p></div>' +
             CH.ui.switchHTML('demo-mode', '启用', CH.api.isDemo(), '', false) +
           '</div>' +
-          '<div class="mt-3">' + u.noteBox(
+          '<div class="mt-3">' + CH.ui.infoHint(
             '角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
-            '账号由后端校验（<span class="mono">/api/v1/auth/session</span>），会话标识仅保存在本机浏览器 localStorage，不上传云端。' +
-            '音量、通知冷却、夜间时段等界面偏好仅保存在本机。', 'info') + '</div>' +
+            '账号由后端校验，会话标识仅保存在本机浏览器 localStorage，不上传云端。' +
+            '音量、通知冷却、夜间时段等界面偏好仅保存在本机。', '', '账号与角色说明') +
+            '<span class="small muted"> 账号与角色说明</span></div>' +
         '</div>' +
       '</section>';
 
