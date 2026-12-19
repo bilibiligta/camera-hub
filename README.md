@@ -19,6 +19,8 @@
 | 双向对讲 | push-to-talk，会话超时自动结束，默认关闭 | `core/internal/control/talk.go` |
 | 本地录像 | 按设备独立保留天数与容量配额；默认不录音频 | `core/internal/record/` |
 | 算法事件接口 | ONVIF 事件适配、统一事件模型、可插拔婴儿哭声插件（默认关闭） | `core/internal/algorithm/` |
+| GB28181 平台端 | 内置 SIP UAS，国标设备填本服务器信息即可直接注册；告警只提醒 | `core/internal/gb28181/` |
+| 可嵌入卡片 | 嵌入令牌鉴权 + iframe / Web Component / HA 原生集成三种形态，功能可屏蔽 | `docs/EMBED_CARDS.md`、`custom_components/camera_hub/` |
 | REST / MQTT | `REST /api/v1`；MQTT 仅做事件/提醒出站，不订阅命令 | `core/internal/api/` |
 | 一键安全停 | 锁存式总开关，紧急情况下停用全部执行器与录像 | `core/internal/control/safety.go` |
 
@@ -30,15 +32,17 @@
 
 | 设备 | 协议 | 平台侧能力（默认） | 备注 |
 |---|---|---|---|
-| 小米智能摄像机云台版 Pro | 小米（MISS/cs2，经 go2rtc `xiaomi://` 源） | 流接入 | 原生 H.265 需转 H.264；转码路数受限（J3455 约 1–2 路，默认 1 路）；云台/对讲/事件默认不支持 |
+| 小米智能摄像机云台版 Pro | 小米（MISS/cs2，经带 PTZ 补丁的 go2rtc `xiaomi://` 源） | 流接入、云台、对讲 | 原生 H.265 需转 H.264；转码路数受限（J3455 约 1–2 路，默认 1 路）；云台/对讲需 go2rtc 登录小米账号后在设备表单点「登录小米账号」获取设备（按压式，机型兼容性视固件） |
 | 水星室外球机 ×2 | ONVIF + RTSP | 流（主/子码流）、云台（ONVIF PTZ）、事件 | 云台走 ONVIF PTZ，预览走 RTSP；事件经 `PullMessages` 接入 |
-| 赛达 SD-H680 云台机（国标版） | GB28181 | 流接入、录像 | 信令与点流由外部媒体服务器完成，平台只调用其 REST 播放接口 |
+| 赛达 SD-H680 云台机（国标版） | GB28181 | 流接入、录像 | 内置 SIP 平台端：设备填本服务器信息直接注册（默认关闭，需在加载项配置启用并设密码）；也保留外部媒体服务器 REST 点流模式 |
 | 赛达 SD-H700 海螺机（国标版） | GB28181 | 流接入、录像 | 同上 |
 | 雄迈室内带屏云台机 | RTSP | 流接入、录像 | 云台能力未确认：默认只做流接入，PTZ 待能力探测后再启用 |
 
 ---
 
 ## 3. 快速开始（两种部署方式）
+
+> **接入 Home Assistant / 其它程序**：想把摄像头画面、云台、对讲、录像回放、算法与告警做成可嵌入卡片，见 [docs/EMBED_CARDS.md](docs/EMBED_CARDS.md)——支持 HA 原生集成（配置一次令牌即可）、iframe 页与 Web Component 三种形态，功能可按需屏蔽。
 
 两种方式的完整前置条件、步骤、端口与备份铁律，请直接阅读对应文档：
 
