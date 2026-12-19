@@ -45,6 +45,23 @@ streams: {}
 YAML
 fi
 
+# 核心配置：若用户未提供 /data/camera-hub/config.yaml，生成最小可用配置。
+# 凭据/地址由 run.sh 导出的 CAMERA_HUB_* 环境变量注入（getString 会 ExpandEnv）。
+# 用户可在 /data/camera-hub/config.yaml 里补充 devices 等完整配置（不会被覆盖）。
+if [ ! -f "${CONF_DIR}/config.yaml" ]; then
+  cat > "${CONF_DIR}/config.yaml" <<'YAML'
+server:
+  listen: "${CAMERA_HUB_HTTP_ADDR}"
+  read_timeout_ms: 10000
+  write_timeout_ms: 10000
+go2rtc:
+  enabled: true
+  api_url: "${CAMERA_HUB_GO2RTC_URL}"
+record:
+  dir: "${CAMERA_HUB_RECORD_PATH}"
+YAML
+fi
+
 # ---------------- 非 root 执行 ----------------
 # HAOS base 镜像内置 abc 用户（UID 1000）与 su-exec。
 # 对 /share 上的 NAS 挂载点执行 chown 可能被拒绝，失败时忽略，由 NAS 端保证 abc(UID 1000) 可写
@@ -75,4 +92,4 @@ if bashio::config.true 'go2rtc_enabled'; then
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
-exec ${RUNAS} "${CORE_BIN}"
+exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml"
