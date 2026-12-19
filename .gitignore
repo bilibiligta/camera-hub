@@ -1,0 +1,35 @@
+# --- 凭据与本地配置（绝不入库）---
+.env
+**/.env
+*.env.local
+config.yaml
+!deploy/haos-addon/config.yaml
+deploy/docker/config/
+deploy/docker/record/
+auth_tokens.json
+**/auth_tokens.json
+
+# --- 二进制产物（体积大，由构建流程生成）---
+bin/
+**/bin/
+*.exe
+*.dll
+*.so
+*.a
+
+# --- 本地工具链与临时文件 ---
+.tools/
+*.zip
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# --- 录像数据 ---
+record/
+recordings/
+*.mp4
+
+# --- Go 构建缓存（若有）---
+core/camera-hub
+core/*.test
