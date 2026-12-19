@@ -8,7 +8,7 @@
 ## 1. 安装
 
 1. 在 Home Assistant 中进入 **Settings（设置） → Devices & services（设备与服务） → Add-ons（加载项）**。
-2. 点击 **Add repository（添加仓库）**，填入本项目的仓库地址（由维护者提供；`config.yaml` 中的 `url` 为占位域名，需替换）。
+2. 点击 **Add repository（添加仓库）**，填入本项目的仓库地址（`https://github.com/bilibiligta/camera-hub`）。
 3. 在列表中找到 **Camera Hub**，点击进入并安装。
 4. 在 **Configuration（配置）** 标签页填写配置项（见第 2 节），留空的凭据对应功能禁用。
 5. 启动加载项，在 **Log（日志）** 标签页确认出现 `Starting camera-hub core ...`。
@@ -28,7 +28,7 @@
 | `topic_prefix` | str | `camera_hub/` | MQTT 主题前缀 |
 | `xiaomi_account` | str | 空 | 小米账号，本地填入；代码仅实现协议流程，不硬编码凭据 |
 | `xiaomi_password` | str | 空 | 小米密码，本地填入 |
-| `http_port` | int | 8080 | REST API `/api/v1` 与 Web UI 监听端口 |
+| `http_port` | int | 8020 | REST API `/api/v1` 与 Web UI 监听端口（可自定义；改后需同步调整 config.yaml 的 ports 声明） |
 | `go2rtc_enabled` | bool | true | 是否随加载项启动 go2rtc 流媒体分发 |
 | `record_path` | str | `/data/record` | go2rtc 本地临时/快照目录（位于加载项 `/data` 内，不经过 NAS） |
 | `recording_path` | str | `/data/recordings` | **核心录像根路径**；默认写加载项 `/data`，用 NAS 时改为 `/share` 下的 NAS 挂载子目录（见第 9 节） |
@@ -40,7 +40,7 @@
 
 | 端口 | 服务 | 用途 |
 |------|------|------|
-| 8080 | camera-hub | REST API `/api/v1` + Web UI |
+| 8020 | camera-hub | REST API `/api/v1` + Web UI（默认，可在配置页修改） |
 | 1984 | go2rtc | HTTP API / WebRTC 信令 |
 | 8554 | go2rtc | RTSP 流输出 |
 
@@ -61,20 +61,20 @@
 
 ## 5. 构建与二进制准备
 
-`build.yaml` 以 `ghcr.io/hassio-addons/base:15.0.0` 为基础镜像。构建前需按架构准备好二进制，放入加载项目录的 `bin/`：
+`build.yaml` 以 `ghcr.nju.edu.cn/home-assistant/base:3.24`（南京大学 ghcr 加速源）为基础镜像。预编译二进制随仓库分发在 `bin/`：
 
 ```
 bin/camera-hub-amd64      # GOARCH=amd64 交叉编译 core/cmd
-bin/camera-hub-aarch64    # GOARCH=arm64 交叉编译 core/cmd
+bin/camera-hub-arm64      # GOARCH=arm64 交叉编译 core/cmd
 bin/go2rtc-amd64
-bin/go2rtc-aarch64
+bin/go2rtc-arm64
 ```
 
 Go 核心交叉编译示例（在项目根目录执行，产物不含任何凭据）：
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64   go build -trimpath -o deploy/haos-addon/bin/camera-hub-amd64   ./core/cmd/camera-hub
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64   go build -trimpath -o deploy/haos-addon/bin/camera-hub-aarch64 ./core/cmd/camera-hub
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64   go build -trimpath -o camera_hub/bin/camera-hub-amd64   ./core/cmd/camera-hub
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64   go build -trimpath -o camera_hub/bin/camera-hub-arm64 ./core/cmd/camera-hub
 ```
 
 > 若 `core/cmd/` 主包名不同，替换上述路径。镜像 Dockerfile 需将 `bin/` 拷贝到 `/opt/camera-hub/bin/` 并赋予可执行权限；本加载项通过 Supervisor 按 `build.yaml` 构建。
@@ -84,7 +84,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64   go build -trimpath -o deploy/haos-addon/
 ## 6. 网络隔离与安全建议
 
 - **摄像头网段独立**：摄像头划入独立 IoT VLAN/网段，与办公/个人主网分离；仅放行核心与 go2rtc 所需端口，默认禁止 IoT 网段主动访问主网。
-- **管理端口不上公网**：8080/1984/8554 仅内网监听，远程访问优先 VPN 或受管隧道。
+- **管理端口不上公网**：8020/1984/8554 仅内网监听，远程访问优先 VPN 或受管隧道。
 - **凭据本地化**：所有账号密码只在加载项配置中填写，不写进镜像层、不提交版本库、不上传云端。
 - **最小权限**：如无必要不要开启硬件加速或额外设备映射。
 
@@ -93,7 +93,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64   go build -trimpath -o deploy/haos-addon/
 ## 7. 验证方法
 
 1. 加载项日志出现 `Starting camera-hub core ...`，无 `Missing binary` / `Unsupported architecture` 错误。
-2. 在 HA 主机上验证核心 API：`curl -fsS http://127.0.0.1:8080/api/v1/`（按核心实际端点）。
+2. 在 HA 主机上验证核心 API：`curl -fsS http://127.0.0.1:8020/api/v1/`（按核心实际端点）。
 3. 验证 go2rtc：`curl -fsS http://127.0.0.1:1984/api/version`。
 4. 非 root 验证：进入加载项容器执行 `id`，期望 `uid=1000(abc)`。
 5. YAML 语法校验：`config.yaml` / `build.yaml` 可被 YAML 解析器解析。
