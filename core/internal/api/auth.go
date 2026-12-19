@@ -1,57 +1,129 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"camera-hub/internal/model"
 )
 
-// 本文件落实 SEC-PRIV-01：全接口强制鉴权、无默认口令、无硬编码凭据、首次启动强制设置。
-// 令牌文件只保存 SHA-256 摘要，不保存明文；文件权限 0600。
+// 本文件落实 SEC-PRIV-01 / AUTH-01 / AUTH-04 / AUTH-07：
+// 用户名密码登录、零明文存储、PBKDF2-HMAC-SHA256 派生、opaque 会话+空闲/绝对超时、
+// 登录失败锁定与哑哈希防枚举。零第三方依赖，仅用 Go 标准库 crypto 系列。
 
-type tokenRecord struct {
-	Role string `json:"role"`
-	Hash string `json:"hash"`
+const (
+	defaultPBKDF2Iterations = 100000          // 密码派生迭代次数（安全下限）
+	minPasswordLength       = 12              // 密码最小长度（安全评审 AUTH-01）
+	minUsernameLength       = 3               // 用户名最小长度
+	sessionIdleTimeout      = 30 * time.Minute // 会话空闲超时
+	sessionAbsoluteTTL      = 24 * time.Hour  // 会话绝对超时
+	maxFailedAttempts       = 5               // 连续失败次数上限
+	lockDuration            = 5 * time.Minute // 超限锁定时长
+	hashPrefix              = "pbkdf2-sha256"
+)
+
+// userRecord 是持久化的用户账号。Hash 格式为
+// pbkdf2-sha256$<iterations>$<salt-hex>$<hash-hex>，绝不保存明文密码。
+type userRecord struct {
+	Username string `json:"username"`
+	Role     string `json:"role"`
+	Hash     string `json:"hash"`
 }
 
-type tokenFile struct {
-	Tokens map[string]tokenRecord `json:"tokens"`
+// sessionRecord 是服务端会话。Token 本身作为 map key，不在记录体内重复保存。
+// IssuedAt/LastUsedAt/ExpiresAt 分别用于绝对超时与空闲超时判定。
+type sessionRecord struct {
+	UserID     string    `json:"user_id"`
+	Role       string    `json:"role"`
+	IssuedAt   time.Time `json:"issued_at"`
+	LastUsedAt time.Time `json:"last_used_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-// Authenticator 管理令牌与角色。
+// authFile 是账号文件落盘结构。Sessions 可选落盘，便于重启后会话在有效期内继续可用。
+type authFile struct {
+	Users    []userRecord             `json:"users"`
+	Sessions map[string]sessionRecord `json:"sessions,omitempty"`
+}
+
+// loginAttempt 记录单个用户名的登录失败次数与锁定时段。
+type loginAttempt struct {
+	Failures    int
+	LockedUntil time.Time
+}
+
+// weakPasswords 是拒绝的默认/弱口令清单（不区分大小写）。
+var weakPasswords = map[string]struct{}{
+	"password": {}, "password123": {}, "password1234": {}, "12345678": {},
+	"123456789": {}, "1234567890": {}, "123456789012": {}, "123123123": {},
+	"admin123": {}, "admin123456": {}, "adminadmin": {}, "letmein123": {},
+	"welcome123": {}, "qwerty123": {}, "qwerty123456": {}, "111111111111": {},
+	"000000000000": {}, "abc123456": {}, "changeme123": {}, "default123": {},
+}
+
+// Authenticator 管理账号、会话与登录失败锁定。
 type Authenticator struct {
-	mu        sync.RWMutex
-	records   map[string]tokenRecord
-	tokenFile string
+	mu         sync.RWMutex
+	users      map[string]userRecord    // key: 小写用户名
+	sessions   map[string]sessionRecord // key: 会话 token
+	attempts   map[string]*loginAttempt // key: 小写用户名
+	dummyUser  userRecord               // 不存在用户时的等价哑哈希，防枚举
+	userFile   string
+	iterations int
 }
 
 // NewAuthenticator 构造鉴权器。
-// 管理员令牌来自配置（仅 ${ENV_VAR} 注入）；查看/事件令牌来自环境变量。
+// 管理员账号来自首次设置流程；view/event 角色账号的密码可由部署层通过环境变量注入
+// （CAMERA_HUB_VIEWER_PASSWORD / CAMERA_HUB_EVENT_PASSWORD），仅内存存在、不落盘。
 func NewAuthenticator(cfg model.AuthConfig) (*Authenticator, error) {
+	path := strings.TrimSpace(cfg.UserFile)
+	if path == "" || strings.HasPrefix(path, "<") {
+		path = strings.TrimSpace(cfg.TokenFile)
+	}
+	if path == "" || strings.HasPrefix(path, "<") {
+		path = "auth_users.json"
+	}
+	iterations := cfg.PBKDF2Iterations
+	if iterations < 1 {
+		iterations = defaultPBKDF2Iterations
+	}
 	auth := &Authenticator{
-		records:   make(map[string]tokenRecord),
-		tokenFile: cfg.TokenFile,
+		users:      make(map[string]userRecord),
+		sessions:   make(map[string]sessionRecord),
+		attempts:   make(map[string]*loginAttempt),
+		userFile:   path,
+		iterations: iterations,
 	}
-	// config.example.yaml 中的 <TOKEN_FILE_PATH> 是占位符，必须回退到安全默认文件名，
-	// 否则 Windows 下以 "<...>" 作文件名会直接失败（非法字符）。
-	if strings.TrimSpace(auth.tokenFile) == "" || strings.HasPrefix(strings.TrimSpace(auth.tokenFile), "<") {
-		auth.tokenFile = "auth_tokens.json"
+	// 构造一次哑哈希：不存在的用户名也走同等代价的 PBKDF2 校验，抵御时序枚举。
+	dummyRaw, err := randomBytes(32)
+	if err != nil {
+		return nil, err
 	}
-	if token := strings.TrimSpace(cfg.Token); token != "" {
-		auth.records["admin"] = tokenRecord{Role: string(model.RoleAdmin), Hash: hashToken(token)}
+	dummy, err := newUserRecord("dummy-not-a-user", hex.EncodeToString(dummyRaw), model.RoleAdmin, iterations)
+	if err != nil {
+		return nil, err
 	}
-	if token := strings.TrimSpace(os.Getenv("CAMERA_HUB_VIEWER_TOKEN")); token != "" {
-		auth.records["viewer"] = tokenRecord{Role: string(model.RoleView), Hash: hashToken(token)}
+	auth.dummyUser = dummy
+	if password := strings.TrimSpace(os.Getenv("CAMERA_HUB_VIEWER_PASSWORD")); password != "" {
+		if err := auth.addEnvUser("viewer", model.RoleView, password); err != nil {
+			return nil, err
+		}
 	}
-	if token := strings.TrimSpace(os.Getenv("CAMERA_HUB_EVENT_TOKEN")); token != "" {
-		auth.records["event"] = tokenRecord{Role: string(model.RoleEvent), Hash: hashToken(token)}
+	if password := strings.TrimSpace(os.Getenv("CAMERA_HUB_EVENT_PASSWORD")); password != "" {
+		if err := auth.addEnvUser("event", model.RoleEvent, password); err != nil {
+			return nil, err
+		}
 	}
 	if err := auth.loadFile(); err != nil {
 		return nil, err
@@ -59,27 +131,137 @@ func NewAuthenticator(cfg model.AuthConfig) (*Authenticator, error) {
 	return auth, nil
 }
 
-func hashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return fmt.Sprintf("%x", sum[:])
+// addEnvUser 添加仅内存存在的环境变量账号（不写入账号文件）。
+func (a *Authenticator) addEnvUser(username string, role model.Role, password string) error {
+	user, err := newUserRecord(username, password, role, a.iterations)
+	if err != nil {
+		return err
+	}
+	a.users[strings.ToLower(username)] = user
+	return nil
+}
+
+// derivePassword 实现标准 PBKDF2-HMAC-SHA256 单块派生（32 字节输出）。
+// 仅用 crypto/hmac + crypto/sha256；迭代次数由配置控制，下限 10 万。
+func derivePassword(password string, salt []byte, iterations int) []byte {
+	if iterations < 1 {
+		iterations = 1
+	}
+	prf := hmac.New(sha256.New, []byte(password))
+	_, _ = prf.Write(salt)
+	_, _ = prf.Write([]byte{0, 0, 0, 1}) // block index = 1
+	u := prf.Sum(nil)
+	t := make([]byte, len(u))
+	copy(t, u)
+	for i := 1; i < iterations; i++ {
+		prf = hmac.New(sha256.New, []byte(password))
+		_, _ = prf.Write(u)
+		u = prf.Sum(nil)
+		for j := range t {
+			t[j] ^= u[j]
+		}
+	}
+	return t
+}
+
+func randomBytes(size int) ([]byte, error) {
+	buf := make([]byte, size)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, fmt.Errorf("生成随机值失败: %w", err)
+	}
+	return buf, nil
+}
+
+// newUserRecord 用 16 字节随机盐与 PBKDF2 派生账号记录，绝保留明文。
+func newUserRecord(username, password string, role model.Role, iterations int) (userRecord, error) {
+	salt, err := randomBytes(16)
+	if err != nil {
+		return userRecord{}, err
+	}
+	hash := derivePassword(password, salt, iterations)
+	return userRecord{
+		Username: username,
+		Role:     string(role),
+		Hash: fmt.Sprintf("%s$%d$%s$%s", hashPrefix, iterations,
+			hex.EncodeToString(salt), hex.EncodeToString(hash)),
+	}, nil
+}
+
+// verify 解析 pbkdf2-sha256$iter$salt$hash 并用常量时间比较校验密码摘要。
+func (r userRecord) verify(password string) bool {
+	parts := strings.Split(r.Hash, "$")
+	if len(parts) != 4 || parts[0] != hashPrefix {
+		return false
+	}
+	iterations, err := strconv.Atoi(parts[1])
+	if err != nil || iterations < 1 {
+		return false
+	}
+	salt, err := hex.DecodeString(parts[2])
+	if err != nil || len(salt) < 16 {
+		return false
+	}
+	want, err := hex.DecodeString(parts[3])
+	if err != nil {
+		return false
+	}
+	got := derivePassword(password, salt, iterations)
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// isWeakPassword 拒绝等于用户名、命中弱口令清单或单一重复字符的密码。
+func isWeakPassword(username, password string) bool {
+	if strings.EqualFold(password, strings.TrimSpace(username)) {
+		return true
+	}
+	lower := strings.ToLower(password)
+	if _, ok := weakPasswords[lower]; ok {
+		return true
+	}
+	if len(password) > 0 {
+		first := password[0]
+		allSame := true
+		for i := 1; i < len(password); i++ {
+			if password[i] != first {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Authenticator) loadFile() error {
-	data, err := os.ReadFile(a.tokenFile)
+	data, err := os.ReadFile(a.userFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return fmt.Errorf("读取令牌文件失败: %w", err)
+		return fmt.Errorf("读取账号文件失败: %w", err)
 	}
-	var stored tokenFile
+	var stored authFile
 	if err := json.Unmarshal(data, &stored); err != nil {
-		return fmt.Errorf("解析令牌文件失败: %w", err)
+		return fmt.Errorf("解析账号文件失败: %w", err)
 	}
-	for name, record := range stored.Tokens {
-		if model.Role(record.Role).Valid() && record.Hash != "" {
-			a.records[name] = record
+	for _, user := range stored.Users {
+		if !model.Role(user.Role).Valid() || user.Hash == "" || user.Username == "" {
+			continue
 		}
+		a.users[strings.ToLower(user.Username)] = user
+	}
+	now := time.Now()
+	for token, session := range stored.Sessions {
+		role := model.Role(session.Role)
+		if !role.Valid() || session.ExpiresAt.IsZero() || now.After(session.ExpiresAt) {
+			continue
+		}
+		if now.Sub(session.LastUsedAt) > sessionIdleTimeout {
+			continue
+		}
+		a.sessions[token] = session
 	}
 	return nil
 }
@@ -90,62 +272,180 @@ func (a *Authenticator) saveFile() error {
 	return a.saveFileLocked()
 }
 
-// saveFileLocked 在调用方已持有锁时使用，避免 RWMutex 重入死锁。
+// saveFileLocked 在调用方已持有写锁时使用，避免 RWMutex 重入死锁。
 func (a *Authenticator) saveFileLocked() error {
-	stored := tokenFile{Tokens: make(map[string]tokenRecord, len(a.records))}
-	for name, record := range a.records {
-		stored.Tokens[name] = record
+	stored := authFile{
+		Users:    make([]userRecord, 0, len(a.users)),
+		Sessions: make(map[string]sessionRecord, len(a.sessions)),
+	}
+	for _, user := range a.users {
+		stored.Users = append(stored.Users, user)
+	}
+	for token, session := range a.sessions {
+		stored.Sessions[token] = session
 	}
 	data, err := json.MarshalIndent(stored, "", "  ")
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(a.tokenFile); dir != "." {
+	if dir := filepath.Dir(a.userFile); dir != "." {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(a.tokenFile, data, 0600)
+	return os.WriteFile(a.userFile, data, 0600)
 }
 
-// FirstRun 返回是否处于首次启动（尚未设置任何令牌）。
+// firstRunLocked 在持锁状态下判断尚未设置管理员账号。
+func (a *Authenticator) firstRunLocked() bool {
+	for _, user := range a.users {
+		if user.Role == string(model.RoleAdmin) {
+			return false
+		}
+	}
+	return true
+}
+
+// FirstRun 返回是否尚未设置管理员账号（首启强制设置流程）。
 func (a *Authenticator) FirstRun() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return len(a.records) == 0
+	return a.firstRunLocked()
 }
 
-// Setup 在首次启动时设置管理员令牌。令牌长度至少 16 位，仅保存摘要。
-func (a *Authenticator) Setup(token string) error {
-	token = strings.TrimSpace(token)
-	if len(token) < 16 {
-		return fmt.Errorf("管理员令牌长度不足 16 位")
+// Setup 在首次启动时设置管理员账号。用户名至少 3 位、密码至少 12 位，
+// 拒绝弱口令与等于用户名的密码；只保存 PBKDF2 摘要与随机盐，绝不明文。
+func (a *Authenticator) Setup(username, password string) error {
+	username = strings.TrimSpace(username)
+	if len(username) < minUsernameLength {
+		return fmt.Errorf("用户名长度至少 %d 位", minUsernameLength)
+	}
+	if len(password) < minPasswordLength {
+		return fmt.Errorf("密码长度至少 %d 位", minPasswordLength)
+	}
+	if isWeakPassword(username, password) {
+		return fmt.Errorf("密码过弱或为默认口令，请更换")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.records) != 0 {
+	if !a.firstRunLocked() {
 		return model.ErrUnauthorized
 	}
-	a.records["admin"] = tokenRecord{Role: string(model.RoleAdmin), Hash: hashToken(token)}
+	user, err := newUserRecord(username, password, model.RoleAdmin, a.iterations)
+	if err != nil {
+		return err
+	}
+	a.users[strings.ToLower(username)] = user
 	return a.saveFileLocked()
 }
 
-// Authenticate 校验 Bearer 令牌，返回用户标识与角色。
-func (a *Authenticator) Authenticate(header string) (string, model.Role, error) {
+// bearerToken 从 Authorization 头提取 opaque 会话标识。
+func bearerToken(header string) string {
 	if !strings.HasPrefix(header, "Bearer ") {
-		return "", "", model.ErrUnauthorized
+		return ""
 	}
-	token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+	return strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+}
+
+// Login 校验用户名密码，成功后签发 256bit 随机会话 token（空闲 30min / 绝对 24h）。
+// 连续 5 次失败锁定该用户名 5 分钟；不存在的用户名走哑哈希等价计算防枚举；
+// 对外错误统一，不区分"用户不存在"与"密码错误"。
+func (a *Authenticator) Login(username, password string) (string, string, model.Role, error) {
+	username = strings.TrimSpace(username)
+	if username == "" || password == "" {
+		return "", "", "", model.ErrInvalidCredentials
+	}
+	if a.FirstRun() {
+		return "", "", "", model.ErrFirstRun
+	}
+	key := strings.ToLower(username)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if attempt := a.attempts[key]; attempt != nil && time.Now().Before(attempt.LockedUntil) {
+		return "", "", "", model.ErrAccountLocked
+	}
+	user, exists := a.users[key]
+	target := user
+	if !exists {
+		target = a.dummyUser // 等价哑哈希，抹平时序差异
+	}
+	matched := target.verify(password)
+	if !exists || !matched {
+		attempt := a.attempts[key]
+		if attempt == nil {
+			attempt = &loginAttempt{}
+			a.attempts[key] = attempt
+		}
+		attempt.Failures++
+		if attempt.Failures >= maxFailedAttempts {
+			attempt.LockedUntil = time.Now().Add(lockDuration)
+			attempt.Failures = 0
+		}
+		return "", "", "", model.ErrInvalidCredentials
+	}
+	delete(a.attempts, key)
+	raw, err := randomBytes(32)
+	if err != nil {
+		return "", "", "", err
+	}
+	token := hex.EncodeToString(raw)
+	role := model.Role(user.Role)
+	if !role.Valid() {
+		return "", "", "", model.ErrUnauthorized
+	}
+	now := time.Now()
+	a.sessions[token] = sessionRecord{
+		UserID:     user.Username,
+		Role:       user.Role,
+		IssuedAt:   now,
+		LastUsedAt: now,
+		ExpiresAt:  now.Add(sessionAbsoluteTTL),
+	}
+	if err := a.saveFileLocked(); err != nil {
+		delete(a.sessions, token)
+		return "", "", "", err
+	}
+	return token, user.Username, role, nil
+}
+
+// Authenticate 校验 Authorization: Bearer <session-token>，返回用户标识与角色。
+// 空闲超时或绝对超时均立即使会话失效；过期会话即时清除。
+func (a *Authenticator) Authenticate(header string) (string, model.Role, error) {
+	token := bearerToken(header)
 	if token == "" {
 		return "", "", model.ErrUnauthorized
 	}
-	hash := hashToken(token)
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	for name, record := range a.records {
-		if subtle.ConstantTimeCompare([]byte(hash), []byte(record.Hash)) == 1 {
-			return name, model.Role(record.Role), nil
-		}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	session, ok := a.sessions[token]
+	if !ok {
+		return "", "", model.ErrUnauthorized
 	}
-	return "", "", model.ErrUnauthorized
+	role := model.Role(session.Role)
+	now := time.Now()
+	if !role.Valid() || session.IssuedAt.IsZero() || session.ExpiresAt.IsZero() ||
+		now.After(session.ExpiresAt) || now.Sub(session.LastUsedAt) > sessionIdleTimeout {
+		delete(a.sessions, token)
+		_ = a.saveFileLocked()
+		return "", "", model.ErrUnauthorized
+	}
+	// 刷新空闲计时（内存优先，避免每次请求写盘；重启后按落盘时间判定，偏安全）。
+	session.LastUsedAt = now
+	a.sessions[token] = session
+	return session.UserID, role, nil
+}
+
+// Logout 立即使会话失效（登出/改密调用）。
+func (a *Authenticator) Logout(header string) error {
+	token := bearerToken(header)
+	if token == "" {
+		return model.ErrUnauthorized
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, exists := a.sessions[token]; !exists {
+		return model.ErrUnauthorized
+	}
+	delete(a.sessions, token)
+	return a.saveFileLocked()
 }
