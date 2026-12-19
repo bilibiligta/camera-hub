@@ -1,0 +1,6 @@
+# Home Assistant 加载项仓库清单
+# 本文件让 HAOS 的"添加仓库"能识别此仓库为加载项仓库。
+name: "Camera Hub add-on repository"
+url: "https://github.com/bilibiligta/camera-hub"
+maintainer: "bilibiligta"
+description: "多协议摄像头统一接入平台（GB28181 / RTSP / ONVIF / 小米）作为 HAOS 加载项"
