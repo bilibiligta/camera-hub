@@ -335,8 +335,21 @@ func (a *Authenticator) Setup(username, password string) error {
 	if err != nil {
 		return err
 	}
-	a.users[strings.ToLower(username)] = user
-	return a.saveFileLocked()
+	// 必须先落盘成功再写入内存：否则落盘失败（如路径不可写）时内存里已有 admin，
+	// FirstRun 会误判为 false，后续重试全部被 handleSetup 以 403 拒绝，形成"无法设置成功"的死锁。
+	key := strings.ToLower(username)
+	previous, existed := a.users[key]
+	a.users[key] = user
+	if err := a.saveFileLocked(); err != nil {
+		// 回滚内存写入，保留落盘前的状态，使重试仍可进入首启设置流程。
+		if existed {
+			a.users[key] = previous
+		} else {
+			delete(a.users, key)
+		}
+		return fmt.Errorf("保存账号文件失败，请检查账号文件目录是否存在且可写: %w", err)
+	}
+	return nil
 }
 
 // bearerToken 从 Authorization 头提取 opaque 会话标识。
