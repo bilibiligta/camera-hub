@@ -43,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/recordings", s.authRequired(s.handleRecordings))
 	mux.HandleFunc("/api/v1/recordings/", s.authRequired(s.handleRecordingDelete))
 	mux.HandleFunc("/api/v1/events", s.authRequired(s.handleEvents))
+	mux.HandleFunc("/api/v1/events/list", s.authRequired(s.handleEventList))
 	mux.HandleFunc("/api/v1/events/rules", s.authRequired(s.handleEventRules))
 	mux.HandleFunc("/api/v1/settings", s.authRequired(s.handleSettings))
 	mux.HandleFunc("/api/v1/auth/session", s.handleAuthSession)
@@ -829,6 +830,16 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleEventList 返回最近事件列表快照（普通 JSON，可快速返回）。
+// 与 /api/v1/events 的 SSE 长连接分工：页面初始化用本接口，实时增量用 SSE。
+func (s *Server) handleEventList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.hub.RecentEvents())
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
