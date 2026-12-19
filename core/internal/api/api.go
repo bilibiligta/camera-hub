@@ -249,6 +249,11 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 			}
 			s.handleDevicePTZ(w, r, id)
 			return
+		case "webrtc":
+			// WebRTC SDP 信令代理：浏览器无法直连服务器本机 go2rtc，由后端转发。
+			// 只做视频接入，不驱动执行器。
+			s.handleWebRTCSignal(w, r, id)
+			return
 		}
 	}
 	switch r.Method {
