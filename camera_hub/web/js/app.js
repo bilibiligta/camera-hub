@@ -34,6 +34,15 @@
     };
   }
 
+  /* 后端首启拦截会返回 503，错误体为 "first run: admin credential not configured"。
+   * 这不是"连接失败"，应引导用户完成首次管理员令牌设置。 */
+  function isFirstRunError(err) {
+    if (!err) return false;
+    if (Number(err.status) === 503) return true;
+    var msg = String(err.message || '').toLowerCase();
+    return msg.indexOf('first run') >= 0 || msg.indexOf('admin credential not configured') >= 0;
+  }
+
   function loadFromBackend() {
     var api = CH.api;
     if (api.isDemo()) {
@@ -108,6 +117,16 @@
       CH.safety.renderChrome();
       CH.router.render();
     }).catch(function (err) {
+      if (isFirstRunError(err)) {
+        // 首启状态：不要显示成"后端连接失败/占位数据"，直接弹出管理员令牌设置向导
+        CH.auth.markFirstRun();
+        CH.store.set({ demoMode: false, backendError: null }, 'change');
+        CH.ui.toast('请先设置管理员令牌以完成首次启动', 'warn');
+        CH.safety.renderChrome();
+        CH.router.render();
+        CH.auth.openModal('setup');
+        return;
+      }
       var message = (err && err.message) || '未知错误';
       CH.store.set({ demoMode: false, backendError: message }, 'change');
       CH.ui.toast('后端连接或鉴权失败：' + message + '（当前显示占位数据，操作未生效）', 'error');
@@ -182,6 +201,8 @@
     if (/[?&]demo=1(?:&|$)/.test(global.location.search || '')) CH.api.setDemo(true);
     CH.api.setBase(CH.store.state.settings.apiBase || '');
     CH.auth.bindHeaderButton();
+    // 首次设置管理员令牌成功后，自动重新加载后端真实数据
+    CH.auth.onSetupSuccess(function () { return loadFromBackend(); });
     CH.safety.bindHeader();
     initTheme();
     initMute();
