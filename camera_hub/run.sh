@@ -63,10 +63,20 @@ YAML
 fi
 
 # ---------------- 非 root 执行 ----------------
-# HAOS base 镜像内置 abc 用户（UID 1000）与 su-exec。
+# 新版 base 镜像（3.24）已移除 su-exec，自动探测可用的降权工具：
+# gosu > s6-setuidgid > setpriv > 直接运行（兜底，保证能启动）。
 # 对 /share 上的 NAS 挂载点执行 chown 可能被拒绝，失败时忽略，由 NAS 端保证 abc(UID 1000) 可写
 chown -R abc:abc "${CONF_DIR}" "${RECORD_PATH}" "${RECORDING_PATH}" 2>/dev/null || true
-RUNAS="su-exec abc"
+if command -v gosu >/dev/null 2>&1; then
+  RUNAS="gosu abc"
+elif command -v s6-setuidgid >/dev/null 2>&1; then
+  RUNAS="s6-setuidgid abc"
+elif command -v setpriv >/dev/null 2>&1; then
+  RUNAS="setpriv --reuid=abc --regid=abc --clear-groups"
+else
+  bashio::log.warning "No privilege-drop tool found; running as root (fallback)"
+  RUNAS=""
+fi
 
 # 按架构选择二进制
 case "$(uname -m)" in
