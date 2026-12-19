@@ -74,7 +74,7 @@ func main() {
 		log.Fatalf("初始化鉴权失败: %v", err)
 	}
 	if auth.FirstRun() {
-		log.Printf("首次启动：请通过 POST /api/v1/setup 设置管理员令牌后再使用业务接口")
+		log.Printf("首次启动：请通过 POST /api/v1/setup 设置管理员账号（用户名+密码，密码至少 12 位）后再使用业务接口")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
