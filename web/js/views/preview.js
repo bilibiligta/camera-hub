@@ -90,13 +90,15 @@
           '</div>' +
         '</div>' +
         '<div class="card-foot" id="ptz-status" role="status">状态：' + (g.reason || '待命 · 未执行任何动作') + '</div>' +
-        '<div class="mt-3">' + u.noteBox(
+        '<div class="mt-3">' + CH.ui.infoHint(
           '本界面<strong>不提供</strong>任何自动化、定时任务或事件联动云台的入口。算法事件只会提醒，由人确认后手动操作。' +
           '按住才动、松开即停，单次最长 ' + s.settings.ptzMaxDurationMs + ' ms，冷却 ' + s.settings.ptzCooldownMs + ' ms。',
-          'warn', 'shield') + '</div>' +
-        '<div class="mt-3">' + u.noteBox(
+          'warn', '云台操作说明') +
+          '<span class="small muted"> 云台操作说明</span></div>' +
+        '<div class="mt-3">' + CH.ui.infoHint(
           '控制锁：同一时间只允许一个控制源；冲突指令由后端拒绝并记录。云台遵循设备自身物理限位，状态时请查看设备回读。',
-          'info') + '</div>' +
+          '', '控制锁说明') +
+          '<span class="small muted"> 控制锁说明</span></div>' +
       '</section>';
 
     var talkPanel =
@@ -112,17 +114,20 @@
           (talking ? '对讲中 · 松开即结束，最长 ' + s.settings.talkTimeoutSec + ' 秒' : '对讲已结束 · 音频链路已释放') +
         '</div>' +
         '<div class="volume-row mt-4">' +
-          '<div class="row-between"><label class="small strong" for="talk-volume">对讲音量</label>' +
+          '<div class="row-between"><label class="small strong" for="talk-volume">对讲音量 ' +
+          CH.ui.infoHint('默认静音；音量有上限，夜间自动收紧上限。对讲音频默认不录制，仍未解除静音时不会外放。', '', '对讲音量说明') +
+          '</label>' +
           '<span class="mono">' + s.settings.talkVolume + '% / 上限 ' + maxVol + '%</span></div>' +
           '<input id="talk-volume" type="range" min="0" max="' + maxVol + '" value="' + Math.min(s.settings.talkVolume, maxVol) + '"' +
             (CH.auth.isAdmin() ? '' : ' disabled') + '>' +
-          '<span class="field-hint">默认静音；音量有上限，夜间自动收紧上限。对讲音频默认不录制，仍未解除静音时不会外放。</span>' +
         '</div>' +
-        (night ? '<div class="mt-4">' + u.noteBox(
+        (night ? '<div class="mt-4">' + CH.ui.infoHint(
           '<strong>夜间时段（' + s.settings.nightStart + '–' + s.settings.nightEnd + '）：</strong>最大音量已限制为 ' +
-          s.settings.talkMaxNight + '%，请尽量降低音量，避免打扰家人。', 'warn') + '</div>' : '') +
-        (talkOn ? '' : '<div class="mt-3">' + u.noteBox(
-          '对讲当前已关闭。管理员可在 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a> 手动开启。', 'info') + '</div>') +
+          s.settings.talkMaxNight + '%，请尽量降低音量，避免打扰家人。', 'warn', '夜间音量说明') +
+          '<span class="small muted"> 夜间音量说明</span></div>' : '') +
+        (talkOn ? '' : '<div class="mt-3">' + CH.ui.infoHint(
+          '对讲当前已关闭。管理员可在设置页手动开启。', '', '对讲状态说明') +
+          '<span class="small muted"> 对讲状态说明</span></div>') +
       '</section>';
 
     var infoPanel =
@@ -135,11 +140,13 @@
           '<dt>声音</dt><dd>' + (d.AudioEnabled ? '已开启' : '已静音（默认）') + '</dd>' +
           '<dt>码流</dt><dd>' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</dd>' +
         '</dl>' +
-        '<div class="mt-4">' + u.noteBox(
-          '断网或平台故障时，本地流与本地录像继续工作；云台与对讲会明确标记为不可用，且不重放积压指令。', 'info') + '</div>' +
+        '<div class="mt-4">' + CH.ui.infoHint(
+          '断网或平台故障时，本地流与本地录像继续工作；云台与对讲会明确标记为不可用，且不重放积压指令。', '', '故障行为说明') +
+          '<span class="small muted"> 故障行为说明</span></div>' +
       '</section>';
 
-    return u.pageHead('实时画面', '人工查看画面；云台按住才动、松开即停；对讲需按住按钮，松开即结束。',
+    return u.pageHead('实时画面', '',
+      CH.ui.infoHint('人工查看画面；云台按住才动、松开即停；对讲需按住按钮，松开即结束。', '', '画面操作说明') +
       u.devicePickerHTML()) +
       '<div class="preview-layout"><div>' + player + '<div class="mt-4">' + ptzPanel + '</div></div>' +
       '<div class="stream-panel">' + talkPanel + infoPanel + '</div></div>';
