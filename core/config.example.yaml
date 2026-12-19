@@ -74,3 +74,26 @@ safety:
   # 出站默认拒绝 + 白名单（IP 或 CIDR）。默认已内置环回与私网段，这里可追加。
   egress_allowlist:
     - "<EXTRA_CIDR_OR_IP>"
+
+# GB/T 28181 平台端（SIP UAS）：让支持国标的设备填本程序地址后直接注册。
+# 默认关闭；只有显式启用才监听 SIP/RTP 端口。本服务只做视频接入与点流，
+# 告警只转成提醒，绝不驱动云台/对讲/门锁等执行器。
+gb28181:
+  enabled: false
+  sip_listen: ":5060"
+  server_id: "34020000002000000001"
+  realm: "3402000000"
+  # 认证密钥只能通过环境变量注入，不写明文到配置文件；启用时为空会拒绝启动。
+  password: "${CAMERA_HUB_GB28181_PASSWORD}"
+  media_transport: "udp"          # udp | tcp-passive | tcp-active
+  port_range: "30000-30050"       # RTP 端口池
+  heartbeat_interval: "60s"
+  catalog_interval: "30m"
+  allowed_device_ids: []          # 国标设备编号白名单，空表示不限制
+  strict_auth: true               # 无密钥时拒绝注册（fail-closed）
+  # 本地裸 H264 源只允许环回地址，由 go2rtc 消费，不暴露到局域网。
+  stream_source_listen: "127.0.0.1:19850"
+  auto_play_on_register: false    # 设备目录上线后是否自动点流
+  # 老用户的 config.yaml 不会被覆盖，部署层可用以下环境变量优先覆盖本段：
+  # CAMERA_HUB_GB28181_ENABLED / _SERVER_ID / _REALM / _PASSWORD /
+  # _MEDIA_TRANSPORT / _PORT_RANGE / _STRICT_AUTH
