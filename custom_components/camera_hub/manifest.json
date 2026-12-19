@@ -1,0 +1,12 @@
+{
+  "domain": "camera_hub",
+  "name": "Camera Hub",
+  "codeowners": ["@bilibiligta"],
+  "config_flow": true,
+  "documentation": "https://github.com/bilibiligta/camera-hub",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "1.1.0",
+  "issue_tracker": "https://github.com/bilibiligta/camera-hub/issues"
+}
