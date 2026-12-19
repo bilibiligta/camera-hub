@@ -63,20 +63,16 @@ YAML
 fi
 
 # ---------------- 非 root 执行 ----------------
-# 新版 base 镜像（3.24）已移除 su-exec，且没有 abc 用户——
-# 因此一律用数字 UID/GID 1000 降权，不依赖用户名是否存在。
-# 实测可用工具：s6-setuidgid(/usr/bin)、setpriv(/bin)。
+# 新版 base 镜像（3.24）：无 su-exec、无 gosu；setpriv 是 BusyBox 版不支持 --reuid。
+# 可行方案：s6-setuidgid + 用户名 abc（Dockerfile 构建时已创建，UID/GID 1000）。
 # 对 /share 上的 NAS 挂载点执行 chown 可能被拒绝，失败时忽略，由 NAS 端保证 UID 1000 可写。
-chown -R 1000:1000 "${CONF_DIR}" "${RECORD_PATH}" "${RECORDING_PATH}" 2>/dev/null || true
-if command -v setpriv >/dev/null 2>&1; then
-  RUNAS="setpriv --reuid=1000 --regid=1000 --clear-groups"
-elif command -v gosu >/dev/null 2>&1; then
-  RUNAS="gosu 1000:1000"
-elif command -v s6-setuidgid >/dev/null 2>&1; then
-  # s6-setuidgid 可能只认用户名，数字 UID 在某些版本失败，放最后兜底
-  RUNAS="s6-setuidgid 1000:1000"
+chown -R abc:abc "${CONF_DIR}" "${RECORD_PATH}" "${RECORDING_PATH}" 2>/dev/null || true
+if command -v s6-setuidgid >/dev/null 2>&1 && id abc >/dev/null 2>&1; then
+  RUNAS="s6-setuidgid abc"
+elif command -v gosu >/dev/null 2>&1 && id abc >/dev/null 2>&1; then
+  RUNAS="gosu abc"
 else
-  bashio::log.warning "No privilege-drop tool found; running as root (fallback)"
+  bashio::log.warning "No working privilege-drop tool/user; running as root (fallback)"
   RUNAS=""
 fi
 
