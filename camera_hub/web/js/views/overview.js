@@ -28,19 +28,23 @@
           '<p class="muted small" style="margin:4px 0 0">云台按住才动、松开即停；对讲按住说话、松开结束。</p></div>' +
           (safetyStopped ? '<span class="badge badge-danger badge-dot">已停用</span>' : '<span class="badge badge-ok">人工可控</span>') +
         '</div>' +
-        '<div class="mt-3">' + u.noteBox(
+        '<div class="mt-3">' + CH.ui.infoHint(
           '算法事件<strong>只会提醒</strong>，不会自动转动云台或发起对讲。' +
-          '如需停用全部执行器，请到 <a href="#/settings" style="color:inherit;font-weight:700">设置页</a>（管理员）。', 'info', 'shield') + '</div>' +
-        '<div class="mt-3">' + u.noteBox(
-          '<strong>平台不是唯一访问路径：</strong>厂商客户端与本地 RTSP 始终可正常使用，平台停用不影响摄像头本体。', 'warn') + '</div>' +
+          '如需停用全部执行器，请到 设置页（管理员）。', '', '执行器说明') +
+          '<span class="small muted"> 执行器说明</span></div>' +
+        '<div class="mt-3">' + CH.ui.infoHint(
+          '<strong>平台不是唯一访问路径：</strong>厂商客户端与本地 RTSP 始终可正常使用，平台停用不影响摄像头本体。', 'warn', '访问路径说明') +
+          '<span class="small muted"> 访问路径说明</span></div>' +
       '</section>';
 
     var babyCard =
       '<section class="card card-pad mt-4">' +
         '<div class="row" style="align-items:flex-start">' +
           '<span class="modal-icon is-warn" style="width:34px;height:34px;flex:none">' + CH.icon('baby') + '</span>' +
-          '<div><h2 style="margin:0;font-size:14.5px">婴儿监测 · 仅提醒</h2>' +
-          '<p class="muted small" style="margin:4px 0 0">算法提醒不是安全保证，不可无人值守依赖。' +
+          '<div><h2 style="margin:0;font-size:14.5px">婴儿监测 · 仅提醒 ' +
+          CH.ui.infoHint('算法提醒不是安全保证，不可无人值守依赖。所有提醒请人工查看确认。', 'warn', '婴儿监测安全说明') +
+          '</h2>' +
+          '<p class="muted small" style="margin:4px 0 0">' +
           '<a href="#/baby" style="color:var(--primary);font-weight:700">查看声明与设置 →</a></p></div>' +
         '</div>' +
       '</section>';
@@ -80,7 +84,7 @@
     return '<section class="card stat-tile">' +
       '<div class="stat-label">' + CH.icon(icon) + '<span>' + label + '</span></div>' +
       '<div class="stat-value">' + value + '</div>' +
-      '<div class="stat-foot">' + foot + '</div></section>';
+      '<div class="stat-foot">' + CH.ui.infoHint(foot, '', label + ' 说明') + '</div></section>';
   }
 
   function mount() {
