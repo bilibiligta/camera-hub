@@ -1,0 +1,76 @@
+# camera-hub 配置示例
+# 隐私铁律：本文件只含占位符，无任何真实地址、账号、令牌、密码、设备 ID。
+# 所有凭据仅通过 ${ENV_VAR} 从环境变量注入；复制本文件为 config.yaml 后由部署者填写。
+# 平台是增强层：停机/故障/断网时摄像头本体仍可由厂商客户端或本地 RTSP 访问。
+
+server:
+  # 仅绑定内网地址；端口 8080 同时提供 REST API(/api/v1) 与 Web UI。
+  listen: "<LISTEN_ADDR>"
+  read_timeout_ms: 10000
+  write_timeout_ms: 10000
+
+go2rtc:
+  # 本地 go2rtc REST API 地址，平台通过 REST 动态管理流。
+  enabled: true
+  api_url: "<GO2RTC_API_URL>"
+
+# 设备通过管理员会话调用 POST /api/v1/devices 添加，配置持久化在 devices_file（0600）。
+# 本示例不内置任何演示设备；API 添加的设备写入本地文件，重启后自动加载。
+# 设备凭据（RTSP/ONVIF/GB28181/小米）只存本地，不上传、不写日志、不回显。
+
+# 本地持久化文件（相对工作目录；HAOS 加载项建议置于 /data 下）。
+devices_file: "devices.json"
+settings_file: "settings.json"
+
+record:
+  # 录像根路径必须是本地目录；若存到 NAS，由部署层（Docker volume / HAOS 挂载 / fstab）
+  # 把 NAS 挂载到该目录。可通过 POST /api/v1/settings 的 recording_path 修改并持久化。
+  dir: "/data/recordings"
+  days: 7
+  max_gb: 20
+  segment_seconds: 300
+  audio: false
+  motion_record_seconds: 30
+
+transcode:
+  # J3455 硬转码上限约 1–2 路；默认最多 1 路，额度用尽后回退原生编码。
+  enabled: true
+  max_concurrent: 1
+  target_codec: "H264"
+
+mqtt:
+  # 默认关闭；仅用于本地事件/提醒出站，平台不订阅 MQTT 命令（写操作必须走鉴权 REST）。
+  enabled: false
+  broker_url: "<MQTT_BROKER_URL>"
+  client_id: "<MQTT_CLIENT_ID>"
+  username: "<MQTT_USER>"
+  password: "${MQTT_PASSWORD}"
+
+auth:
+  # 首次启动为空（未设置）时进入 /api/v1/setup 流程：设置管理员账号（用户名+密码，密码≥12 位）。
+  # 账号文件只存 PBKDF2-HMAC-SHA256 摘要与随机盐，权限 0600，无默认口令。
+  user_file: "auth_users.json"
+  pbkdf2_iterations: 100000
+  # 可选：查看/事件角色密码由部署层通过环境变量注入（仅内存，不落盘）：
+  # CAMERA_HUB_VIEWER_PASSWORD / CAMERA_HUB_EVENT_PASSWORD
+
+algorithms:
+  # 算法配置。action 只允许 notify（仅提醒），后端拒绝云台/对讲/发声等执行器动作。
+  # baby_cry 仅提醒，文案提示"请人工查看确认"，非安全保证。
+  enabled: false
+  model: ""
+  confidence: 0.7
+  action: "notify"
+
+safety:
+  # 云台单次动作硬上限 2000ms（配置文件无法放宽到 2 秒以上），冷却 1000ms。
+  ptz_max_duration_ms: 2000
+  ptz_cooldown_ms: 1000
+  ptz_min_x: -1.0
+  ptz_max_x: 1.0
+  ptz_min_y: -1.0
+  ptz_max_y: 1.0
+  talk_max_duration_ms: 30000
+  # 出站默认拒绝 + 白名单（IP 或 CIDR）。默认已内置环回与私网段，这里可追加。
+  egress_allowlist:
+    - "<EXTRA_CIDR_OR_IP>"
