@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"camera-hub/internal/algorithm"
@@ -20,6 +21,11 @@ type Hub struct {
 	devices  map[string]*model.Device
 	adapters map[string]protocol.Adapter
 	configs  map[string]model.DeviceConfig
+
+	// 本地持久化：设备配置（含凭据）与可写设置，均 0600 落 /data，不上传云端。
+	deviceStore     *deviceStore
+	settingsStore   *settingsStore
+	algorithmConfig model.AlgorithmConfig
 
 	safety     *control.SafetyState
 	controlLock *control.ControlLock
@@ -65,11 +71,39 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 	}
 	go2rtc := &protocol.Go2RTCClient{BaseURL: cfg.Go2RTC.APIURL, HTTP: client}
 
+	// 运行期设置覆盖配置文件：录像路径、兜底配额、算法配置。
+	settingsStore := newSettingsStore(cfg.SettingsFile)
+	if stored, err := settingsStore.load(); err != nil {
+		return nil, err
+	} else if stored != nil {
+		if stored.RecordingPath != "" {
+			cfg.Record.Dir = stored.RecordingPath
+		}
+		if stored.Record.Days > 0 {
+			cfg.Record.Days = stored.Record.Days
+		}
+		if stored.Record.MaxGB > 0 {
+			cfg.Record.MaxGB = stored.Record.MaxGB
+		}
+		cfg.Algorithms = model.NormalizeAlgorithm(stored.Algorithms)
+	}
+	// 设备列表优先取本地持久化文件（用户通过 API 添加的真实设备），
+	// 文件不存在时才回退到配置文件里的静态设备。
+	deviceStore := newDeviceStore(cfg.DevicesFile)
+	if storedDevices, err := deviceStore.load(); err != nil {
+		return nil, err
+	} else if storedDevices != nil {
+		cfg.Devices = storedDevices
+	}
+
 	h := &Hub{
 		config:      cfg,
 		devices:     make(map[string]*model.Device),
 		adapters:    make(map[string]protocol.Adapter),
 		configs:     make(map[string]model.DeviceConfig),
+		deviceStore:   deviceStore,
+		settingsStore: settingsStore,
+		algorithmConfig: cfg.Algorithms,
 		safety:      control.NewSafetyState(),
 		controlLock: &control.ControlLock{},
 		publisher:   publisher,
@@ -85,6 +119,7 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 	h.talk = control.NewTalkController(h.adapters, h.safety, cfg.Safety, h.controlLock)
 	h.recorder = record.NewRecorder(h.adapters, h.safety, cfg.Record)
 	h.algorithms = algorithm.NewRegistry(h.safety)
+	h.algorithms.SetEnabledInternal(cfg.Algorithms.Enabled)
 	h.router = algorithm.NewEventRouter(&mqttReminderSink{publisher: publisher})
 
 	for _, deviceConfig := range cfg.Devices {
@@ -178,6 +213,7 @@ func (h *Hub) Devices() []*model.Device {
 	out := make([]*model.Device, 0, len(h.devices))
 	for _, device := range h.devices {
 		copyValue := *device
+		copyValue.AudioEnabled = h.audio.Enabled(device.ID)
 		out = append(out, &copyValue)
 	}
 	return out
@@ -192,6 +228,7 @@ func (h *Hub) Device(id string) (*model.Device, error) {
 		return nil, model.ErrNotFound
 	}
 	copyValue := *device
+	copyValue.AudioEnabled = h.audio.Enabled(id)
 	return &copyValue, nil
 }
 
@@ -223,6 +260,10 @@ func (h *Hub) AddDevice(ctx context.Context, cfg model.DeviceConfig) error {
 	if !cfg.Protocol.Valid() {
 		return fmt.Errorf("不支持的协议: %s", cfg.Protocol)
 	}
+	cfg.ID = strings.TrimSpace(cfg.ID)
+	if cfg.ID == "" {
+		return fmt.Errorf("设备 id 不能为空")
+	}
 	h.mu.Lock()
 	if _, exists := h.devices[cfg.ID]; exists {
 		h.mu.Unlock()
@@ -241,13 +282,73 @@ func (h *Hub) AddDevice(ctx context.Context, cfg model.DeviceConfig) error {
 	h.adapters[cfg.ID] = adapter
 	h.configs[cfg.ID] = cfg
 	h.mu.Unlock()
-	return nil
+	h.recorder.SetPlan(model.RecordingPlan{
+		DeviceID:      cfg.ID,
+		Enabled:       true,
+		RetentionDays: cfg.RetentionDays,
+		MaxBytes:      cfg.MaxBytes,
+	})
+	return h.persistDevices()
+}
+
+// persistDevices 把当前内存设备配置原子化写入本地文件（0600）。
+func (h *Hub) persistDevices() error {
+	h.mu.RLock()
+	configs := make([]model.DeviceConfig, 0, len(h.configs))
+	for _, cfg := range h.configs {
+		configs = append(configs, cfg)
+	}
+	h.mu.RUnlock()
+	return h.deviceStore.save(configs)
 }
 
 // UpdateDevice 更新设备配置（写操作需人工管理员会话）。
+// 未填写的字段（尤其是凭据）保留原值，避免编辑时清空已配置凭据。
 func (h *Hub) UpdateDevice(ctx context.Context, id string, cfg model.DeviceConfig) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
+	}
+	h.mu.RLock()
+	old, exists := h.configs[id]
+	h.mu.RUnlock()
+	if !exists {
+		return model.ErrNotFound
+	}
+	if cfg.Name == "" {
+		cfg.Name = old.Name
+	}
+	if cfg.Username == "" {
+		cfg.Username = old.Username
+	}
+	if cfg.Password == "" {
+		cfg.Password = old.Password
+	}
+	if cfg.RTSPURL == "" {
+		cfg.RTSPURL = old.RTSPURL
+	}
+	if cfg.ONVIFEndpoint == "" {
+		cfg.ONVIFEndpoint = old.ONVIFEndpoint
+	}
+	if cfg.ONVIFProfile == "" {
+		cfg.ONVIFProfile = old.ONVIFProfile
+	}
+	if cfg.GB28181Channel == "" {
+		cfg.GB28181Channel = old.GB28181Channel
+	}
+	if cfg.GB28181DeviceID == "" {
+		cfg.GB28181DeviceID = old.GB28181DeviceID
+	}
+	if cfg.GB28181Password == "" {
+		cfg.GB28181Password = old.GB28181Password
+	}
+	if cfg.MediaServerURL == "" {
+		cfg.MediaServerURL = old.MediaServerURL
+	}
+	if cfg.XiaomiDeviceID == "" {
+		cfg.XiaomiDeviceID = old.XiaomiDeviceID
+	}
+	if cfg.XiaomiModel == "" {
+		cfg.XiaomiModel = old.XiaomiModel
 	}
 	if err := h.DeleteDevice(ctx, id); err != nil {
 		return err
@@ -277,9 +378,12 @@ func (h *Hub) DeleteDevice(ctx context.Context, id string) error {
 		_ = closer.Close()
 	}
 
+	// 清理与该设备关联的全部残留：进行中的录像、录像策略、音频状态、go2rtc 流。
 	h.recorder.StopInternal(id)
+	h.recorder.DeletePlan(id)
+	h.audio.Drop(id)
 	_ = h.go2rtc.DeleteStream(context.Background(), id)
-	return nil
+	return h.persistDevices()
 }
 
 // SafetyStop 落实 SEC-WAF-01 一键安全停：禁用全部执行器与录像，并强制结束进行中的会话。
@@ -336,41 +440,107 @@ func (h *Hub) Settings() map[string]interface{} {
 	h.mu.RLock()
 	days := h.config.Record.Days
 	maxGB := h.config.Record.MaxGB
+	recordingPath := h.config.Record.Dir
+	recordAudio := h.config.Record.Audio
 	transcodeEnabled := h.config.Transcode.Enabled
 	maxConcurrent := h.config.Transcode.MaxConcurrent
+	algorithmConfig := h.algorithmConfig
 	h.mu.RUnlock()
 	return map[string]interface{}{
 		"record": map[string]interface{}{
 			"days":   days,
 			"max_gb": maxGB,
-			"audio":  h.config.Record.Audio,
+			"audio":  recordAudio,
 		},
+		"recording_path": recordingPath,
 		"transcode": map[string]interface{}{
 			"enabled":        transcodeEnabled,
 			"max_concurrent": maxConcurrent,
 		},
 		"safety":     h.safety.Snapshot(),
-		"algorithms": map[string]bool{"enabled": h.algorithms.Enabled()},
+		"algorithms": h.algorithmView(algorithmConfig),
 	}
 }
 
-// UpdateRecordSettings 更新全局录像兜底值（写操作需人工会话）。
-func (h *Hub) UpdateRecordSettings(ctx context.Context, days, maxGB int) error {
+// algorithmView 生成前端约定的算法配置视图（action 永远为 notify）。
+func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
+	cfg.Enabled = h.algorithms.Enabled()
+	cfg = model.NormalizeAlgorithm(cfg)
+	return map[string]interface{}{
+		"enabled":    cfg.Enabled,
+		"model":      cfg.Model,
+		"confidence": cfg.Confidence,
+		"action":     cfg.Action,
+	}
+}
+
+// AlgorithmSettings 返回算法配置视图。
+func (h *Hub) AlgorithmSettings() map[string]interface{} {
+	h.mu.RLock()
+	cfg := h.algorithmConfig
+	h.mu.RUnlock()
+	return h.algorithmView(cfg)
+}
+
+// UpdateRecordSettings 更新全局录像兜底值与录像存储位置（写操作需人工管理员会话）。
+// recordingPath 变化时立即更新录像根路径并持久化，后续录像写入新目录。
+func (h *Hub) UpdateRecordSettings(ctx context.Context, days, maxGB int, recordingPath string) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
 	if days < 0 || maxGB < 0 {
 		return fmt.Errorf("保留天数与容量配额不能为负数")
 	}
+	recordingPath = strings.TrimSpace(recordingPath)
+	if strings.HasPrefix(recordingPath, "<") {
+		return fmt.Errorf("录像路径不能是占位符")
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if days > 0 {
 		h.config.Record.Days = days
 	}
 	if maxGB > 0 {
 		h.config.Record.MaxGB = maxGB
 	}
-	return nil
+	if recordingPath != "" {
+		h.config.Record.Dir = recordingPath
+	}
+	dir := h.config.Record.Dir
+	h.mu.Unlock()
+	h.recorder.SetDir(dir)
+	return h.persistSettings()
+}
+
+// UpdateAlgorithmSettings 更新算法配置（写操作需人工管理员会话）。
+// action 只接受 notify，其他值（云台/对讲/发声等执行器动作）一律拒绝。
+func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmConfig) error {
+	if _, err := control.RequireHumanSession(ctx); err != nil {
+		return err
+	}
+	if cfg.Action != "" && !model.ValidAlgorithmAction(cfg.Action) {
+		return fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作")
+	}
+	cfg = model.NormalizeAlgorithm(cfg)
+	if err := h.algorithms.SetEnabled(ctx, cfg.Enabled); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.algorithmConfig = cfg
+	h.mu.Unlock()
+	return h.persistSettings()
+}
+
+// persistSettings 把可写设置原子化写入本地文件（0600）。
+func (h *Hub) persistSettings() error {
+	h.mu.RLock()
+	value := runtimeSettings{
+		RecordingPath: h.config.Record.Dir,
+		Algorithms:    h.algorithmConfig,
+	}
+	value.Record.Days = h.config.Record.Days
+	value.Record.MaxGB = h.config.Record.MaxGB
+	h.mu.RUnlock()
+	return h.settingsStore.save(value)
 }
 
 // RecordDir 返回录像根路径（部署层挂载 NAS 后的本地目录）。
