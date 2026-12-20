@@ -428,11 +428,49 @@ func (h *Hub) UpdateDevice(ctx context.Context, id string, cfg model.DeviceConfi
 	if cfg.XiaomiModel == "" {
 		cfg.XiaomiModel = old.XiaomiModel
 	}
-	if err := h.DeleteDevice(ctx, id); err != nil {
+	cfg.ID = id
+	if !cfg.Protocol.Valid() {
+		return fmt.Errorf("不支持的协议: %s", cfg.Protocol)
+	}
+
+	// 先构造并初始化替代适配器，成功后才切换内存状态，避免更新失败时丢失原设备。
+	adapter, err := protocol.NewAdapter(cfg, h.go2rtc.HTTP, h.go2rtc, h.transcode, h.transcodeLimiter)
+	if err != nil {
 		return err
 	}
-	cfg.ID = id
-	return h.AddDevice(ctx, cfg)
+	dev := adapter.Device()
+	if _, err := adapter.StreamURL(ctx); err != nil {
+		dev.StreamReady = false
+		dev.StreamError = sanitizeStreamError(err)
+	} else {
+		dev.StreamReady = true
+		dev.StreamError = ""
+	}
+
+	h.mu.Lock()
+	if _, exists := h.configs[id]; !exists {
+		h.mu.Unlock()
+		if closer, ok := adapter.(protocol.Closer); ok {
+			_ = closer.Close()
+		}
+		return model.ErrNotFound
+	}
+	oldAdapter := h.adapters[id]
+	h.devices[id] = dev
+	h.adapters[id] = adapter
+	h.configs[id] = cfg
+	h.mu.Unlock()
+
+	if closer, ok := oldAdapter.(protocol.Closer); ok {
+		_ = closer.Close()
+	}
+	h.recorder.SetPlan(model.RecordingPlan{
+		DeviceID:      cfg.ID,
+		Enabled:       true,
+		RetentionDays: cfg.RetentionDays,
+		MaxBytes:      cfg.MaxBytes,
+	})
+	return h.persistDevices()
 }
 
 // DeleteDevice 删除设备（写操作需人工管理员会话）。

@@ -131,6 +131,10 @@ func TestDeviceCRUDAndPersistence(t *testing.T) {
 	if updated.Name != "前门摄像头-改名" {
 		t.Fatalf("设备名称未更新: %+v", updated)
 	}
+	// 替代适配器注册流失败时仍保留更新后的设备，不能因网络离线而丢失配置。
+	if updated.StreamReady || updated.StreamError == "" {
+		t.Fatalf("不可达 RTSP 源应明确标记流未就绪: %+v", updated)
+	}
 	stored, err := server.hub.deviceStore.load()
 	if err != nil || len(stored) != 1 {
 		t.Fatalf("读取持久化设备失败: %v count=%d", err, len(stored))
@@ -159,6 +163,41 @@ func TestDeviceCRUDAndPersistence(t *testing.T) {
 	var after []model.Device
 	if err := json.Unmarshal(rec.Body.Bytes(), &after); err != nil || len(after) != 0 {
 		t.Fatalf("删除后列表应为空: %v %s", err, rec.Body.String())
+	}
+}
+
+// TestUpdateDeviceKeepsCurrentDeviceWhenReplacementCannotBeBuilt 验证替代协议配置非法时，
+// 更新失败必须保留原设备、凭据与持久化记录。
+func TestUpdateDeviceKeepsCurrentDeviceWhenReplacementCannotBeBuilt(t *testing.T) {
+	server, auth, dir := newTestServer(t)
+	header := adminHeader(t, auth)
+	createBody := `{"name":"保留设备","protocol":"rtsp","enabled":true,` +
+		`"rtsp_url":"rtsp://example.invalid/stream","password":"keep-this-secret"}`
+	if rec := doRequest(t, server, http.MethodPost, "/api/v1/devices", header, createBody); rec.Code != http.StatusCreated {
+		t.Fatalf("添加设备失败: %d %s", rec.Code, rec.Body.String())
+	}
+	devices := server.hub.Devices()
+	if len(devices) != 1 {
+		t.Fatalf("设备数量 = %d, want 1", len(devices))
+	}
+	id := devices[0].ID
+
+	// RTSP 适配器构造允许离线，因此用无效协议触发构造失败。
+	if rec := doRequest(t, server, http.MethodPut, "/api/v1/devices/"+id, header,
+		`{"name":"不应替换","protocol":"invalid","enabled":true}`); rec.Code < 400 {
+		t.Fatalf("无效协议更新应失败，实际 %d", rec.Code)
+	}
+
+	kept, err := server.hub.Device(id)
+	if err != nil || kept.Name != "保留设备" {
+		t.Fatalf("更新失败后原设备未保留: device=%+v err=%v", kept, err)
+	}
+	stored, err := server.hub.deviceStore.load()
+	if err != nil || len(stored) != 1 || stored[0].Password != "keep-this-secret" {
+		t.Fatalf("更新失败后持久化配置或凭据丢失: count=%d err=%v", len(stored), err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "devices.json")); err != nil {
+		t.Fatalf("设备文件不存在: %v", err)
 	}
 }
 
