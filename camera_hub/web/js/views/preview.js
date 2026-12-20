@@ -41,6 +41,7 @@
     var canTalk = d.Capabilities.Talk && d.Online && d.Enabled && talkOn && !stopped;
     var talking = s.talkActiveDeviceId === d.ID;
     var streamURL = s.streamProfile === 'sub' ? d.SubStreamURL : d.StreamURL;
+    var previewAudioEnabled = CH.WebRTCPlayer && CH.WebRTCPlayer.isAudioEnabled(d.ID);
 
     // 真实流不可用时显示明确原因；可用时挂载 WebRTC 播放器（见 mount）。
     var streamUsable = !!(d.StreamReady || streamURL);
@@ -59,10 +60,10 @@
             '<span class="badge">' + u.esc(d.Name) + '</span>' +
             '<span class="badge">' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</span>' +
             '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" ' +
-              'aria-label="' + (d.AudioEnabled ? '静音该设备' : '取消该设备静音') + '" ' +
-              'title="' + (d.AudioEnabled ? '点击静音' : '点击取消静音（需管理员）') + '">' +
-              CH.icon(d.AudioEnabled ? 'volume' : 'volumeOff') +
-              '<span>' + (d.AudioEnabled ? '声音开' : '已静音') + '</span>' +
+              'aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" ' +
+              'title="' + (previewAudioEnabled ? '关闭此浏览器的预览声音' : '开启此浏览器的预览声音') + '">' +
+              CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') +
+              '<span>' + (previewAudioEnabled ? '预览声音开' : '预览静音') + '</span>' +
             '</button>' +
           '</div>' +
           '<div class="player-bar">' +
@@ -110,7 +111,7 @@
     var talkPanel =
       '<section class="card card-pad">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲（人工按压）</h2>' +
-          (talkOn ? '<span class="badge badge-ok">' + (d.AudioEnabled ? '待命' : '设备已静音') + '</span>' : '<span class="badge badge-warn">对讲已关闭</span>') +
+          (talkOn ? '<span class="badge badge-ok">待命</span>' : '<span class="badge badge-warn">对讲已关闭</span>') +
         '</div>' +
         '<p class="muted small" style="margin:8px 0 0">按住说话、松开结束；系统不会自动发起对讲，也不会因事件自动发声。</p>' +
         '<button class="ptt-button mt-3" id="ptt-button" type="button" ' + (canTalk || talking ? '' : 'disabled') + '>' +
@@ -143,7 +144,7 @@
           '<dt>设备</dt><dd>' + u.esc(d.Name) + '</dd>' +
           '<dt>协议</dt><dd>' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</dd>' +
           '<dt>状态</dt><dd>' + (d.Online && d.Enabled ? '在线' : '离线 / 已停用') + '</dd>' +
-          '<dt>声音</dt><dd>' + (d.AudioEnabled ? '已开启' : '已静音（默认）') + '</dd>' +
+          '<dt>预览声音</dt><dd>' + (previewAudioEnabled ? '本机播放中' : '本机静音（默认）') + '</dd>' +
           '<dt>码流</dt><dd>' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</dd>' +
         '</dl>' +
         '<div class="mt-4">' + CH.ui.infoHint(
@@ -404,10 +405,13 @@
       });
     });
 
-    // 每设备喇叭静音：落后端并从后端回读（见 CH.toggleDeviceAudio）
+    // 本地预览静音：只修改当前浏览器 video.muted，不触碰设备或后端音频控制。
     document.querySelectorAll('[data-audio-toggle]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        CH.toggleDeviceAudio(btn.getAttribute('data-audio-toggle'));
+        var id = btn.getAttribute('data-audio-toggle');
+        var enabled = !CH.WebRTCPlayer.isAudioEnabled(id);
+        CH.WebRTCPlayer.setAudioEnabled(id, enabled);
+        CH.router.render();
       });
     });
 
