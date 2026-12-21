@@ -27,6 +27,15 @@ func BindProtocolLookup(lookup func(Protocol) bool) {
 	}
 }
 
+// SupportsEventSubscription 表示设备适配器可提供独立告警订阅，国标由 SIP 服务统一接收。
+func (p Protocol) SupportsEventSubscription() bool {
+	if p == ProtocolONVIF || p == ProtocolXM {
+		return true
+	}
+	lookup := extensionLookup.Load()
+	return lookup != nil && (*lookup)(p)
+}
+
 // Valid 判断协议值是否受支持。
 func (p Protocol) Valid() bool {
 	switch p {

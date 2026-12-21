@@ -86,7 +86,7 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		if len(out) != 1 {
 			t.Fatal("accepted spoofed identity or unknown event")
 		}
-		if e := <-out; e.DeviceID != "a" || e.Type != model.EventHuman || e.Timestamp.IsZero() || e.Data != nil {
+		if e := <-out; e.DeviceID != "a" || e.Type != model.EventHuman || e.Timestamp.IsZero() || len(e.Data) != 1 || e.Data["source"] != "onvif" {
 			t.Fatal("untrusted metadata escaped normalization")
 		}
 		two.events <- model.Event{Type: model.EventMotion, Data: map[string]any{"channel": 3, "source": "untrusted", "frame": []byte{1}}}

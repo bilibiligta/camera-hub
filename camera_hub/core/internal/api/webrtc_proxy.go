@@ -35,7 +35,40 @@ func (s *Server) handleWebRTCSignal(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 
-	name, _, err := s.hub.previewStream(r.Context(), id, r.URL.Query().Get("profile"))
+	profile := r.URL.Query().Get("profile")
+	if profile == "" {
+		profile = "main"
+	}
+	if profile != "main" && profile != "sub" {
+		handleError(w, model.ErrUnsupported)
+		return
+	}
+	adapter := s.hub.lookup(id)
+	if direct, ok := adapter.(protocol.PreviewSignaler); ok {
+		offer := readPreviewOffer(w, r)
+		if offer == nil {
+			return
+		}
+		if s.hub.lookup(id) != adapter {
+			handleError(w, model.ErrDisabled)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+		defer cancel()
+		answer, err := direct.AnswerPreview(ctx, profile, offer)
+		if errors.Is(err, model.ErrUnsupported) || errors.Is(err, model.ErrDisabled) {
+			handleError(w, err)
+			return
+		}
+		if err != nil || ctx.Err() != nil || len(answer) > maxSDP || len(bytes.TrimSpace(answer)) == 0 || s.hub.lookup(id) != adapter {
+			recordDiagnostic("webrtc", "error", "独立媒体后端协商失败")
+			writeError(w, http.StatusBadGateway, errors.New("独立媒体后端协商失败"))
+			return
+		}
+		writePreviewAnswer(w, answer)
+		return
+	}
+	name, _, err := s.hub.previewStream(r.Context(), id, profile)
 	if err != nil {
 		recordDiagnostic("webrtc", "error", sanitizeStreamError(err))
 		if errors.Is(err, model.ErrDisabled) || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrUnsupported) {
@@ -60,17 +93,8 @@ func (s *Server) signalStream(w http.ResponseWriter, r *http.Request, name strin
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	baseURL := s.hub.go2rtc.BaseURL
 
-	// 读取 SDP offer（限 512KB）。
-	const maxSDP = 512 * 1024
-	offer, err := io.ReadAll(io.LimitReader(r.Body, maxSDP+1))
-	if err != nil || len(offer) > maxSDP || len(bytes.TrimSpace(offer)) == 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("SDP offer 为空"))
-		return
-	}
-
-	// 预览只接收。设备对讲必须通过限时的人工会话上传。
-	if !receiveOnlyOffer(string(offer)) {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("预览仅允许接收音视频"))
+	offer := readPreviewOffer(w, r)
+	if offer == nil {
 		return
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/api/webrtc?src=" + url.QueryEscape(name)
@@ -108,6 +132,30 @@ func (s *Server) signalStream(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, http.StatusBadGateway, fmt.Errorf("go2rtc 未返回 SDP answer"))
 		return
 	}
+	writePreviewAnswer(w, answer)
+}
+
+const maxSDP = 512 * 1024
+
+func readPreviewOffer(w http.ResponseWriter, r *http.Request) []byte {
+	// 读取 SDP offer（限 512KB）。
+
+	offer, err := io.ReadAll(io.LimitReader(r.Body, maxSDP+1))
+	if err != nil || len(offer) > maxSDP || len(bytes.TrimSpace(offer)) == 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("SDP offer 为空"))
+		return nil
+	}
+
+	// 预览只接收。设备对讲必须通过限时的人工会话上传。
+	if !receiveOnlyOffer(string(offer)) {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("预览仅允许接收音视频"))
+		return nil
+	}
+
+	return offer
+}
+
+func writePreviewAnswer(w http.ResponseWriter, answer []byte) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/sdp")
 	w.WriteHeader(http.StatusOK)

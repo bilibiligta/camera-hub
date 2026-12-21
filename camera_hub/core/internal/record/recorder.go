@@ -205,7 +205,13 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if lookup(id) != adapter {
 		return model.ErrNotFound
 	}
-	source, err := provider.SourceURL(startup)
+	var source string
+	var err error
+	if selectable, ok := provider.(protocol.RecordingSourceProvider); ok {
+		source, err = selectable.RecordingSource(startup, audio)
+	} else {
+		source, err = provider.SourceURL(startup)
+	}
 	if startup.Err() != nil {
 		return startupFailure(startup)
 	}

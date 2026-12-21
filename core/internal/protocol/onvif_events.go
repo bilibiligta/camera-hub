@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +22,11 @@ type onvifNotification struct {
 	Message struct {
 		Timestamp string `xml:"UtcTime,attr"`
 		Operation string `xml:"PropertyOperation,attr"`
-		Data      []struct {
+		Source    []struct {
+			Name  string `xml:"Name,attr"`
+			Value string `xml:"Value,attr"`
+		} `xml:"Source>SimpleItem"`
+		Data []struct {
 			Name  string `xml:"Name,attr"`
 			Value string `xml:"Value,attr"`
 		} `xml:"Data>SimpleItem"`
@@ -166,7 +171,18 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 	if err != nil {
 		when = time.Now()
 	}
-	return model.Event{DeviceID: id, Type: kind, Timestamp: when}, true
+	event := model.Event{DeviceID: id, Type: kind, Timestamp: when}
+	// 只传递明确的数值通道号，忽略设备序列号、厂商令牌和原始 XML。
+	for _, item := range n.Message.Source {
+		switch strings.ToLower(strings.TrimSpace(item.Name)) {
+		case "channel", "channelid", "channelnumber", "videochannel":
+			if ch, err := strconv.ParseUint(strings.TrimSpace(item.Value), 10, 16); err == nil {
+				event.Data = map[string]any{"channel": int(ch)}
+				return event, true
+			}
+		}
+	}
+	return event, true
 }
 
 func mapONVIFTopic(topic string) model.EventType {
@@ -174,6 +190,8 @@ func mapONVIFTopic(topic string) model.EventType {
 	switch {
 	case strings.Contains(value, "human"), strings.Contains(value, "person"):
 		return model.EventHuman
+	case strings.Contains(value, "intrusion"):
+		return model.EventAreaIntrusion
 	case strings.Contains(value, "motion"):
 		return model.EventMotion
 	case strings.Contains(value, "detectedsound"), strings.Contains(value, "sounddetector"),

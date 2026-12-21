@@ -71,9 +71,9 @@ func forwardEvents(ctx context.Context, events <-chan model.Event, id string, pr
 			}
 			data := e.Data
 			e.Data = nil
-			if protocol == model.ProtocolXM {
-				e.Data = map[string]any{"source": "xm"}
-				if ch, ok := data["channel"].(int); ok && ch >= 0 {
+			if protocol.SupportsEventSubscription() {
+				e.Data = map[string]any{"source": string(protocol)}
+				if ch, ok := data["channel"].(int); ok && ch >= 0 && ch <= 65535 {
 					e.Data["channel"] = ch
 				}
 			}

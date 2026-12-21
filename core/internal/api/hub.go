@@ -221,6 +221,7 @@ func (h *Hub) eventLoop(ctx context.Context) {
 		id      string
 		kind    model.EventType
 		channel string
+		source  string
 	}
 	recent := make(map[signature]time.Time)
 	for {
@@ -236,16 +237,15 @@ func (h *Hub) eventLoop(ctx context.Context) {
 					event.Data["source"] = "local-model"
 				}
 			}
-			if event.Type == model.EventBabyCry {
-				if event.Data == nil {
-					event.Data = map[string]any{}
-				}
-				if event.Data["detector"] == "local-cry" {
-					event.Data["source"] = "local-model"
-				}
-			}
 			if event.Type == model.EventMotion || event.Type == model.EventSound || event.Type == model.EventHuman || event.Type == model.EventAreaIntrusion || event.Type == model.EventLineCross || event.Type == model.EventLoiter {
-				k := signature{event.DeviceID, event.Type, fmt.Sprint(event.Data["channel"])}
+				if event.Data == nil {
+					h.mu.RLock()
+					if cfg, ok := h.configs[event.DeviceID]; ok && cfg.Protocol == model.ProtocolONVIF {
+						event.Data = map[string]any{"source": "onvif"}
+					}
+					h.mu.RUnlock()
+				}
+				k := signature{event.DeviceID, event.Type, fmt.Sprint(event.Data["channel"]), fmt.Sprint(event.Data["source"], "/", event.Data["detector"])}
 				now := time.Now()
 				if now.Sub(recent[k]) < 3*time.Second {
 					continue
@@ -254,13 +254,6 @@ func (h *Hub) eventLoop(ctx context.Context) {
 					clear(recent)
 				}
 				recent[k] = now
-				if event.Data == nil {
-					h.mu.RLock()
-					if cfg, ok := h.configs[event.DeviceID]; ok && cfg.Protocol == model.ProtocolONVIF {
-						event.Data = map[string]any{"source": "onvif"}
-					}
-					h.mu.RUnlock()
-				}
 			}
 			h.rememberEvent(event)
 			h.emit(event)

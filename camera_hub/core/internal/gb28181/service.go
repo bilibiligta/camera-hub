@@ -71,6 +71,7 @@ type playState struct {
 	streamName string
 	feed       *broadcaster
 	ready      bool
+	registered bool
 	started    time.Time
 }
 
@@ -249,15 +250,17 @@ func (s *Service) stopLocked() error {
 	_ = s.server.Stop()
 	s.sessions.StopAll()
 	s.playMu.Lock()
-	names := make([]string, 0, len(s.plays))
+	names := make(map[string]bool, len(s.plays))
 	for _, state := range s.plays {
-		names = append(names, state.streamName)
+		names[state.streamName] = state.registered
 	}
 	s.plays = make(map[string]*playState)
 	s.playMu.Unlock()
-	for _, name := range names {
+	for name, registered := range names {
 		s.source.remove(name)
-		s.deleteStream(name)
+		if registered {
+			s.deleteStream(name)
+		}
 	}
 	for _, dev := range s.devices.AllDevices() {
 		s.devices.Unregister(dev.ID)
@@ -401,6 +404,27 @@ func (s *Service) channelLock(channelID string) *sync.Mutex {
 
 // Play 只建立媒体会话。同一通道串行，其他设备、快照和告警不等待 INVITE。
 func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
+	return s.openMedia(ctx, channelID, true)
+}
+
+// 调用方持有通道锁。录像直接读取本机 TS，同一 SIP 会话可按需追加浏览器中继。
+func (s *Service) mediaURL(ctx context.Context, state *playState, relay bool) (string, error) {
+	state.feed.requested()
+	if !relay {
+		return s.source.url(state.streamName), nil
+	}
+	if s.registrar != nil && !state.registered {
+		if err := s.registrar.EnsureStream(ctx, state.streamName, s.source.url(state.streamName)); err != nil {
+			return "", errors.New("注册 go2rtc 流失败，请检查媒体服务状态")
+		}
+		s.playMu.Lock()
+		state.registered = true
+		s.playMu.Unlock()
+	}
+	return s.registrarURL(state.streamName), nil
+}
+
+func (s *Service) openMedia(ctx context.Context, channelID string, relay bool) (string, error) {
 	if !s.beginOperation() {
 		return "", fmt.Errorf("GB28181 服务未运行")
 	}
@@ -425,13 +449,11 @@ func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
 	state := s.plays[channelID]
 	s.playMu.Unlock()
 	if state != nil && state.deviceID == deviceID && s.sessions.GetReceiver(channelID) != nil {
-		state.feed.requested()
-		return s.registrarURL(state.streamName), nil
+		return s.mediaURL(ctx, state, relay)
 	}
 	if state != nil {
 		if state.deviceID == deviceID && s.live(channelID, state) {
-			state.feed.requested()
-			return s.registrarURL(state.streamName), nil
+			return s.mediaURL(ctx, state, relay)
 		}
 		s.release(channelID, state)
 	}
@@ -461,32 +483,27 @@ func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
 		s.release(channelID, state)
 		return "", fmt.Errorf("国标媒体会话已结束")
 	}
-	if s.registrar != nil {
-		if err := s.registrar.EnsureStream(ctx, name, s.source.url(name)); err != nil {
-			s.release(channelID, state)
-			return "", errors.New("注册 go2rtc 流失败，请检查媒体服务状态")
-		}
+	url, err := s.mediaURL(ctx, state, relay)
+	if err != nil {
+		s.release(channelID, state)
+		return "", err
 	}
-	state.feed.requested()
 	s.playMu.Lock()
 	state.ready = true
 	s.playMu.Unlock()
-	return s.registrarURL(name), nil
+	return url, nil
 }
 
-// SourceURL 返回本机媒体源，仅供同主机的录像或算法进程使用。
+// SourceURL 返回本机 MPEG-TS，单独录像时不启动浏览器媒体中继。
 func (s *Service) SourceURL(ctx context.Context, channelID string) (string, error) {
-	if _, err := s.Play(ctx, channelID); err != nil {
-		return "", err
-	}
-	return s.source.url("gb28181-" + channelID), nil
+	return s.openMedia(ctx, channelID, false)
 }
 
 func (s *Service) streamURL(channelID string) string {
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
 	state := s.plays[channelID]
-	if state == nil || !state.ready || s.sessions.GetReceiver(channelID) == nil {
+	if state == nil || !state.ready || !state.registered || s.sessions.GetReceiver(channelID) == nil {
 		return ""
 	}
 	return s.registrarURL(state.streamName)
@@ -622,7 +639,7 @@ func (s *Service) release(channelID string, state *playState) {
 	s.playMu.Unlock()
 	_ = s.server.ByeChannel(state.deviceID, channelID)
 	s.source.remove(state.streamName)
-	if state.ready {
+	if state.registered {
 		s.deleteStream(state.streamName)
 	}
 }

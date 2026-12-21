@@ -80,7 +80,7 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 		if d == nil || !d.Enabled || d.ID != id || !deviceIDPattern.MatchString(id) || !d.Protocol.Valid() || in.Adapter == nil {
 			continue
 		}
-		if d.Capabilities.Events && (d.Protocol == model.ProtocolONVIF || d.Protocol == model.ProtocolXM) {
+		if d.Capabilities.Events && d.Protocol.SupportsEventSubscription() {
 			wanted[jobKey{kind: deviceEvents, id: id}] = jobSpec{
 				events: in.Adapter, device: model.Device{Protocol: d.Protocol},
 			}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 	"github.com/mickeyzzc/gb28181-go/psmux"
 )
@@ -105,7 +106,20 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 		}
 	}()
 
-	// 只通过 go2rtc 的 RTSP 端读取。分别解码成原始 YUV 和 PCM，验证两路实际内容。
+	adapter := protocol.NewGB28181Adapter(model.DeviceConfig{ID: "native", GB28181Channel: testChannel}, nil, nil)
+	adapter.SetPlatform(cam.svc)
+	native, err := adapter.RecordingSource(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.RecordingSource(ctx, true); err == nil {
+		t.Fatal("带音轨录像不应使用缺少音轨的直读路径")
+	}
+	raw := ffmpeg("-analyzeduration", "500000", "-probesize", "65536", "-i", native, "-map", "0:v:0", "-t", "0.5", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
+	if len(raw) < 3*160*120*3/2 {
+		t.Fatal("原生录像无连续视频帧")
+	}
+	// 通过 go2rtc 的 RTSP 端读取并解码图像和声音。
 	pcmFile := filepath.Join(dir, "synthetic.s16")
 	yuv := ffmpeg("-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "65536",
 		"-i", "rtsp://"+rtspAddr+"/gb28181-"+testChannel,

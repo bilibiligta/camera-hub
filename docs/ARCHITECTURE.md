@@ -7,7 +7,7 @@
 | [Web 前端](../web/) | 登录、设备表单、接收 WebRTC 媒体、控制会话、录像与事件页面 |
 | [Go 核心](../core/cmd/camera-hub/main.go) | 加载配置、启动 HTTP 服务、管理设备与权限、调度录像和本地分析、按需启用 SIP 平台 |
 | [协议适配器](../core/internal/protocol/) | 解析设备源，提供协议支持的控制与事件接口 |
-| 媒体后端 | 按设备选择原生 RTSP/RTP 或 go2rtc。小米默认使用 go2rtc，其他协议仅在浏览器兼容、转码或回传需要时启用中继 |
+| 媒体后端 | 内置协议的浏览器预览使用 go2rtc。内置国标无声录像可直读本机 MPEG-TS，带声音录像通过中继解包 G.711。厂商适配器可实现 PreviewSignaler 独立协商 |
 | FFmpeg | 为兼容预览转码、录制 MP4、解码本地检测所需的采样数据 |
 
 [Go 模块](../core/go.mod) 指定 Go 1.26.6 工具链，内置国标服务依赖 `github.com/mickeyzzc/gb28181-go`。Docker 从 `core/` 构建并使用 `web/`。加载项使用 `camera_hub/bin/` 和 `camera_hub/web/`，发布时需同步两种架构的二进制与前端资源。
@@ -16,10 +16,10 @@
 
 1. [Hub](../core/internal/api/hub.go) 为设备创建适配器。启动时预注册普通设备的原始流，国标按需点播。注册成功只说明中继接受了源，仍需等待解码帧。
 2. 协议适配器通过统一媒体后端登记媒体源。当前内置后端是 [go2rtc](../core/internal/protocol/go2rtc.go)，但适配器接口保留原生 RTSP/RTP 后端扩展点。媒体源可能包含凭据，不应记录请求 URL、查询参数或原始响应。设备配置和小米登录状态另行持久化。
-3. 浏览器向 `POST /api/v1/devices/{id}/webrtc` 发送只接收媒体的 SDP。核心校验会话和设备，选取流名并将信令转交 go2rtc。媒体通过 `8555/TCP、UDP` 在浏览器与 go2rtc 间传输。[网络配置](../camera_hub/relay-local.yaml) 默认将中继 API 和 RTSP 绑定在 `127.0.0.1` 的 `1984` 和 `8554`。
+3. 浏览器向 `POST /api/v1/devices/{id}/webrtc` 发送只接收媒体的 SDP。核心校验会话、设备和媒体方向。实现 PreviewSignaler 的适配器自行处理 SDP，其余设备将信令转交 go2rtc。媒体通过 `8555/TCP、UDP` 在浏览器与 go2rtc 间传输。[网络配置](../camera_hub/relay-local.yaml) 默认将中继 API 和 RTSP 绑定在 `127.0.0.1` 的 `1984` 和 `8554`。
 4. `profile=main` 默认使用主码流。五种协议均可通过 `transcode_h264` 选择独立的 H.264 + Opus 兼容预览流。新建小米设备时表单默认勾选。`transcode.max_concurrent` 默认 1，可设 1–2。额度已满时先尝试回收空闲流，无可用额度则回退原流。`profile=sub` 使用单独填写的 RTSP 子码流。预览转码与切换不改变录像、分析、云台和对讲通道。
 5. ONVIF 的 `onvif_low_preview` 独立选择同一视频源的低分辨率 Profile，保留主流供录像和检测。RTSP 与 ONVIF 默认 `talk_protocol=rtsp`，可选择 `multitrans`，仅在对讲期间向本机中继登记临时回传流。
-6. 网页按设备在页面内存中维护静音状态。预览开声无需下发设备指令，也不打开浏览器麦克风。对讲由独立的限时会话传输。
+6. 网页按设备在页面内存中维护静音状态。预览开声无需下发设备指令，也不打开浏览器麦克风。对讲由独立的人工会话传输，可选超时。
 
 ## 协议差异
 

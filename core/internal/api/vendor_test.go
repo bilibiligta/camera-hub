@@ -18,7 +18,7 @@ func TestRegisteredVendorLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !vendor.Valid() || model.Protocol("unknown_vendor").Valid() || model.Protocol("EXAMPLE_VENDOR").Valid() {
+	if !vendor.SupportsEventSubscription() || !vendor.Valid() || model.Protocol("unknown_vendor").Valid() || model.Protocol("EXAMPLE_VENDOR").Valid() {
 		t.Fatal("invalid registry lookup")
 	}
 	server, auth, dir := newTestServer(t)

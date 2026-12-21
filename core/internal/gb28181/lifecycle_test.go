@@ -76,6 +76,17 @@ func TestReadersShareAndReleaseSIPSession(t *testing.T) {
 	cam.register()
 	cam.catalog()
 	url, port := cam.openSource()
+	if len(cam.reg.ensured) != 0 || cam.svc.streamURL(testChannel) != "" {
+		t.Fatal("本机读取不应启动中继")
+	}
+	cam.reg.failNext = true
+	if _, err := cam.svc.Play(t.Context(), testChannel); err == nil || cam.svc.sessions.SessionCount() != 1 {
+		t.Fatal("中继失败不应中断原生录像")
+	}
+	cam.reg.failNext = false
+	if _, err := cam.svc.Play(t.Context(), testChannel); err != nil || cam.reg.ensured["gb28181-"+testChannel] != url || cam.svc.sessions.SessionCount() != 1 {
+		t.Fatal("追加预览未复用录像会话")
+	}
 	// go2rtc 可将多个下游复用为一路，也可为预览与另一别名分别读取媒体源。
 	first := cam.getStream(url, http.StatusOK)
 	second := cam.getStream(url, http.StatusOK)

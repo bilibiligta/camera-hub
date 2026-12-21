@@ -132,6 +132,15 @@ func (a *GB28181Adapter) StreamURL(ctx context.Context) (string, error) {
 	}
 	return a.go2rtc.StreamURL(a.device.ID), nil
 }
+
+// RecordingSource 仅在无声录像时直读内置 TS。GB 私有 G.711 流类型需要中继解包。
+func (a *GB28181Adapter) RecordingSource(ctx context.Context, audio bool) (string, error) {
+	if p := a.local(); p != nil && !audio {
+		return p.SourceURL(ctx, a.channel)
+	}
+	return a.SourceURL(ctx)
+}
+
 func (a *GB28181Adapter) SourceURL(ctx context.Context) (string, error) {
 	if _, err := a.StreamURL(ctx); err != nil {
 		return "", err

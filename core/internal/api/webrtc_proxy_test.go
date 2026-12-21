@@ -215,3 +215,45 @@ func TestXiaomiConfiguredQuality(t *testing.T) {
 		t.Fatal("WebRTC signaled the wrong stream")
 	}
 }
+
+type nativePreview struct {
+	protocol.Adapter
+	calls int
+}
+
+func (a *nativePreview) AnswerPreview(ctx context.Context, profile string, offer []byte) ([]byte, error) {
+	a.calls++
+	if _, ok := ctx.Deadline(); !ok || profile != "main" || !strings.Contains(string(offer), "recvonly") {
+		return nil, model.ErrUnsupported
+	}
+	return []byte("v=0\r\ns=independent\r\n"), nil
+}
+
+func TestIndependentPreviewWithoutRelay(t *testing.T) {
+	srv, auth, _ := newTestServer(t)
+	defer srv.hub.Close()
+	header := adminHeader(t, auth)
+	cfg := model.DeviceConfig{ID: "standalone", Enabled: true, Protocol: model.ProtocolRTSP, RTSPURL: "rtsp://test.invalid/main"}
+	if err := srv.hub.AddDevice(withAdmin(t.Context(), "admin"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	a := &nativePreview{Adapter: srv.hub.lookup(cfg.ID)}
+	srv.hub.adapters[cfg.ID] = a
+	const path = "/api/v1/devices/standalone/webrtc"
+	const offer = "v=0\r\nm=video 9 RTP/AVP 96\r\na=recvonly\r\n"
+	for _, bad := range []string{"", strings.ReplaceAll(offer, "recvonly", "sendrecv"), strings.Repeat("x", maxSDP+1)} {
+		if r := doRequest(t, srv, "POST", path, header, bad); r.Code != 400 {
+			t.Fatalf("bad offer accepted: %d", r.Code)
+		}
+	}
+	if r := doRequest(t, srv, "POST", path, "", offer); r.Code != 401 {
+		t.Fatal("unauthenticated preview")
+	}
+	if r := doRequest(t, srv, "POST", path+"?profile=unknown", header, offer); r.Code == 200 {
+		t.Fatal("invalid profile")
+	}
+	r := doRequest(t, srv, "POST", path, header, offer)
+	if a.calls != 1 || r.Code != 200 || r.Header().Get("Cache-Control") != "no-store" || !strings.Contains(r.Body.String(), "independent") {
+		t.Fatalf("calls %d status %d", a.calls, r.Code)
+	}
+}

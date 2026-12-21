@@ -29,6 +29,12 @@ type Adapter interface {
 	Events(ctx context.Context) (<-chan model.Event, error)
 }
 
+// PreviewSignaler 由拥有独立 WebRTC 实现的适配器提供。只允许 main/sub
+// 和接收型 offer。实现须在 Close 时释放会话，并在 ctx 取消时停止协商。
+type PreviewSignaler interface {
+	AnswerPreview(ctx context.Context, profile string, offer []byte) ([]byte, error)
+}
+
 // MediaBackend 描述协议适配器所需的最小媒体能力。
 // Go2RTCClient 是当前内置实现，但接口允许后续为原生 RTSP、GB28181
 // 或厂商私有媒体服务提供独立后端，避免新协议绑定到 go2rtc。
@@ -93,6 +99,12 @@ type Closer interface {
 // 不支持直接源（如小米 xiaomi:// 源）的适配器返回 ErrUnsupported，录制应由 go2rtc 侧承担。
 type SourceProvider interface {
 	SourceURL(ctx context.Context) (string, error)
+}
+
+// RecordingSourceProvider 按是否需要音轨选择 FFmpeg 可以解码的媒体源。
+type RecordingSourceProvider interface {
+	SourceProvider
+	RecordingSource(ctx context.Context, audio bool) (string, error)
 }
 
 // NewAdapter 根据设备配置构造对应协议适配器。

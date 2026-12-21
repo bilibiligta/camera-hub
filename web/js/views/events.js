@@ -30,6 +30,7 @@
         if (data.method) parts.push('告警方式 ' + data.method);
       } else if (data.source === 'onvif') {
         parts.push('ONVIF 设备上报');
+        if (Number.isInteger(data.channel) && data.channel >= 0) parts.push('通道 ' + data.channel);
       } else if (data.source === 'xm') {
         parts.push('XM 设备上报');
         if (Number.isInteger(data.channel) && data.channel >= 0) parts.push('通道 ' + data.channel);
