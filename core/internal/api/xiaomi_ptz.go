@@ -48,6 +48,8 @@ const (
 // 它不持有任何小米账号凭据；账号/令牌仍在 go2rtc 本地配置中，平台只传设备流名。
 type XiaomiPTZProxy struct {
 	go2rtc      *protocol.Go2RTCClient
+	control     *control.ControlLock
+	lookup      func(string) protocol.Adapter
 	safety      *control.SafetyState
 	maxDuration time.Duration
 	cooldown    time.Duration
@@ -63,6 +65,7 @@ type XiaomiPTZProxy struct {
 func NewXiaomiPTZProxy(go2rtc *protocol.Go2RTCClient, safety *control.SafetyState, cfg model.SafetyConfig) *XiaomiPTZProxy {
 	return &XiaomiPTZProxy{
 		go2rtc:      go2rtc,
+		control:     &control.ControlLock{},
 		safety:      safety,
 		maxDuration: cfg.PTZMaxDuration(),
 		cooldown:    cfg.PTZCooldown(),
@@ -106,6 +109,10 @@ func (p *XiaomiPTZProxy) Move(ctx context.Context, deviceID string, direction mo
 		return model.ErrNotFound
 	}
 
+	if !p.control.TryAcquire() {
+		return model.ErrConflict
+	}
+	defer p.control.Release()
 	now := time.Now()
 	p.mu.Lock()
 	// 已有其他会话正在控制时直接拒绝，避免多源抖动（与 PTZController 一致）。
@@ -132,9 +139,16 @@ func (p *XiaomiPTZProxy) Move(ctx context.Context, deviceID string, direction mo
 	}
 
 	// 从人工会话上下文派生可取消上下文，取消时 HumanSession 仍然保留。
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 	p.mu.Lock()
+	if p.lookup != nil {
+		adapter := p.lookup(deviceID)
+		if adapter == nil || adapter.Device().Protocol != model.ProtocolXiaomi || !adapter.Device().Capabilities.PTZ {
+			p.mu.Unlock()
+			return model.ErrUnsupported
+		}
+	}
 	p.owner = session.SessionID
 	p.cancels[deviceID] = cancel
 	p.mu.Unlock()
@@ -169,6 +183,9 @@ func (p *XiaomiPTZProxy) Move(ctx context.Context, deviceID string, direction mo
 			hold = 0
 		}
 		if err := p.step(runCtx, deviceID, operation, hold); err != nil {
+			if runCtx.Err() == context.Canceled {
+				return nil
+			}
 			return err
 		}
 		if i < steps-1 {
@@ -188,13 +205,27 @@ func (p *XiaomiPTZProxy) Stop(ctx context.Context, deviceID string) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
+	p.cancelDevice(deviceID)
+	return nil
+}
+
+func (p *XiaomiPTZProxy) cancelDevice(deviceID string) {
 	p.mu.Lock()
 	cancel := p.cancels[deviceID]
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	return nil
+}
+
+func (p *XiaomiPTZProxy) cancelSession(owner string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.owner == owner {
+		for _, cancel := range p.cancels {
+			cancel()
+		}
+	}
 }
 
 // ForceStopAll 供一键安全停调用：无条件取消所有进行中的步进循环。

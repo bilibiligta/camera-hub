@@ -78,7 +78,7 @@ func TestAlgorithmConfig(t *testing.T) {
 	}
 
 	// 合法配置。
-	goodBody := `{"enabled":true,"model":"test-model","confidence":0.8,"action":"notify"}`
+	goodBody := `{"enabled":true,"model":"local-motion","confidence":0.8,"action":"notify"}`
 	rec = doRequest(t, server, http.MethodPost, "/api/v1/algorithms", header, goodBody)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /algorithms 失败: %d %s", rec.Code, rec.Body.String())
@@ -86,7 +86,7 @@ func TestAlgorithmConfig(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
 		t.Fatalf("解析算法配置失败: %v", err)
 	}
-	if view["enabled"] != true || view["model"] != "test-model" || view["action"] != "notify" {
+	if view["enabled"] != true || view["model"] != "local-motion" || view["action"] != "notify" {
 		t.Fatalf("算法配置未生效: %+v", view)
 	}
 
@@ -100,7 +100,7 @@ func TestAlgorithmConfig(t *testing.T) {
 	}
 	defer hub2.Close()
 	restored := hub2.AlgorithmSettings()
-	if restored["enabled"] != true || restored["model"] != "test-model" || restored["action"] != "notify" {
+	if restored["enabled"] != true || restored["model"] != "local-motion" || restored["action"] != "notify" {
 		t.Fatalf("重启后算法配置未恢复: %+v", restored)
 	}
 }

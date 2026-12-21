@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/model"
@@ -14,10 +15,10 @@ import (
 )
 
 // TestWebRTCSignalProxy 验证 WebRTC SDP 信令代理：
-//  - 请求体 SDP offer 被原样转发到 go2rtc 的 /api/webrtc?src=<设备ID>；
-//  - go2rtc 返回的 SDP answer 被原样回给浏览器；
-//  - src 使用内部设备 ID，不接受客户端伪造的 src（防越权播放其他流）；
-//  - 无管理员会话时拒绝。
+//   - 请求体 SDP offer 被原样转发到 go2rtc 的 /api/webrtc?src=<设备ID>；
+//   - go2rtc 返回的 SDP answer 被原样回给浏览器；
+//   - src 使用内部设备 ID，不接受客户端伪造的 src（防越权播放其他流）；
+//   - 无管理员会话时拒绝。
 func TestWebRTCSignalProxy(t *testing.T) {
 	srv, auth, _ := newTestServer(t)
 
@@ -55,6 +56,7 @@ func TestWebRTCSignalProxy(t *testing.T) {
 	adminCtx := withAdmin(context.Background(), "admin")
 	cfg := model.DeviceConfig{
 		ID:       "cam-proxy-test",
+		Enabled:  true,
 		Name:     "测试相机",
 		Protocol: model.ProtocolRTSP,
 		RTSPURL:  "rtsp://user:secret@10.0.0.5/stream",
@@ -98,4 +100,79 @@ func TestWebRTCSignalProxy(t *testing.T) {
 // withAdmin 构造带管理员身份的人工会话上下文（复用项目约定）。
 func withAdmin(ctx context.Context, user string) context.Context {
 	return control.WithHumanSession(ctx, user, model.RoleAdmin)
+}
+
+func TestXiaomiWebRTCUsesTranscodedPreview(t *testing.T) {
+	srv, auth, _ := newTestServer(t)
+	var preview, signaled string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/streams":
+			if r.Method == http.MethodPatch && r.URL.Query().Get("src") == "ffmpeg:xiaomi1#video=h264#audio=opus" {
+				preview = r.URL.Query().Get("name")
+			}
+		case "/api/webrtc":
+			signaled = r.URL.Query().Get("src")
+			_, _ = io.WriteString(w, "v=0\r\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	srv.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: upstream.URL, HTTP: upstream.Client(), MemoryOnly: true}
+	defer srv.hub.Close()
+	cfg := model.DeviceConfig{ID: "xiaomi1", Protocol: model.ProtocolXiaomi, Enabled: true, XiaomiDeviceID: "xiaomi://camera.invalid?did=example", TranscodeH264: true}
+	if err := srv.hub.AddDevice(withAdmin(t.Context(), "admin"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	header := adminHeader(t, auth)
+	endpoint := "/api/v1/devices/xiaomi1/webrtc?src=other-camera"
+	offer := "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n"
+	denied := doRequest(t, srv, http.MethodPost, endpoint, header, strings.ReplaceAll(offer, "recvonly", "sendonly"))
+	if denied.Code != http.StatusBadRequest || signaled != "" {
+		t.Fatal("preview accepted a microphone track")
+	}
+	rec := doRequest(t, srv, http.MethodPost, endpoint, header, offer)
+	if rec.Code != http.StatusOK || preview == "" || signaled != preview || preview == cfg.ID || preview == "other-camera" {
+		t.Fatal("WebRTC signaled the wrong stream")
+	}
+}
+
+func TestWebRTCSignalColdStartAndCancellation(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	defer srv.hub.Close()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("src") {
+		case "slow":
+			time.Sleep(40 * time.Millisecond)
+			_, _ = io.WriteString(w, "v=0\r\n")
+		case "redirect":
+			http.Redirect(w, r, "/api/webrtc?src=slow", http.StatusTemporaryRedirect)
+		case "oversize":
+			_, _ = io.WriteString(w, strings.Repeat("A", 512*1024+1))
+		}
+	}))
+	defer up.Close()
+	client := up.Client()
+	client.Timeout = 5 * time.Millisecond
+	srv.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: up.URL, HTTP: client}
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+		status int
+	}{
+		{"slow", false, 200}, {"slow", true, 502}, {"redirect", false, 502}, {"oversize", false, 502}, {"empty", false, 502},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if tc.cancel {
+			cancel()
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader("v=0\r\nm=video 9 RTP/AVP 96\r\na=recvonly\r\n"))
+		rec := httptest.NewRecorder()
+		srv.signalStream(rec, req, tc.name)
+		cancel()
+		if rec.Code != tc.status || client.Timeout != 5*time.Millisecond || client.CheckRedirect != nil {
+			t.Errorf("%s cancel=%t: status %d or shared HTTP settings changed", tc.name, tc.cancel, rec.Code)
+		}
+	}
 }

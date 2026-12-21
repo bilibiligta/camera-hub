@@ -1,4 +1,4 @@
-/* 设置：执行器逐项开关、管理员停用入口、对讲/通知限值、录像存储路径、账号入口 */
+/* 设置：执行器逐项开关、管理员停用入口、本页对讲限值、录像存储路径、账号入口 */
 (function (global) {
   'use strict';
 
@@ -24,11 +24,9 @@
         '<div class="settings-group">' +
           settingRow('set-talk', '对讲', '仅支持按住说话，松开结束，超时自动断开；不会因事件自动发起。',
             s.settings.talkEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
-          settingRow('set-record', '本地录像', '受保留期与容量上限约束；默认不录音频。',
+          settingRow('set-record', '本地录像', '按设备的保留期和容量上限清理分片，默认不录制音频。',
             s.settings.recordEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
-          settingRow('set-algorithm', '算法事件', '仅产生提醒与记录，不驱动任何物理执行器。',
-            s.settings.algorithmEnabled, !isAdmin, '') +
-          settingRow('set-automation', '通知类自动化联动', '默认关闭。云台与对讲不接受任何自动化触发，此开关不影响该禁令。',
+          settingRow('set-automation', '自动化与定时录像', '开启后可运行<a href="#/baby">本地分析</a>、设备告警订阅与提醒。定时和事件录像还需打开本地录像。',
             s.settings.automationEnabled && !stopped, stopped || !isAdmin, '可随时禁用') +
         '</div>' +
         '<div class="card-foot">' +
@@ -62,7 +60,7 @@
         '<div class="card-head"><h2>录像存储位置</h2><span class="sub">本地路径</span></div>' +
         '<div class="card-pad">' +
           '<div class="field"><label for="recording-path">录像根目录（recording_path） ' +
-            CH.ui.infoHint('部署层把局域网 NAS 挂载为本地目录后在此填写本地路径；界面不保存 NAS 地址、账号或口令，录像数据不上传云端。默认路径 /data/recordings。修改后即时更新并持久化；每设备独立保留天数与容量上限见录像管理页。', '', '录像路径说明') + '</label>' +
+            CH.ui.infoHint('填写录像服务器上的本地绝对路径。NAS 请先挂载为本地目录。修改后新录像将写入新目录，旧文件不会自动迁移。', '', '录像路径说明') + '</label>' +
             '<input id="recording-path" type="text" value="' + u.esc(s.settings.recordingPath) + '" placeholder="/data/recordings"' +
             (isAdmin ? '' : ' disabled') + '></div>' +
           (isAdmin ? '<div class="row mt-3"><button class="button button-primary" type="button" id="recording-path-save">' +
@@ -72,7 +70,7 @@
 
     var limits =
       '<section class="card">' +
-        '<div class="card-head"><h2>对讲与通知限值</h2><span class="sub">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
+        '<div class="card-head"><h2>本页对讲限值</h2><span class="sub" id="talk-period">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
         '<div class="card-pad">' +
           '<div class="field-inline">' +
             '<div class="field"><label for="set-max-day">日间最大音量（%）</label>' +
@@ -80,18 +78,16 @@
             '<div class="field"><label for="set-max-night">夜间最大音量（%）</label>' +
               '<input id="set-max-night" type="number" min="5" max="60" value="' + s.settings.talkMaxNight + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
             '<div class="field"><label for="set-timeout">对讲超时（秒）</label>' +
-              '<input id="set-timeout" type="number" min="5" max="60" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
+              '<input id="set-timeout" type="number" min="5" max="30" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
           '<div class="field-inline mt-3">' +
-            '<div class="field"><label for="set-cooldown">通知冷却（分钟）</label>' +
-              '<input id="set-cooldown" type="number" min="1" max="60" value="' + s.settings.notifyCooldownMin + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
             '<div class="field"><label for="set-night-start">夜间开始</label>' +
               '<input id="set-night-start" type="time" value="' + s.settings.nightStart + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
             '<div class="field"><label for="set-night-end">夜间结束</label>' +
               '<input id="set-night-end" type="time" value="' + s.settings.nightEnd + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
-          '<div class="mt-3">' + CH.ui.infoHint('夜间最大音量始终不高于日间上限；每台设备默认静音，需按设备单独取消静音。对讲音频默认不录制。', '', '音量与静音说明') +
-            '<span class="small muted"> 音量与静音说明</span></div>' +
+          '<div class="mt-3">' + CH.ui.infoHint('夜间音量上限不会超过日间上限。预览声音开关只影响本机播放。', '', '音量与静音说明') +
+            '<span class="small muted"> 按浏览器当地时间计算，仅在当前页面会话有效。刷新后恢复默认值。</span></div>' +
         '</div>' +
       '</section>';
 
@@ -100,129 +96,147 @@
         '<div class="card-head"><h2>账号与接入</h2><span class="sub">用户名密码登录</span></div>' +
         '<div class="card-pad">' +
           CH.auth.firstRunHTML() +
-          '<div class="field mt-3"><label for="api-base">API 基址（相对路径） ' +
-            CH.ui.infoHint('留空即使用当前站点的相对路径；禁止填写任何真实地址。', '', 'API 基址说明') + '</label>' +
-            '<input id="api-base" type="text" value="' + u.esc(s.settings.apiBase) + '" placeholder="/api/v1"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '<div class="row mt-3">' +
             '<button class="button" type="button" id="auth-open">' + CH.icon('key') + '使用用户名密码登录</button>' +
-            '<button class="button" type="button" id="auth-setup">' + CH.icon('shield') + '首次设置管理员账号</button>' +
+            (CH.auth.state.firstRun ? '<button class="button" type="button" id="auth-setup">' + CH.icon('shield') + '首次设置管理员账号</button>' : '') +
           '</div>' +
           '<div class="setting-row mt-3" style="padding-left:0;padding-right:0">' +
             '<div class="setting-text"><strong>离线演示模式</strong>' +
-              '<p>仅本机预览演示数据，不连接后端；控制指令不会下发设备。可通过 URL 参数 ?demo=1 临时开启。</p></div>' +
+              '<p>切换后将重新加载页面。演示模式展示示例数据，不向设备发送控制指令。</p></div>' +
             CH.ui.switchHTML('demo-mode', '启用', CH.api.isDemo(), '', false) +
           '</div>' +
           '<div class="mt-3">' + CH.ui.infoHint(
             '角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
-            '账号由后端校验，会话标识仅保存在本机浏览器 localStorage，不上传云端。' +
-            '音量、通知冷却、夜间时段等界面偏好仅保存在本机。', '', '账号与角色说明') +
+            '账号由后端校验，退出登录后清除本机会话。', '', '账号与角色说明') +
             '<span class="small muted"> 账号与角色说明</span></div>' +
         '</div>' +
       '</section>';
 
-    return u.pageHead('设置', '执行器开关、限值与存储位置；后端支持的设置会写入核心。') +
+    return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
       '<div class="stack" style="max-width:920px">' + safety + caps + storage + limits + auth +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
-      ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : CH.store.state.backendError ? '后端连接失败' : '已连接后端') +
+      ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
   }
 
-  function saveSetting(key, value, message) {
-    if (!CH.auth.requireAdmin('修改设置')) { CH.router.render(); return; }
-
-    function apply() {
-      CH.api.saveSettings(ch.keyValue(key, value)).then(function (res) {
-        if (!res.ok) {
-          CH.ui.toast('设置保存失败：' + (res.error || '未知错误'), 'error');
-          CH.router.render();
-          return;
-        }
-        var patch = ch.keyValue(key, value);
-        CH.store.updateSettings(patch);
-        if (key === 'talkMaxDay' || key === 'talkMaxNight') {
-          if (CH.store.state.settings.talkMaxNight > CH.store.state.settings.talkMaxDay) {
-            CH.store.updateSettings({ talkMaxNight: CH.store.state.settings.talkMaxDay });
-          }
-        }
-        CH.ui.toast((res.localOnly && res.localOnly.length ? '仅本机界面偏好：' : '') + message, 'ok');
-        CH.router.render();
-      });
+  async function saveSwitch(el, key, enabled, label) {
+    var token = CH.api.getToken();
+    if (el.disabled || CH.safety.stopped() || !CH.auth.requireAdmin('修改设置')) return;
+    el.disabled = true;
+    var patch = {};
+    patch[key] = enabled;
+    try {
+      var res = await CH.api.saveSettings(patch);
+      if (token !== CH.api.getToken() || CH.safety.stopped()) return;
+      if (!res.ok) throw new Error();
+      CH.store.updateSettings(patch);
+      el.checked = enabled;
+      u.toast((res.demo ? '演示模式下' : '') + label + (enabled ? '已开启' : '已关闭'), 'ok');
+    } catch (_) {
+      if (token === CH.api.getToken()) u.toast(label + '保存失败，请检查连接和管理员权限', 'error');
+    } finally {
+      el.disabled = !CH.auth.isAdmin() || CH.safety.stopped();
     }
+  }
 
-    // 对讲开启需二次确认；实际发声仍必须人工按压 PTT
-    if (key === 'talkEnabled' && value === true) {
-      CH.ui.confirm({
-        title: '确认开启对讲？',
-        message: '开启后仍需管理员按住“按住说话”按钮才会发声，松开即结束。',
-        confirmText: '确认开启',
-        danger: false,
-        icon: 'mic',
-        tone: 'warn',
-        detail: '系统不会因事件或自动化发起对讲；夜间请降低音量，设备默认静音需按设备单独取消。',
-        onConfirm: function () { apply(); }
-      });
+  function bindSwitch(id, key, label) {
+    var el = document.getElementById(id);
+    el.addEventListener('change', function () {
+      var enabled = el.checked;
+      // 取消确认或保存失败时，开关仍反映已生效的值。
+      el.checked = CH.store.state.settings[key] && !CH.safety.stopped();
+      if (el.disabled || !CH.auth.requireAdmin('修改设置')) return;
+      if (key === 'talkEnabled' && enabled) {
+        u.confirm({
+          title: '确认开启对讲？',
+          message: '开启后仍需管理员按住“按住说话”按钮才会发声，松开即结束。',
+          confirmText: '确认开启', danger: false, icon: 'mic', tone: 'warn',
+          detail: '系统不会因事件或自动化发起对讲。预览静音不影响对讲。',
+          onConfirm: function () { return saveSwitch(el, key, enabled, label); }
+        });
+      } else {
+        return saveSwitch(el, key, enabled, label);
+      }
+    });
+  }
+
+  function bindLimit(id, key) {
+    var el = document.getElementById(id);
+    el.addEventListener('change', function () {
+      var s = CH.store.state.settings;
+      if (!CH.auth.requireAdmin('修改对讲限值') || !el.value || !el.reportValidity()) {
+        el.value = s[key];
+        return;
+      }
+      var patch = {};
+      patch[key] = el.type === 'number' ? Number(el.value) : el.value;
+      var next = Object.assign({}, s, patch);
+      if (next.talkMaxNight > next.talkMaxDay) {
+        patch.talkMaxNight = next.talkMaxDay;
+        document.getElementById('set-max-night').value = next.talkMaxDay;
+        u.toast('夜间音量上限已调至日间上限', 'warn');
+      }
+      CH.store.updateSettings(patch);
+      document.getElementById('talk-period').textContent = CH.store.isNight() ? '当前夜间时段' : '当前日间时段';
+    });
+  }
+
+  async function savePath() {
+    if (!CH.auth.requireAdmin('修改录像存储位置')) return;
+    var button = document.getElementById('recording-path-save');
+    var field = document.getElementById('recording-path');
+    var value = field.value.trim();
+    if (button.disabled) return;
+    if (!/^(?:\/(?![\\/])|[a-zA-Z]:[\\/])/.test(value)) {
+      u.toast('请填写录像服务器上的本地绝对路径', 'error');
       return;
     }
-    apply();
+    var token = CH.api.getToken();
+    button.disabled = field.disabled = true;
+    try {
+      var res = await CH.api.saveSettings({recordingPath: value});
+      if (token !== CH.api.getToken()) return;
+      if (!res.ok) throw new Error();
+      var result = Array.isArray(res.data) ? res.data[0] : res.data;
+      var saved = result && result.recording_path || value;
+      var changed = CH.store.state.settings.recordingPath !== saved;
+      field.value = saved;
+      CH.store.updateSettings({recordingPath: saved});
+      u.toast(res.demo ? '演示模式下已更新目录' : '录像存储路径已保存', 'ok');
+      if (changed && !res.demo) {
+        // 相同文件名在新目录可指向不同分片，切换路径时立即丢弃旧目录的列表。
+        CH.store.set({storage: {available: false, loading: true}, recordings: [], recordPolicies: []}, 'storage');
+        var refreshed = await CH.refreshRecordData();
+        if (!refreshed && token === CH.api.getToken() && CH.store.state.settings.recordingPath === saved) {
+          u.toast('未能完整读取新目录，请在录像管理页刷新', 'warn');
+        }
+      }
+    } catch (_) {
+      if (token === CH.api.getToken()) u.toast('保存录像目录失败，请检查路径、权限和连接', 'error');
+    } finally {
+      button.disabled = field.disabled = !CH.auth.isAdmin();
+    }
   }
 
   function mount() {
-    var switchMap = {
-      'set-talk': ['talkEnabled', '对讲'],
-      'set-record': ['recordEnabled', '本地录像'],
-      'set-algorithm': ['algorithmEnabled', '算法事件'],
-      'set-automation': ['automationEnabled', '通知类自动化联动']
-    };
-    Object.keys(switchMap).forEach(function (id) {
-      var el = document.getElementById(id);
-      if (!el) return;
-      el.addEventListener('change', function () {
-        saveSetting(switchMap[id][0], el.checked, switchMap[id][1] + (el.checked ? '已开启' : '已关闭'));
-      });
-    });
-
-    var numMap = {
-      'set-max-day': ['talkMaxDay', '日间最大音量'],
-      'set-max-night': ['talkMaxNight', '夜间最大音量'],
-      'set-timeout': ['talkTimeoutSec', '对讲超时'],
-      'set-cooldown': ['notifyCooldownMin', '通知冷却'],
-      'set-night-start': ['nightStart', '夜间开始时间'],
-      'set-night-end': ['nightEnd', '夜间结束时间']
-    };
-    Object.keys(numMap).forEach(function (id) {
-      var el = document.getElementById(id);
-      if (!el) return;
-      el.addEventListener('change', function () { saveSetting(numMap[id][0], el.value, numMap[id][1] + '已更新'); });
-    });
-
-    var base = document.getElementById('api-base');
-    if (base) base.addEventListener('change', function () {
-      var value = base.value.trim();
-      if (/^https?:\/\//i.test(value)) {
-        CH.ui.toast('禁止填写绝对地址，请使用相对路径', 'error');
-        base.value = CH.store.state.settings.apiBase;
-        return;
-      }
-      saveSetting('apiBase', value, 'API 基址已更新');
-      CH.api.setBase(value);
-    });
-
+    bindSwitch('set-talk', 'talkEnabled', '对讲');
+    bindSwitch('set-record', 'recordEnabled', '本地录像');
+    bindSwitch('set-automation', 'automationEnabled', '自动化与定时录像');
+    bindLimit('set-max-day', 'talkMaxDay');
+    bindLimit('set-max-night', 'talkMaxNight');
+    bindLimit('set-timeout', 'talkTimeoutSec');
+    bindLimit('set-night-start', 'nightStart');
+    bindLimit('set-night-end', 'nightEnd');
     var recordingPathBtn = document.getElementById('recording-path-save');
-    if (recordingPathBtn) recordingPathBtn.addEventListener('click', function () {
-      var value = (document.getElementById('recording-path').value || '').trim();
-      if (!value) { CH.ui.toast('请填写录像根目录', 'error'); return; }
-      if (!/^\//.test(value)) { CH.ui.toast('录像路径需为以 / 开头的本地绝对路径', 'error'); return; }
-      saveSetting('recordingPath', value, '录像存储路径已保存');
-    });
+    if (recordingPathBtn) recordingPathBtn.addEventListener('click', savePath);
 
     var demo = document.getElementById('demo-mode');
-    if (demo) demo.addEventListener('change', function () {
+    demo.addEventListener('change', function () {
       CH.api.setDemo(demo.checked);
-      CH.store.set({ demoMode: demo.checked, backendError: null }, 'change');
-      CH.ui.toast(demo.checked
-        ? '已开启离线演示模式：仅本机预览，控制不会下发设备'
-        : '已关闭离线演示模式：下次加载将连接真实后端', demo.checked ? 'warn' : 'ok');
-      CH.router.render();
+      var url = new URL(global.location.href);
+      url.searchParams.delete('demo');
+      global.history.replaceState(null, '', url.href);
+      global.location.reload();
     });
 
     var stopBtn = document.getElementById('settings-stop');
@@ -230,16 +244,9 @@
     var restoreBtn = document.getElementById('settings-restore');
     if (restoreBtn) restoreBtn.addEventListener('click', CH.safety.restore);
     document.getElementById('auth-open').addEventListener('click', function () { CH.auth.openModal('login'); });
-    document.getElementById('auth-setup').addEventListener('click', function () { CH.auth.openModal('setup'); });
+    var setup = document.getElementById('auth-setup');
+    if (setup) setup.addEventListener('click', function () { CH.auth.openModal('setup'); });
   }
-
-  var ch = {
-    keyValue: function (key, value) {
-      var obj = {};
-      obj[key] = value;
-      return obj;
-    }
-  };
 
   CH.router.register('settings', { title: '设置', render: render, mount: mount });
 })(window);

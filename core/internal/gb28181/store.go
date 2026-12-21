@@ -37,11 +37,27 @@ func (m *MemoryStore) setCallbacks(onDevice func(gbsip.GB28181Device), onChannel
 // UpsertGB28181Device 写入或更新设备注册信息。
 func (m *MemoryStore) UpsertGB28181Device(_ context.Context, device gbsip.GB28181Device) error {
 	m.mu.Lock()
-	_, existed := m.devices[device.ID]
+	old, existed := m.devices[device.ID]
+	// 心跳只带状态和时间，设备信息、注册续期也只提交各自的字段。
+	if device.Name == "" {
+		device.Name = old.Name
+	}
+	if device.Manufacturer == "" {
+		device.Manufacturer = old.Manufacturer
+	}
+	if device.Model == "" {
+		device.Model = old.Model
+	}
+	if device.RegisteredAt.IsZero() {
+		device.RegisteredAt = old.RegisteredAt
+	}
+	if device.LastKeepalive.Before(old.LastKeepalive) {
+		device.LastKeepalive = old.LastKeepalive
+	}
 	m.devices[device.ID] = device
 	cb := m.onDevice
 	m.mu.Unlock()
-	if !existed && cb != nil {
+	if cb != nil && (!existed || old.Status != device.Status) {
 		cb(device)
 	}
 	return nil
@@ -50,7 +66,15 @@ func (m *MemoryStore) UpsertGB28181Device(_ context.Context, device gbsip.GB2818
 // UpsertGB28181Channel 写入或更新设备目录通道。
 func (m *MemoryStore) UpsertGB28181Channel(_ context.Context, channel gbsip.GB28181Channel) error {
 	m.mu.Lock()
-	_, existed := m.channels[channel.ID]
+	old, existed := m.channels[channel.ID]
+	if old.DeviceID == channel.DeviceID {
+		if channel.CameraID == "" {
+			channel.CameraID = old.CameraID
+		}
+		if channel.Name == "" {
+			channel.Name = old.Name
+		}
+	}
 	m.channels[channel.ID] = channel
 	cb := m.onChannel
 	m.mu.Unlock()

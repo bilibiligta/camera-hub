@@ -14,9 +14,10 @@ import (
 // runtimeSettings 是可运行期修改并持久化的设置子集。
 // 不含任何凭据；动作字段永远只能是 notify。
 type runtimeSettings struct {
-	RecordingPath string                 `json:"recording_path"`
-	Record        runtimeRecordSettings  `json:"record"`
-	Algorithms    model.AlgorithmConfig  `json:"algorithms"`
+	Rules         map[string]bool       `json:"rules,omitempty"`
+	RecordingPath string                `json:"recording_path"`
+	Record        runtimeRecordSettings `json:"record"`
+	Algorithms    model.AlgorithmConfig `json:"algorithms"`
 }
 
 type runtimeRecordSettings struct {

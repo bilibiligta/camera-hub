@@ -72,7 +72,7 @@ func NewEgressDialer(extraAllowlist []string) (func(context.Context, string, str
 	networks = append(networks, extra...)
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("出站地址格式非法: %w", err)
 		}
@@ -88,8 +88,19 @@ func NewEgressDialer(extraAllowlist []string) (func(context.Context, string, str
 				return nil, fmt.Errorf("出站被安全策略拒绝: %s", host)
 			}
 		}
+		// 只连接本次校验过的 IP，避免在实际连接时再次解析。保留 IPv6 区域标识。
 		var dialer net.Dialer
-		return dialer.DialContext(ctx, network, addr)
+		for _, address := range addresses {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			err = dialErr
+		}
+		return nil, err
 	}, nil
 }
 

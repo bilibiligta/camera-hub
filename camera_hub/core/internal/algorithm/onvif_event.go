@@ -2,50 +2,86 @@ package algorithm
 
 import (
 	"context"
+	"time"
 
 	"camera-hub/internal/model"
-	"camera-hub/internal/protocol"
 )
 
-// ONVIFEventDetector 把 ONVIF 协议适配器的事件流接入算法通道。
-// 它只转发事件，不执行任何物理动作。
+// ONVIFEventDetector 把指定设备的事件接入插件通道，不持有设备控制接口。
 type ONVIFEventDetector struct {
-	adapter protocol.Adapter
+	id     string
+	source EventSource
 }
 
-// NewONVIFEventDetector 构造 ONVIF 事件适配器。
-func NewONVIFEventDetector(adapter protocol.Adapter) *ONVIFEventDetector {
-	return &ONVIFEventDetector{adapter: adapter}
+func NewONVIFEventDetector(adapter interface {
+	EventSource
+	Device() *model.Device
+}) *ONVIFEventDetector {
+	d := &ONVIFEventDetector{source: adapter}
+	if adapter != nil {
+		if device := adapter.Device(); device != nil {
+			d.id = device.ID
+		}
+	}
+	return d
 }
 
-// Name 返回适配器名称。
-func (d *ONVIFEventDetector) Name() string { return "onvif_events" }
+func (d *ONVIFEventDetector) Name() string { return "onvif_events:" + d.id }
 
-// Start 转发事件到统一通道。
 func (d *ONVIFEventDetector) Start(ctx context.Context, device *model.Device, out chan<- model.Event) error {
-	events, err := d.adapter.Events(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if device == nil || device.ID != d.id || !deviceIDPattern.MatchString(d.id) || d.source == nil || out == nil {
+		return model.ErrUnsupported
+	}
+	events, err := d.source.Events(ctx)
 	if err != nil {
 		return err
 	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event, ok := <-events:
-				if !ok {
-					return
-				}
-				select {
-				case out <- event:
-				default:
-					// 通道积压时丢弃，避免阻塞事件源。
-				}
-			}
-		}
-	}()
+	if events == nil {
+		return model.ErrUnsupported
+	}
+	go forwardEvents(ctx, events, d.id, model.ProtocolONVIF, out)
 	return nil
 }
 
-// Close 无需额外资源；事件协程由 ctx 取消。
+// Close 无需额外资源，Registry 在 Close 之前取消订阅上下文。
 func (d *ONVIFEventDetector) Close() error { return nil }
+
+// 不把原始事件、媒体、设备返回的地址或自定义字段传递给 SSE / MQTT。
+func forwardEvents(ctx context.Context, events <-chan model.Event, id string, protocol model.Protocol, out chan<- model.Event) {
+	if events == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case e, ok := <-events:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			if (e.DeviceID != "" && e.DeviceID != id) || !knownEvent(e.Type) {
+				continue
+			}
+			e.DeviceID = id
+			if e.Timestamp.IsZero() {
+				e.Timestamp = time.Now()
+			}
+			data := e.Data
+			e.Data = nil
+			if protocol == model.ProtocolXM {
+				e.Data = map[string]any{"source": "xm"}
+				if ch, ok := data["channel"].(int); ok && ch >= 0 {
+					e.Data["channel"] = ch
+				}
+			}
+			select {
+			case out <- e:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}

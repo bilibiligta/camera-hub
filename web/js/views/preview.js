@@ -1,21 +1,16 @@
-/* 实时预览：WebRTC 播放器占位 + 主/子码流 + 每设备喇叭静音 + 云台(按压式) + 人工按压对讲(PTT)
- * 云台已整合进本页实时画面下方；独立云台页已删除。执行器仅人工按压动作，松开/超时即停。 */
+/* WebRTC 预览与本机播放声音。PTZ、对讲仅在人工按压期间有效。 */
 (function (global) {
   'use strict';
 
   var CH = global.CH = global.CH || {};
 
-  var talkTimer = null;
-  var talkGlobalBound = false;
+  var preview = null;
+  var held = null;
+  var talkSession = null;
+  var ptzTarget = null;
   var talkConfirmed = false;
-
-  // 云台按压状态
-  var ptzActiveDirection = null;
-  var ptzHoldTimer = null;
-  var ptzCooldownUntil = 0;
-  var ptzTickTimer = null;
-  var ptzGlobalBound = false;
-  var playerGlobalBound = false;
+  var stopping = new Map();
+  var cooldowns = new Map();
 
   var DIRECTIONS = {
     up: { cmd: 'up', label: '向上', icon: 'up' },
@@ -38,17 +33,15 @@
     var night = CH.store.isNight();
     var maxVol = CH.store.effectiveMaxVolume();
     var talkOn = s.settings.talkEnabled && !stopped;
-    var canTalk = d.Capabilities.Talk && d.Online && d.Enabled && talkOn && !stopped;
-    var talking = s.talkActiveDeviceId === d.ID;
-    var streamURL = s.streamProfile === 'sub' ? d.SubStreamURL : d.StreamURL;
+    if (!d.SubStreamURL) s.streamProfile = 'main';
     var previewAudioEnabled = CH.WebRTCPlayer && CH.WebRTCPlayer.isAudioEnabled(d.ID);
 
     // 真实流不可用时显示明确原因；可用时挂载 WebRTC 播放器（见 mount）。
-    var streamUsable = !!(d.StreamReady || streamURL);
+    var streamUsable = d.Enabled;
     var stage = streamUsable
       ? '<div class="player-stage" id="player-stage"></div>'
       : '<div class="player-placeholder">' + CH.icon('camera') +
-          '<strong>暂无可用视频流</strong>' +
+          '<strong>设备已停用</strong>' +
           '<p>' + u.esc(d.StreamError || '流尚未注册成功，请检查设备地址与 go2rtc 连接后重试。') + '</p>' +
         '</div>';
 
@@ -60,6 +53,7 @@
             '<span class="badge">' + u.esc(d.Name) + '</span>' +
             '<span class="badge">' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</span>' +
             '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" ' +
+              'aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') +
               'aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" ' +
               'title="' + (previewAudioEnabled ? '关闭此浏览器的预览声音' : '开启此浏览器的预览声音') + '">' +
               CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') +
@@ -69,8 +63,9 @@
           '<div class="player-bar">' +
             '<div class="segmented" id="stream-switch" aria-label="码流切换">' +
               '<button type="button" data-profile="main" aria-pressed="' + (s.streamProfile === 'main') + '">主码流</button>' +
-              '<button type="button" data-profile="sub" aria-pressed="' + (s.streamProfile === 'sub') + '">子码流</button>' +
+              '<button type="button" data-profile="sub" ' + (d.SubStreamURL ? '' : 'disabled title="尚未配置子码流"') + ' aria-pressed="' + (s.streamProfile === 'sub') + '">子码流</button>' +
             '</div>' +
+            '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
             '<span class="spacer"></span>' +
             '<span class="badge">' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
           '</div>' +
@@ -81,7 +76,7 @@
     var ptzPanel =
       '<section class="card card-pad" id="ptz-panel">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">云台控制（按压式）</h2>' +
-          (g.allowed ? '<span class="badge badge-ok">人工可控</span>' : '<span class="badge badge-warn">当前不可控</span>') +
+          '<span class="badge" id="ptz-gate"></span>'  +
         '</div>' +
         '<p class="muted small" style="margin:8px 0 0">按住方向键转动，松开立即停止；单次动作有上限，到达后自动停止并进入冷却。不会自动转动。</p>' +
         '<div class="ptz-stage">' +
@@ -99,7 +94,7 @@
         '<div class="card-foot" id="ptz-status" role="status">状态：' + (g.reason || '待命 · 未执行任何动作') + '</div>' +
         '<div class="mt-3">' + CH.ui.infoHint(
           '本界面<strong>不提供</strong>任何自动化、定时任务或事件联动云台的入口。算法事件只会提醒，由人确认后手动操作。' +
-          '按住才动、松开即停，单次最长 ' + s.settings.ptzMaxDurationMs + ' ms，冷却 ' + s.settings.ptzCooldownMs + ' ms。',
+          '按住才动、松开即停，单次最长 ' + holdLimit() + ' ms，冷却 ' + s.settings.ptzCooldownMs + ' ms。',
           'warn', '云台操作说明') +
           '<span class="small muted"> 云台操作说明</span></div>' +
         '<div class="mt-3">' + CH.ui.infoHint(
@@ -111,20 +106,18 @@
     var talkPanel =
       '<section class="card card-pad">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲（人工按压）</h2>' +
-          (talkOn ? '<span class="badge badge-ok">待命</span>' : '<span class="badge badge-warn">对讲已关闭</span>') +
+          '<span id="talk-badge" class="badge">' + (talkOn ? '等待画面' : '对讲已关闭') + '</span>' +
         '</div>' +
-        '<p class="muted small" style="margin:8px 0 0">按住说话、松开结束；系统不会自动发起对讲，也不会因事件自动发声。</p>' +
-        '<button class="ptt-button mt-3" id="ptt-button" type="button" ' + (canTalk || talking ? '' : 'disabled') + '>' +
-          CH.icon('mic') + '<span>' + (talking ? '对讲中…松开结束' : '按住说话（Push to Talk）') + '</span>' +
+        '<p class="muted small" style="margin:8px 0 0">请用 HTTPS 或 localhost 访问。按住说话，松开后立即停用麦克风。</p>' +
+        '<button class="ptt-button mt-3" id="ptt-button" type="button" disabled>' +
+          CH.icon('mic') + '<span>按住说话（Push to Talk）</span>' +
         '</button>' +
-        '<div class="ptt-status' + (talking ? ' is-live' : '') + ' mt-3">' +
-          (talking ? '对讲中 · 松开即结束，最长 ' + s.settings.talkTimeoutSec + ' 秒' : '对讲已结束 · 音频链路已释放') +
-        '</div>' +
+        '<div class="ptt-status mt-3">麦克风未启用</div>' +
         '<div class="volume-row mt-4">' +
           '<div class="row-between"><label class="small strong" for="talk-volume">对讲音量 ' +
-          CH.ui.infoHint('默认静音；音量有上限，夜间自动收紧上限。对讲音频默认不录制，仍未解除静音时不会外放。', '', '对讲音量说明') +
+          CH.ui.infoHint('调节本机发送的麦克风音量。预览静音不影响对讲，夜间使用较低上限。', '', '对讲音量说明') +
           '</label>' +
-          '<span class="mono">' + s.settings.talkVolume + '% / 上限 ' + maxVol + '%</span></div>' +
+          '<span class="mono" id="talk-volume-label">' + Math.min(s.settings.talkVolume, maxVol) + '% / 上限 ' + maxVol + '%</span></div>' +
           '<input id="talk-volume" type="range" min="0" max="' + maxVol + '" value="' + Math.min(s.settings.talkVolume, maxVol) + '"' +
             (CH.auth.isAdmin() ? '' : ' disabled') + '>' +
         '</div>' +
@@ -143,12 +136,12 @@
         '<dl class="key-value mt-3">' +
           '<dt>设备</dt><dd>' + u.esc(d.Name) + '</dd>' +
           '<dt>协议</dt><dd>' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</dd>' +
-          '<dt>状态</dt><dd>' + (d.Online && d.Enabled ? '在线' : '离线 / 已停用') + '</dd>' +
-          '<dt>预览声音</dt><dd>' + (previewAudioEnabled ? '本机播放中' : '本机静音（默认）') + '</dd>' +
+          '<dt>状态</dt><dd id="preview-state">' + (d.Enabled ? '正在连接' : '已停用') + '</dd>' +
+          '<dt>预览声音</dt><dd id="local-audio-state">' + (previewAudioEnabled ? '本机声音已开启' : '本机静音（默认）') + '</dd>' +
           '<dt>码流</dt><dd>' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</dd>' +
         '</dl>' +
         '<div class="mt-4">' + CH.ui.infoHint(
-          '断网或平台故障时，本地流与本地录像继续工作；云台与对讲会明确标记为不可用，且不重放积压指令。', '', '故障行为说明') +
+          '摄像头或中继断开时，预览与平台录像可能中断。恢复连接后请确认画面和录像状态。', '', '故障行为说明') +
           '<span class="small muted"> 故障行为说明</span></div>' +
       '</section>';
 
@@ -159,324 +152,463 @@
       '<div class="stream-panel">' + talkPanel + infoPanel + '</div></div>';
   }
 
-  /* ---------- 对讲（PTT） ---------- */
-
-  /* 只更新对讲控件，不整页重绘，避免按压过程中按钮被替换导致松手事件丢失 */
-  function updateTalkUI() {
-    var btn = document.getElementById('ptt-button');
-    var status = document.querySelector('.ptt-status');
-    var talking = !!CH.store.state.talkActiveDeviceId;
-    if (btn) {
-      btn.classList.toggle('is-talking', talking);
-      btn.disabled = !talking && !canTalkNow();
-      var label = btn.querySelector('span');
-      if (label) label.textContent = talking ? '对讲中…松开结束' : '按住说话（Push to Talk）';
-    }
-    if (status) {
-      status.classList.toggle('is-live', talking);
-      status.textContent = talking
-        ? '对讲中 · 松开即结束，最长 ' + CH.store.state.settings.talkTimeoutSec + ' 秒'
-        : '对讲已结束 · 音频链路已释放';
-    }
-  }
-
-  function canTalkNow() {
-    var s = CH.store.state;
+  // 只有当前挂载的播放器已解码画面时，才允许控制对应的设备。
+  function current(view) {
     var d = device();
-    return !!(d && d.Capabilities.Talk && d.Online && d.Enabled &&
-      s.settings.talkEnabled && !s.settings.safetyStopped && CH.auth.isAdmin());
+    return !!(view && preview === view && d && d.ID === view.id);
   }
 
-  function stopTalk(reason) {
-    if (!CH.store.state.talkActiveDeviceId) return;
-    var id = CH.store.state.talkActiveDeviceId;
-    if (talkTimer) { clearTimeout(talkTimer); talkTimer = null; }
-    CH.api.talk(id, 'stop').then(function (res) {
-      if (!res.ok) {
-        CH.ui.toast('结束对讲失败：' + (res.error || '未知错误') + '，请检查后端连接', 'error');
-        return;
+  function isLive() {
+    return current(preview) && preview.state === 'live' && device().Online && device().Enabled && !document.hidden;
+  }
+
+  // 按住期间只接受发起操作的那根手指、鼠标或按键的松开事件。
+  function releaseInput(event) {
+    if (!held) return;
+    if (event.type === 'keyup') {
+      if (held.key !== event.key) return;
+    } else if (held.key || event.pointerId !== held.pointerId) return;
+    held.release(event.type);
+  }
+
+  function bindHold(btn, start, release) {
+    function press(e, key) {
+      if (held || btn.disabled || document.hidden) return;
+      e.preventDefault();
+      held = { button: btn, key: key, pointerId: e.pointerId, release: release };
+      if (!start()) { held = null; return; }
+      if (!key && btn.setPointerCapture) {
+        // 个别浏览器拒绝捕获时，仍由窗口的 pointerup/cancel 兜底。
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       }
-      CH.store.set({ talkActiveDeviceId: null, lastAction: '对讲已结束' }, 'talk');
-      CH.ui.toast((res.demo ? '演示模式：' : '') + '对讲已结束，音频链路已释放' +
-        (reason === 'timeout' ? '（超时自动结束）' : ''), 'ok');
-      updateTalkUI();
+    }
+    btn.addEventListener('pointerdown', function (e) {
+      if (e.button === 0 && e.isPrimary !== false) press(e, '');
+    });
+    btn.addEventListener('keydown', function (e) {
+      if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) press(e, e.key);
+    });
+    ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture', 'keyup'].forEach(function (type) {
+      btn.addEventListener(type, function (e) {
+        if (held && held.button === btn) releaseInput(e);
+      });
+    });
+    btn.addEventListener('blur', function () {
+      if (held && held.button === btn) release('blur');
     });
   }
 
-  function startTalk(id) {
-    if (CH.store.state.talkActiveDeviceId) return;
-    if (!CH.auth.requireAdmin('发起对讲')) return;
-    var s = CH.store.state;
-    if (s.settings.safetyStopped || !s.settings.talkEnabled) {
-      CH.ui.toast('对讲当前已停用，请先在设置中开启', 'warn');
-      return;
+  function stopControls(reason) {
+    stopTalk(reason);
+    ptzRelease(reason);
+  }
+
+  /* ---------- 对讲（PTT） ---------- */
+
+  function talkGate() {
+    var d = device();
+    if (!d || !d.Capabilities.Talk) return '当前设备不支持对讲';
+    if (CH.safety.stopped() || !CH.store.state.settings.talkEnabled) return '对讲已关闭';
+    if (!CH.auth.isAdmin()) return '需要管理员会话';
+    if (!isLive()) return '等待可用画面';
+    if (!talkSession && stopping.has(d.ID)) return '正在停止云台';
+    return '';
+  }
+
+  function updateTalkUI() {
+    if (!preview) return;
+    var btn = document.getElementById('ptt-button');
+    var status = document.querySelector('.ptt-status');
+    var badge = document.getElementById('talk-badge');
+    var volume = document.getElementById('talk-volume');
+    var reason = talkGate();
+    var live = talkSession && talkSession.live;
+    if (btn) {
+      btn.classList.toggle('is-talking', !!live);
+      btn.disabled = !!reason || !!ptzTarget;
+      var label = btn.querySelector('span');
+      if (label) label.textContent = live ? '对讲中…松开结束' : (talkSession ? '正在连接…松开取消' : '按住说话（Push to Talk）');
     }
+    if (badge) {
+      badge.className = reason ? 'badge badge-warn' : 'badge badge-ok';
+      badge.textContent = reason || (live ? '对讲中' : talkSession ? '正在连接' : '待命');
+    }
+    if (volume) volume.disabled = !CH.auth.isAdmin() || !!talkSession || preview.savingVolume;
+    if (status) {
+      status.classList.toggle('is-live', !!live);
+      status.textContent = live ? '对讲中 · 松开即结束，最长 ' + talkSession.seconds + ' 秒'
+        : talkSession ? '正在连接麦克风与设备，请保持按压'
+        : reason || '麦克风未启用';
+    }
+  }
+
+  function stopTalk(reason) {
+    var session = talkSession;
+    if (!session) return;
+    held = talkSession = null;
+    clearTimeout(session.timer);
+    session.handle.close();
+    CH.store.set({ talkActiveDeviceId: null, lastAction: '对讲已结束' }, 'talk');
+    updateTalkUI();
+    ptzUpdatePadUI();
+    if (reason === 'timeout') CH.ui.toast('已到时间上限，对讲已停止', 'ok');
+  }
+
+  function startTalk() {
+    if (talkSession || ptzTarget || talkGate() || !CH.auth.requireAdmin('发起对讲')) return false;
+    var view = preview;
+    var settings = CH.store.state.settings;
     if (!talkConfirmed) {
       CH.ui.confirm({
         title: '确认发起对讲？',
-        message: '对讲仅在你按住按钮时发声，松开立即结束；不会自动发起。',
+        message: '对讲仅在你按住按钮时发声，松开立即结束。',
         confirmText: '我已了解，继续',
-        danger: false,
-        icon: 'mic',
-        tone: 'warn',
+        danger: false, icon: 'mic', tone: 'warn',
         detail: '确认后请再次按住“按住说话”按钮开始。夜间请降低音量，避免打扰家人。',
         onConfirm: function () {
+          if (!current(view) || talkGate()) return;
           talkConfirmed = true;
           CH.ui.toast('已确认对讲提示，请再次按住按钮开始', 'ok');
         }
       });
-      return;
+      return false;
     }
-    CH.store.set({ talkActiveDeviceId: id, lastAction: '人工发起对讲' }, 'talk');
-    CH.api.talk(id, 'start').then(function (res) {
-      if (!res.ok) {
-        CH.store.set({ talkActiveDeviceId: null }, 'talk');
-        CH.ui.toast('对讲发起失败：' + (res.error || '未知错误'), 'error');
-        updateTalkUI();
-        return;
-      }
-      CH.ui.toast(res.demo ? '演示模式：对讲按下中，未下发设备' : '对讲已开始，松开结束', 'warn');
+    var session = { seconds: Math.min(30, Math.max(1, Number(settings.talkTimeoutSec) || 15)) };
+    function failed(message) {
+      if (talkSession !== session) return;
+      stopTalk('error');
+      CH.ui.toast(message, 'error');
+    }
+    try {
+      session.handle = CH.Talk.open(view.id, Math.min(settings.talkVolume, CH.store.effectiveMaxVolume()), failed);
+    } catch (_) {
+      CH.ui.toast('无法创建对讲，请检查浏览器和麦克风权限', 'error');
+      return false;
+    }
+    talkSession = session;
+    session.timer = setTimeout(function () {
+      if (talkSession === session) stopTalk('timeout');
+    }, session.seconds * 1000);
+    updateTalkUI();
+    ptzUpdatePadUI();
+    session.handle.start().then(function (live) {
+      if (talkSession !== session) return;
+      if (!live || !current(view) || talkGate()) { stopTalk('cancel'); return; }
+      session.live = true;
+      CH.store.set({ talkActiveDeviceId: view.id, lastAction: '人工发起对讲' }, 'talk');
       updateTalkUI();
+    }).catch(function (err) {
+      failed('对讲发起失败：' + (err.message || '请检查麦克风权限'));
     });
-    talkTimer = setTimeout(function () { stopTalk('timeout'); }, s.settings.talkTimeoutSec * 1000);
+    return true;
   }
 
   /* ---------- 云台（按压式） ---------- */
 
+  function holdLimit() {
+    return Math.min(1000, Math.max(1, Number(CH.store.state.settings.ptzMaxDurationMs) || 800));
+  }
+
   function ptzGates() {
-    var s = CH.store.state;
     var d = device();
-    return {
-      allowed: !!(d && d.Capabilities.PTZ && d.Online && d.Enabled &&
-        !s.settings.safetyStopped && CH.auth.isAdmin()),
-      reason: s.settings.safetyStopped ? '执行器已停用，云台不可用'
-        : !CH.auth.isAdmin() ? '需要管理员会话，且仅人工按压时才动作'
-        : !d || !d.Capabilities.PTZ ? '当前设备不支持云台'
-        : !d.Online || !d.Enabled ? '设备离线或已停用'
-        : ''
-    };
+    var reason = CH.safety.stopped() ? '执行器已停用，云台不可用'
+      : !CH.auth.isAdmin() ? '需要管理员会话，且仅人工按压时才动作'
+      : !d || !d.Capabilities.PTZ ? '当前设备不支持云台'
+      : !isLive() ? '等待可用画面'
+      : talkSession ? '请先结束对讲' : '';
+    return { allowed: !reason, reason: reason };
   }
 
   function ptzPadButton(key, cls) {
     var d = DIRECTIONS[key];
-    return '<button class="pad-button ' + cls + '" type="button" data-dir="' + key + '" ' +
+    return '<button class="pad-button ' + cls + '" type="button" data-dir="' + key + '" disabled ' +
       'aria-label="按住' + d.label + '" title="按住' + d.label + '，松开停止">' + CH.icon(d.icon) + '</button>';
   }
 
   function ptzSetStatus(text, isAlert) {
     var el = document.getElementById('ptz-status');
     if (!el) return;
-    el.innerHTML = '状态：' + CH.ui.esc(text);
+    el.textContent = '状态：' + text;
     el.style.color = isAlert ? 'var(--danger)' : '';
   }
 
-  function ptzClearHold() {
-    if (ptzHoldTimer) { clearTimeout(ptzHoldTimer); ptzHoldTimer = null; }
-    document.querySelectorAll('.pad-button.is-pressed').forEach(function (b) { b.classList.remove('is-pressed'); });
-    ptzActiveDirection = null;
+  async function sendStop(id) {
+    try { return (await CH.api.ptzStop(id)).ok; } catch (_) { return false; }
+  }
+
+  function rejectedMove(res) {
+    // 网络超时和上游故障无法证明命令未送达。
+    return res.status >= 400 && res.status < 500 && res.status !== 408;
+  }
+
+  // 停止接口按设备生效。快速松手先立即发送停止，若移动请求还在途中，
+  // 等它被接受后再补发一次。两次都结束前不允许对同一设备再次移动。
+  async function stopTarget(target) {
+    var id = target.view.id;
+    if (stopping.has(id)) return;
+    stopping.set(id, target);
+    ptzUpdatePadUI();
+    updateTalkUI();
+    var immediate = sendStop(id);
+    var followup;
+    if (target.move && !target.settled) {
+      var res = await target.move;
+      if (!rejectedMove(res)) followup = sendStop(id);
+    }
+    var stopped = await immediate;
+    if (followup) stopped = await followup;
+    stopping.delete(id);
+    if (!stopped) CH.ui.toast('无法确认云台已停止，请检查原设备并重试停止', 'error');
+    if (current(target.view)) target.view.ptzError = stopped ? '' : '停止指令下发失败，请重试';
+    ptzUpdatePadUI();
+    updateTalkUI();
   }
 
   function ptzRelease(reason) {
-    if (!ptzActiveDirection) return;
-    var key = ptzActiveDirection;
-    var d = device();
-    ptzClearHold();
-    ptzCooldownUntil = Date.now() + CH.store.state.settings.ptzCooldownMs;
-    CH.store.set({ lastAction: '云台停止：' + DIRECTIONS[key].label }, 'ptz-state');
-    CH.api.ptzStop(d.ID).then(function (res) {
-      if (!res.ok) {
-        CH.ui.toast('停止云台失败：' + (res.error || '未知错误'), 'error');
-        ptzSetStatus('停止指令下发失败，请重试', true);
-        return;
-      }
-      ptzSetStatus((res.demo ? '演示模式：' : '') + '已停止 ' + DIRECTIONS[key].label +
-        '，冷却 ' + CH.store.state.settings.ptzCooldownMs + ' ms' + (reason === 'limit' ? '（到达单次上限）' : ''), reason === 'limit');
-      ptzUpdatePadUI();
-    });
+    var target = ptzTarget;
+    if (!target) return;
+    held = ptzTarget = null;
+    clearTimeout(target.timer);
+    target.button.classList.remove('is-pressed');
+    if (target.move) {
+      var cooldown = Math.max(0, Number(CH.store.state.settings.ptzCooldownMs) || 0);
+      cooldowns.set(target.view.id, Date.now() + cooldown);
+      CH.store.set({ lastAction: '云台停止：' + target.cfg.label }, 'ptz-state');
+      stopTarget(target);
+    } else if (reason === 'manual') {
+      stopTarget(target);
+    }
+    ptzUpdatePadUI();
+    updateTalkUI();
   }
 
-  function ptzPress(key) {
-    if (ptzActiveDirection) return;
-    var g = ptzGates();
-    if (!g.allowed) { CH.ui.toast(g.reason, 'warn'); return; }
-    if (Date.now() < ptzCooldownUntil) {
-      ptzSetStatus('冷却中，请稍候 ' + Math.ceil((ptzCooldownUntil - Date.now()) / 1000) + ' 秒', true);
-      return;
-    }
-    if (!CH.auth.requireAdmin('控制云台')) return;
-    var cfg = DIRECTIONS[key];
-    var d = device();
-    var maxMs = Math.min(CH.store.state.settings.ptzMaxDurationMs, 1000);
-    ptzActiveDirection = key;
-    var btn = document.querySelector('[data-dir="' + key + '"]');
-    if (btn) btn.classList.add('is-pressed');
-    CH.store.set({ lastAction: '人工云台动作：' + cfg.label }, 'ptz-state');
-    // 仅在此显式按压动作发生时按需开启云台闸门；冷启动/恢复默认后闸门保持关闭，
-    // 不自动开启，也不存在任何自动化触发入口。安全停锁存时后端拒绝，不重试。
-    CH.api.enableActuatorGates(['ptz']).then(function (gateRes) {
-      if (!gateRes.ok) {
-        CH.ui.toast('云台启用失败：' + (gateRes.error || '未知错误'), 'error');
-        ptzRelease('error');
-        return;
+  async function move(target) {
+    // 仅人工按压可开启云台控制。等待授权时松手、失焦、换设备均使请求失效。
+    try {
+      var gate = await CH.api.enableActuatorGates(['ptz']);
+      if (ptzTarget !== target) return;
+      var remaining = target.deadline - Date.now();
+      if (!current(target.view) || !ptzGates().allowed || remaining <= 0) { ptzRelease('cancel'); return; }
+      if (!gate.ok) throw new Error('云台启用失败');
+      target.move = CH.api.ptz(target.view.id, target.cfg.cmd, Math.min(holdLimit(), remaining))
+        .catch(function () { return { ok: false, status: 0 }; });
+      var res = await target.move;
+      target.settled = true;
+      if (ptzTarget !== target) return;
+      if (!res.ok) {
+        // 明确拒绝时没有启动本次动作，不能打断别人的控制。
+        if (rejectedMove(res)) target.move = null;
+        throw new Error('云台动作失败');
       }
-      return CH.api.ptz(d.ID, cfg.cmd, maxMs).then(function (res) {
-        if (!res.ok) {
-          CH.ui.toast('云台动作失败：' + (res.error || '未知错误'), 'error');
-          ptzRelease('error');
-          return;
-        }
-        ptzSetStatus((res.demo ? '演示模式：' : '') + '正在 ' + cfg.label + ' · 最长 ' + maxMs + ' ms · 松开即停');
-      });
-    });
-    ptzHoldTimer = setTimeout(function () { ptzRelease('limit'); }, maxMs);
+      if (!current(target.view) || !ptzGates().allowed) { ptzRelease('cancel'); return; }
+      ptzSetStatus((res.demo ? '演示模式：' : '') + '正在' + target.cfg.label + '，松开即停');
+    } catch (_) {
+      if (ptzTarget !== target) return;
+      target.view.ptzError = '云台动作失败，请检查设备或稍后再试';
+      CH.ui.toast(target.view.ptzError, 'error');
+      ptzRelease('error');
+    }
+  }
+
+  function ptzPress(btn) {
+    var view = preview;
+    var cfg = DIRECTIONS[btn.dataset.dir];
+    if (!cfg || ptzTarget || !ptzGates().allowed || stopping.has(view.id) ||
+        Date.now() < cooldowns.get(view.id) || !CH.auth.requireAdmin('控制云台')) return false;
+    var ms = holdLimit();
+    var target = ptzTarget = { view: view, cfg: cfg, button: btn, deadline: Date.now() + ms };
+    target.timer = setTimeout(function () { if (ptzTarget === target) ptzRelease('limit'); }, ms);
+    view.ptzError = '';
+    btn.classList.add('is-pressed');
+    CH.store.set({ lastAction: '人工云台动作：' + cfg.label }, 'ptz-state');
+    ptzSetStatus('正在请求' + cfg.label + '，松开即停');
+    updateTalkUI();
+    move(target);
+    return true;
   }
 
   function ptzUpdatePadUI() {
+    if (!preview) return;
     var g = ptzGates();
-    var cooling = Date.now() < ptzCooldownUntil;
+    var id = preview.id;
+    var pending = stopping.has(id);
+    var ms = (cooldowns.get(id) || 0) - Date.now();
+    clearTimeout(preview.cooldownTimer);
+    if (ms > 0) preview.cooldownTimer = setTimeout(ptzUpdatePadUI, Math.min(ms, 1000));
+    else cooldowns.delete(id);
+    var gate = document.getElementById('ptz-gate');
+    if (gate) {
+      gate.textContent = g.allowed ? '人工可控' : g.reason;
+      gate.className = g.allowed ? 'badge badge-ok' : 'badge badge-warn';
+    }
     document.querySelectorAll('.pad-button[data-dir]').forEach(function (btn) {
-      btn.disabled = !g.allowed || cooling;
+      var zoom = (btn.dataset.dir || '').startsWith('zoom');
+      btn.disabled = !g.allowed || pending || ms > 0 || (zoom && device() && device().Protocol === 'xiaomi');
     });
-    if (cooling) ptzSetStatus('冷却中 · 请稍候 ' + Math.ceil((ptzCooldownUntil - Date.now()) / 1000) + ' 秒', true);
+    var stop = document.getElementById('pad-stop');
+    if (stop) stop.disabled = !current(preview) || !device().Capabilities.PTZ || !CH.auth.isAdmin() || pending;
+    if (ptzTarget) return;
+    if (pending) ptzSetStatus('正在停止云台…');
+    else if (preview.ptzError) ptzSetStatus(preview.ptzError, true);
+    else if (ms > 0) ptzSetStatus('已停止，冷却中 · 请稍候 ' + Math.ceil(ms / 1000) + ' 秒');
+    else ptzSetStatus(g.reason || '待命');
   }
 
-  function ptzBindPad() {
+  /* ---------- 播放器及页面生命周期 ---------- */
+
+  function refreshControls() {
+    if (!preview) return;
+    if (talkSession && talkGate()) stopTalk('state');
+    if (ptzTarget && !ptzGates().allowed) ptzRelease('state');
+    updateTalkUI();
+    ptzUpdatePadUI();
+  }
+
+  function playerStatus(view, state) {
+    if (!current(view)) return;
+    view.state = state;
+    var d = device();
+    d.Online = state === 'live';
+    if (d.Online && view.profile === 'main') {
+      d.StreamReady = true;
+      d.StreamError = '';
+    }
+    var label = document.getElementById('preview-state');
+    var retry = document.getElementById('preview-retry');
+    var failed = state === 'error' || state === 'closed';
+    if (label) label.textContent = d.Online ? '正在播放' : (failed ? '画面不可用' : '正在连接');
+    if (retry) retry.hidden = !failed;
+    refreshControls();
+  }
+
+  function bindVolume(view) {
+    var vol = document.getElementById('talk-volume');
+    if (!vol) return;
+    vol.addEventListener('change', async function () {
+      if (!current(view) || vol.disabled || !CH.auth.isAdmin()) return;
+      var max = CH.store.effectiveMaxVolume();
+      var value = Math.max(0, Math.min(Number(vol.value) || 0, max));
+      view.savingVolume = true;
+      updateTalkUI();
+      try {
+        var res = await CH.api.saveSettings({ talkVolume: value });
+        if (!current(view)) return;
+        if (!res.ok) throw new Error();
+        CH.store.updateSettings({ talkVolume: value });
+        var label = document.getElementById('talk-volume-label');
+        if (label) label.textContent = value + '% / 上限 ' + max + '%';
+        CH.ui.toast((res.localOnly && res.localOnly.length ? '本机' : '') + '对讲音量设为 ' + value + '%', 'ok');
+      } catch (_) {
+        if (current(view)) CH.ui.toast('对讲音量设置失败', 'error');
+      } finally {
+        if (current(view)) {
+          vol.value = Math.min(CH.store.state.settings.talkVolume, max);
+          view.savingVolume = false;
+          updateTalkUI();
+        }
+      }
+    });
+  }
+
+  function mount() {
+    if (preview) unmount();
+    var d = device();
+    if (!d) return;
+    d.Online = false;
+    var view = preview = {
+      id: d.ID, device: d, profile: CH.store.state.streamProfile, state: 'connecting',
+      savingVolume: false, subscriptions: []
+    };
+    CH.ui.bindDevicePicker(function () {
+      if (preview !== view) return;
+      stopControls('device');
+      CH.router.render();
+    });
+    document.querySelectorAll('#stream-switch button').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var profile = btn.getAttribute('data-profile');
+        if (!current(view) || btn.disabled || profile === view.profile) return;
+        CH.store.set({ streamProfile: profile }, 'stream');
+        CH.router.render();
+      });
+    });
+    var retry = document.getElementById('preview-retry');
+    if (retry) retry.addEventListener('click', function () {
+      if (current(view) && !retry.hidden) CH.router.render();
+    });
+
+    // 本机播放音量与对讲、录像和摄像头麦克风互相独立。
+    document.querySelectorAll('[data-audio-toggle]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        if (!current(view) || btn.disabled || !CH.WebRTCPlayer) return;
+        var enabled = !CH.WebRTCPlayer.isAudioEnabled(view.id);
+        CH.WebRTCPlayer.setAudioEnabled(view.id, enabled);
+        device().AudioEnabled = enabled;
+        btn.title = enabled ? '关闭预览声音' : '开启预览声音';
+        btn.setAttribute('aria-label', btn.title);
+        btn.setAttribute('aria-pressed', String(enabled));
+        btn.innerHTML = CH.icon(enabled ? 'volume' : 'volumeOff') +
+          '<span>' + (enabled ? '预览声音开' : '预览静音') + '</span>';
+        var info = document.getElementById('local-audio-state');
+        if (info) info.textContent = enabled ? '本机声音已开启' : '本机静音（默认）';
+      });
+    });
+
     document.querySelectorAll('.pad-button[data-dir]').forEach(function (btn) {
-      var key = btn.getAttribute('data-dir');
-      btn.addEventListener('pointerdown', function (e) {
-        e.preventDefault();
-        if (btn.setPointerCapture) btn.setPointerCapture(e.pointerId);
-        ptzPress(key);
-      });
-      ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture'].forEach(function (evt) {
-        btn.addEventListener(evt, function () { ptzRelease(evt); });
-      });
-      btn.addEventListener('keydown', function (e) {
-        if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); ptzPress(key); }
-      });
-      btn.addEventListener('keyup', function (e) {
-        if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); ptzRelease('keyup'); }
-      });
-      btn.addEventListener('blur', function () { ptzRelease('blur'); });
+      bindHold(btn, function () { return current(view) && ptzPress(btn); }, ptzRelease);
     });
     var stop = document.getElementById('pad-stop');
     if (stop) stop.addEventListener('click', function () {
-      ptzRelease('manual');
-      ptzSetStatus('已发送停止指令');
+      if (!current(view) || stop.disabled || !CH.auth.requireAdmin('停止云台')) return;
+      if (ptzTarget) ptzRelease('manual');
+      else stopTarget({ view: view });
     });
-  }
-
-  /* ---------- mount ---------- */
-
-  function mount() {
-    // 切换设备/码流或重绘本页时，先释放上一路 WebRTC，避免多路连接占用资源。
-    if (CH.WebRTCPlayer && typeof CH.WebRTCPlayer.dispose === 'function') CH.WebRTCPlayer.dispose();
-
-    // 挂载实时画面播放器（仅当流可用）。
-    var stageEl = document.getElementById('player-stage');
-    if (stageEl && CH.WebRTCPlayer && typeof CH.WebRTCPlayer.attach === 'function') {
-      var selected = device();
-      CH.WebRTCPlayer.attach({
-        container: stageEl,
-        deviceId: selected ? selected.ID : '',
-        onStatus: function (state, detail) {
-          // 仅更新状态条文案；不整页重绘，避免播放器被重建。
-        }
-      });
-    }
-
-    // 离开实时画面页时释放播放器连接（全局一次绑定）。
-    if (!playerGlobalBound) {
-      playerGlobalBound = true;
-      global.addEventListener('hashchange', function () {
-        var hash = (global.location.hash || '').replace(/^#\/?/, '').split('?')[0];
-        if (hash !== 'preview' && CH.WebRTCPlayer && typeof CH.WebRTCPlayer.dispose === 'function') {
-          CH.WebRTCPlayer.dispose();
-        }
-      });
-    }
-
-    CH.ui.bindDevicePicker(function () { CH.router.render(); });
-
-    document.querySelectorAll('#stream-switch button').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        CH.store.set({ streamProfile: btn.getAttribute('data-profile') }, 'stream');
-        CH.router.render();
-      });
-    });
-
-    // 本地预览静音：只修改当前浏览器 video.muted，不触碰设备或后端音频控制。
-    document.querySelectorAll('[data-audio-toggle]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var id = btn.getAttribute('data-audio-toggle');
-        var enabled = !CH.WebRTCPlayer.isAudioEnabled(id);
-        CH.WebRTCPlayer.setAudioEnabled(id, enabled);
-        CH.router.render();
-      });
-    });
-
     var ptt = document.getElementById('ptt-button');
-    if (ptt) {
-      var id = CH.store.state.selectedDeviceId;
-      ptt.addEventListener('pointerdown', function (e) {
-        e.preventDefault();
-        ptt.setPointerCapture && ptt.setPointerCapture(e.pointerId);
-        startTalk(id);
-      });
-      ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture'].forEach(function (evt) {
-        ptt.addEventListener(evt, function () { stopTalk(evt); });
-      });
-      ptt.addEventListener('keydown', function (e) {
-        if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); startTalk(id); }
-      });
-      ptt.addEventListener('keyup', function (e) {
-        if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); stopTalk('keyup'); }
-      });
-      ptt.addEventListener('blur', function () { stopTalk('blur'); });
-    }
-
-    var vol = document.getElementById('talk-volume');
-    if (vol) {
-      vol.addEventListener('change', function () {
-        var value = Math.min(Number(vol.value), CH.store.effectiveMaxVolume());
-        CH.api.saveSettings({ talkVolume: value }).then(function (res) {
-          if (!res.ok) {
-            CH.ui.toast('音量设置失败：' + (res.error || '未知错误'), 'error');
-            CH.router.render();
-            return;
-          }
-          CH.store.updateSettings({ talkVolume: value });
-          CH.ui.toast((res.localOnly && res.localOnly.length ? '仅本机界面偏好：' : '') +
-            '对讲音量设为 ' + value + '%', 'ok');
-          CH.router.render();
-        });
-      });
-    }
-
-    // 云台面板绑定
-    ptzBindPad();
-    ptzUpdatePadUI();
-    if (ptzTickTimer) clearInterval(ptzTickTimer);
-    ptzTickTimer = setInterval(function () {
-      if (CH.router.currentView() !== 'preview') return;
-      ptzUpdatePadUI();
-    }, 500);
-
-    if (!talkGlobalBound) {
-      talkGlobalBound = true;
-      window.addEventListener('blur', function () { stopTalk('blur'); });
-      document.addEventListener('visibilitychange', function () {
-        if (document.hidden) stopTalk('hidden');
-      });
-      CH.store.subscribe('ptz-stop', function () { stopTalk('safety-stop'); });
-    }
-    if (!ptzGlobalBound) {
-      ptzGlobalBound = true;
-      window.addEventListener('blur', function () { ptzRelease('blur'); });
-      document.addEventListener('visibilitychange', function () { if (document.hidden) ptzRelease('hidden'); });
-      CH.store.subscribe('ptz-stop', function () { ptzRelease('safety-stop'); });
-    }
+    if (ptt) bindHold(ptt, function () { return current(view) && startTalk(); }, stopTalk);
+    bindVolume(view);
+    ['auth', 'settings', 'device', 'safety', 'change'].forEach(function (event) {
+      view.subscriptions.push(CH.store.subscribe(event, refreshControls));
+    });
+    refreshControls();
+    var stage = document.getElementById('player-stage');
+    if (!d.Enabled || !stage) return;
+    if (!CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) { playerStatus(view, 'error'); return; }
+    view.player = CH.WebRTCPlayer.attach({
+      container: stage,
+      deviceId: view.id,
+      profile: view.profile,
+      onStatus: function (state) { playerStatus(view, state); }
+    });
   }
 
-  CH.router.register('preview', { title: '实时画面', render: render, mount: mount });
+  function unmount() {
+    var view = preview;
+    if (!view) return;
+    preview = null;
+    view.device.Online = false;
+    view.subscriptions.forEach(function (unsubscribe) { unsubscribe(); });
+    clearTimeout(view.cooldownTimer);
+    stopControls('navigation');
+    if (view.player) view.player.dispose();
+  }
+
+  // 路由重绘由 unmount 清理。页面进入浏览器往返缓存也要释放媒体连接。
+  ['pointerup', 'pointercancel', 'keyup'].forEach(function (type) {
+    global.addEventListener(type, releaseInput);
+  });
+  global.addEventListener('blur', function () { stopControls('blur'); });
+  global.addEventListener('pagehide', unmount);
+  global.addEventListener('pageshow', function (e) {
+    if (e.persisted && CH.router.currentView() === 'preview') CH.router.render();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stopControls('hidden');
+    refreshControls();
+  });
+  CH.store.subscribe('ptz-stop', function () {
+    talkConfirmed = false;
+    stopControls('safety-stop');
+  });
+
+  CH.router.register('preview', { title: '实时画面', render: render, mount: mount, unmount: unmount });
 })(window);

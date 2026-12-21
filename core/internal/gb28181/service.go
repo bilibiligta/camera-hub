@@ -2,6 +2,7 @@ package gb28181
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -67,12 +68,13 @@ type StatusView struct {
 type playState struct {
 	deviceID   string
 	streamName string
-	hub        *platform.FrameHub
-	cancel     func()
+	feed       *broadcaster
+	ready      bool
+	started    time.Time
 }
 
 // Service 是国标平台端（SIP UAS）的生命周期封装。
-// 安全边界：只接受设备注册、目录/心跳上报与视频点流；告警只转提醒。
+// 安全边界：告警只转提醒，人工控制与注册、点流、告警路径分离。
 type Service struct {
 	cfg       model.GB28181Config
 	store     *MemoryStore
@@ -80,7 +82,10 @@ type Service struct {
 	sessions  *platform.SessionManager
 	server    *gbsip.Server
 	bus       *gbsip.EventBus
-	source    *h264Source
+	source    *mediaSource
+	ptz       *platform.PTZController
+	talkMu    sync.Mutex
+	talks     map[string]string
 	registrar StreamRegistrar
 	sink      EventSink
 
@@ -90,9 +95,12 @@ type Service struct {
 	running bool
 	lastErr string
 
-	playMu sync.Mutex
-	plays  map[string]*playState
-	alarm  chan gbsip.Event
+	lifecycle    sync.Mutex
+	active       sync.WaitGroup
+	channelLocks sync.Map
+	playMu       sync.Mutex
+	plays        map[string]*playState
+	alarm        chan gbsip.Event
 }
 
 // NewService 构造国标平台服务。构造阶段不监听任何端口。
@@ -101,6 +109,7 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 	if err != nil {
 		return nil, err
 	}
+	cfg.PortRange = fmt.Sprintf("%d-%d", lo, hi)
 	heartbeat, err := time.ParseDuration(cfg.HeartbeatInterval)
 	if err != nil || heartbeat <= 0 {
 		heartbeat = platform.DefaultHeartbeatInterval
@@ -114,33 +123,37 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 		registrar: registrar,
 		sink:      sink,
 		plays:     make(map[string]*playState),
+		talks:     make(map[string]string),
 		alarm:     make(chan gbsip.Event, 32),
 	}
-	s.source = newH264Source(cfg.StreamSourceListen)
+	s.source = newMediaSource(cfg.StreamSourceListen)
 	s.server = gbsip.NewServer(sipConfig(cfg), s.devices, s.sessions, s.store)
+	s.server.SetCameraEnroller(mediaBridge{s})
+	s.ptz = platform.NewPTZController(s.devices, s.server)
 	s.bus = gbsip.NewEventBus(64)
 	s.server.SetEventBus(s.bus)
 	s.devices.SetOfflineCallback(func(deviceID string) {
-		// 心跳超时只改状态，不触发任何物理动作。
 		_ = s.store.MarkDeviceOffline(context.Background(), deviceID)
+		s.server.OnDeviceOffline(deviceID)
+		s.stopDeviceTalks(deviceID)
 	})
 	s.store.setCallbacks(
 		func(device gbsip.GB28181Device) {
 			if !s.cfg.AutoPlayOnRegister || device.Status != "online" {
 				return
 			}
-			// 自动点流在后台执行，绝不阻塞 SIP REGISTER 事务。
-			if s.snapshotRunning() {
-				go func() { _, _ = s.Play(context.Background(), device.ID) }()
+			// 重连时恢复已有目录，新设备由下方的目录回调处理。
+			for _, ch := range s.devices.Channels(device.ID) {
+				if _, known := s.store.getChannel(ch.ID); known {
+					s.autoPlay(ch.ID, ch.ID == device.ID)
+				}
 			}
 		},
 		func(channel gbsip.GB28181Channel) {
 			if !s.cfg.AutoPlayOnRegister {
 				return
 			}
-			if s.snapshotRunning() {
-				go func() { _, _ = s.Play(context.Background(), channel.ID) }()
-			}
+			s.autoPlay(channel.ID, channel.ID == channel.DeviceID)
 		},
 	)
 	return s, nil
@@ -148,14 +161,25 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 
 // Start 按配置启动 SIP 服务。未启用时直接返回，不监听端口。
 func (s *Service) Start(ctx context.Context) error {
-	if !s.cfg.Enabled {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if !s.cfg.Enabled || s.snapshotRunning() {
 		return nil
 	}
 	if err := validateConfig(s.cfg); err != nil {
 		s.setError(err)
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	filterProtocolLogs()
 	if err := s.source.start(); err != nil {
+		s.setError(err)
+		return err
+	}
+	if err := checkSIPListeners(s.cfg.SIPListen); err != nil {
+		_ = s.source.close()
 		s.setError(err)
 		return err
 	}
@@ -163,48 +187,71 @@ func (s *Service) Start(ctx context.Context) error {
 	if err := s.server.Start(serviceCtx); err != nil {
 		cancel()
 		_ = s.source.close()
+		err = errors.New("GB28181 SIP 服务启动失败，请检查信令配置和端口占用")
 		s.setError(err)
 		return err
 	}
-	s.ctx, s.cancel = serviceCtx, cancel
 	if err := s.bus.Subscribe(gbsip.TopicGB28181Alarm, s.alarm, 0); err != nil {
 		s.setError(err)
 	}
 	s.mu.Lock()
+	s.ctx, s.cancel = serviceCtx, cancel
 	s.running, s.lastErr = true, ""
 	s.mu.Unlock()
 	go s.alarmLoop(serviceCtx)
 	go s.cleanupLoop(serviceCtx)
+	// 上游只取消心跳和目录任务，SIP 监听器仍需显式 Stop。
+	// 检查本轮上下文，避免旧轮次的延迟取消误关重启后的服务。
+	context.AfterFunc(serviceCtx, func() {
+		s.lifecycle.Lock()
+		defer s.lifecycle.Unlock()
+		if s.ctx == serviceCtx {
+			_ = s.stopLocked()
+		}
+	})
 	return nil
 }
 
 // Stop 停止 SIP 与本地视频源，并清理 go2rtc 中由本服务注册的流。
 func (s *Service) Stop() error {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	return s.stopLocked()
+}
+
+func (s *Service) stopLocked() error {
 	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return nil
+	}
 	cancel := s.cancel
-	s.cancel = nil
+	s.ctx, s.cancel = nil, nil
 	s.running = false
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	s.active.Wait()
 	s.bus.Unsubscribe(gbsip.TopicGB28181Alarm, s.alarm)
-	if s.server != nil {
-		_ = s.server.Stop()
-	}
+	s.stopDeviceTalks("")
+	s.server.ByeAllSessions()
+	_ = s.server.Stop()
+	s.sessions.StopAll()
 	s.playMu.Lock()
 	names := make([]string, 0, len(s.plays))
 	for _, state := range s.plays {
 		names = append(names, state.streamName)
-		state.cancel()
 	}
 	s.plays = make(map[string]*playState)
 	s.playMu.Unlock()
 	for _, name := range names {
 		s.source.remove(name)
-		if s.registrar != nil {
-			_ = s.registrar.DeleteStream(context.Background(), name)
-		}
+		s.deleteStream(name)
+	}
+	for _, dev := range s.devices.AllDevices() {
+		s.devices.Unregister(dev.ID)
+		_ = s.store.DeleteGB28181Device(context.Background(), dev.ID)
 	}
 	return s.source.close()
 }
@@ -230,6 +277,15 @@ func (s *Service) Devices() []DeviceView {
 		channels, err := s.store.ListGB28181Channels(context.Background(), device.ID)
 		if err == nil {
 			for _, channel := range channels {
+				if ch, ok := s.devices.FindChannel(device.ID, channel.ID); ok {
+					channel.Status = "idle"
+					switch ch.Status.Load() {
+					case platform.ChannelInviting:
+						channel.Status = "inviting"
+					case platform.ChannelPlaying:
+						channel.Status = "playing"
+					}
+				}
 				view.Channels = append(view.Channels, ChannelView{
 					ID:        channel.ID,
 					DeviceID:  channel.DeviceID,
@@ -279,71 +335,144 @@ func (s *Service) Status() StatusView {
 	}
 }
 
-// Play 对指定国标通道发起 INVITE，并把本地 H264 源注册进 go2rtc。
-// 安全约束：只建立视频播放会话，不下发任何云台/对讲等设备控制指令。
-func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
-	if !s.snapshotRunning() {
-		return "", fmt.Errorf("GB28181 服务未运行")
+// autoPlay 延迟使用设备自身通道，给具有真实通道目录的 NVR 留出应答时间。
+func (s *Service) autoPlay(id string, fallback bool) {
+	s.mu.RLock()
+	ctx, running := s.ctx, s.running
+	s.mu.RUnlock()
+	if !running {
+		return
 	}
-	if !streamNamePattern.MatchString(channelID) {
-		return "", fmt.Errorf("非法的国标通道编号")
-	}
-	s.playMu.Lock()
-	defer s.playMu.Unlock()
-	if state, ok := s.plays[channelID]; ok {
-		return s.registrarURL(state.streamName), nil
-	}
-	channel, ok := s.store.getChannel(channelID)
-	if !ok {
-		return "", fmt.Errorf("国标通道 %s 未注册", channelID)
-	}
-	device, err := s.store.GetGB28181Device(ctx, channel.DeviceID)
-	if err != nil || device == nil {
-		return "", fmt.Errorf("国标设备 %s 未注册", channel.DeviceID)
-	}
-	if device.Status != "online" {
-		return "", fmt.Errorf("国标设备 %s 当前离线", device.ID)
-	}
-	if err := s.server.InviteChannel(device.ID, channelID); err != nil {
-		return "", fmt.Errorf("国标点流失败: %w", err)
-	}
-	hub := s.sessions.GetHub(channelID)
-	if hub == nil {
-		return "", fmt.Errorf("国标通道 %s 没有可用的媒体会话", channelID)
-	}
-	streamName := "gb28181-" + channelID
-	s.source.ensure(streamName)
-	// 这里只保留取消函数；真正的 HTTP 订阅由 go2rtc 拉取时由 handleStream 建立。
-	_, cancel := s.source.subscribe(streamName)
-	if err := hub.Subscribe("gb28181-h264", func(_ int64, au [][]byte, isIDR bool) {
-		s.source.publish(streamName, au, isIDR)
-	}); err != nil {
-		cancel()
-		return "", fmt.Errorf("订阅国标视频流失败: %w", err)
-	}
-	if s.registrar != nil {
-		if err := s.registrar.EnsureStream(ctx, streamName, s.source.url(streamName)); err != nil {
-			hub.Unsubscribe("gb28181-h264")
-			cancel()
-			s.source.remove(streamName)
-			return "", fmt.Errorf("注册 go2rtc 流失败: %w", err)
+	go func() {
+		if fallback {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 		}
-	}
-	s.plays[channelID] = &playState{
-		deviceID:   device.ID,
-		streamName: streamName,
-		hub:        hub,
-		cancel:     cancel,
-	}
-	return s.registrarURL(streamName), nil
+		_, _ = s.Play(ctx, id)
+	}()
 }
 
-// streamURL 返回通道当前已注册的播放地址。
-func (s *Service) streamURL(channelID string) string {
+// beginOperation 与 Stop 串行获取运行状态，避免关停后又注册新流。
+func (s *Service) beginOperation() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.running || s.ctx.Err() != nil {
+		return false
+	}
+	s.active.Add(1)
+	return true
+}
+
+func (s *Service) onlineChannel(channelID string) (string, error) {
+	if !streamNamePattern.MatchString(channelID) {
+		return "", model.ErrNotFound
+	}
+	ch, ok := s.store.getChannel(channelID)
+	if !ok {
+		return "", model.ErrNotFound
+	}
+	d, ok := s.devices.Device(ch.DeviceID)
+	if !ok || d.Status.Load() != platform.DeviceOnline {
+		return "", fmt.Errorf("国标设备当前离线")
+	}
+	if _, ok := s.devices.FindChannel(ch.DeviceID, channelID); !ok {
+		return "", model.ErrNotFound
+	}
+	return ch.DeviceID, nil
+}
+
+func (s *Service) channelLock(channelID string) *sync.Mutex {
+	lock, _ := s.channelLocks.LoadOrStore(channelID, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+// Play 只建立媒体会话。同一通道串行，其他设备、快照和告警不等待 INVITE。
+func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
+	if !s.beginOperation() {
+		return "", fmt.Errorf("GB28181 服务未运行")
+	}
+	defer s.active.Done()
+	if _, err := s.onlineChannel(channelID); err != nil {
+		return "", err
+	}
+	lock := s.channelLock(channelID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !s.snapshotRunning() {
+		return "", model.ErrDisabled
+	}
+	deviceID, err := s.onlineChannel(channelID)
+	if err != nil {
+		return "", err
+	}
 	s.playMu.Lock()
 	state := s.plays[channelID]
 	s.playMu.Unlock()
-	if state == nil {
+	if state != nil {
+		if state.deviceID == deviceID && s.live(channelID, state) {
+			state.feed.requested()
+			return s.registrarURL(state.streamName), nil
+		}
+		s.release(channelID, state)
+	}
+	// 上游看门狗在重试前有等待期，旧播放任务可能已在此期间被卸载。
+	// 未绑定回调的接收器不能直接复用，否则新观众收不到帧。
+	if s.sessions.GetReceiver(channelID) != nil {
+		_ = s.sessions.Bye(channelID)
+	}
+	name := "gb28181-" + channelID
+	state = &playState{deviceID: deviceID, streamName: name, feed: s.source.ensure(name), started: time.Now()}
+	// 在 INVITE 前绑定回调，保留 ACK 后立即到达的第一个 IDR 和音频。
+	s.playMu.Lock()
+	s.plays[channelID] = state
+	s.playMu.Unlock()
+	if err := s.server.InviteChannel(deviceID, channelID); err != nil {
+		s.release(channelID, state)
+		if errors.Is(err, platform.ErrNoAvailablePorts) {
+			return "", errors.New("国标 RTP 端口池已用尽")
+		}
+		return "", errors.New("国标点流失败，请检查设备响应和媒体传输方式")
+	}
+	if err := ctx.Err(); err != nil {
+		s.release(channelID, state)
+		return "", err
+	}
+	if !s.snapshotRunning() || s.sessions.GetReceiver(channelID) == nil {
+		s.release(channelID, state)
+		return "", fmt.Errorf("国标媒体会话已结束")
+	}
+	if s.registrar != nil {
+		if err := s.registrar.EnsureStream(ctx, name, s.source.url(name)); err != nil {
+			s.release(channelID, state)
+			return "", errors.New("注册 go2rtc 流失败，请检查媒体服务状态")
+		}
+	}
+	state.feed.requested()
+	s.playMu.Lock()
+	state.ready = true
+	s.playMu.Unlock()
+	return s.registrarURL(name), nil
+}
+
+// SourceURL 返回本机媒体源，仅供同主机的录像或算法进程使用。
+func (s *Service) SourceURL(ctx context.Context, channelID string) (string, error) {
+	if _, err := s.Play(ctx, channelID); err != nil {
+		return "", err
+	}
+	return s.source.url("gb28181-" + channelID), nil
+}
+
+func (s *Service) streamURL(channelID string) string {
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+	state := s.plays[channelID]
+	if state == nil || !state.ready || s.sessions.GetReceiver(channelID) == nil {
 		return ""
 	}
 	return s.registrarURL(state.streamName)
@@ -391,7 +520,19 @@ func (s *Service) alarmLoop(ctx context.Context) {
 	}
 }
 
-// cleanupLoop 在会话结束（设备 BYE / 离线）后回收本地流与 go2rtc 注册。
+func (s *Service) live(channelID string, state *playState) bool {
+	d, ok := s.devices.Device(state.deviceID)
+	if !ok || d.Status.Load() != platform.DeviceOnline {
+		return false
+	}
+	if _, ok := s.devices.FindChannel(state.deviceID, channelID); !ok {
+		return false
+	}
+	rcv := s.sessions.GetReceiver(channelID)
+	return rcv != nil && (rcv.HasReceivedRTP() || time.Since(state.started) < 15*time.Second)
+}
+
+// cleanupLoop 回收设备 BYE、离线、未送流及所有下游都已离开的会话。
 func (s *Service) cleanupLoop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -400,38 +541,86 @@ func (s *Service) cleanupLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.playMu.Lock()
-			entries := make(map[string]*playState, len(s.plays))
-			for channelID, state := range s.plays {
-				entries[channelID] = state
-			}
-			s.playMu.Unlock()
-			for channelID, state := range entries {
-				channel, ok := s.devices.FindChannel(state.deviceID, channelID)
-				if ok && channel.Status.Load() == platform.ChannelPlaying {
-					continue
-				}
-				s.cleanup(channelID, state)
-			}
+			s.reap()
 		}
 	}
 }
 
-// cleanup 回收单个通道的流资源。
-func (s *Service) cleanup(channelID string, state *playState) {
+func (s *Service) reap() {
+	s.reapAt(time.Now())
+}
+
+func (s *Service) reapAt(now time.Time) {
+	if !s.beginOperation() {
+		return
+	}
+	defer s.active.Done()
 	s.playMu.Lock()
-	if current := s.plays[channelID]; current != state {
+	entries := make(map[string]*playState, len(s.plays))
+	for id, p := range s.plays {
+		if p.ready {
+			entries[id] = p
+		}
+	}
+	s.playMu.Unlock()
+	for id, p := range entries {
+		lock := s.channelLock(id)
+		if !lock.TryLock() {
+			continue
+		}
+		if !s.live(id, p) || p.feed.retireIfIdle(now) {
+			s.release(id, p)
+		}
+		lock.Unlock()
+	}
+	// 库自身的延迟重试可能在最后一名读者退出并回收后才建立接收器。
+	// 此时已没有对应的应用播放任务，必须单独终止，避免后台持续拉流。
+	for _, id := range s.sessions.ChannelIDs() {
+		lock := s.channelLock(id)
+		if !lock.TryLock() {
+			continue
+		}
+		s.playMu.Lock()
+		_, owned := s.plays[id]
+		s.playMu.Unlock()
+		if !owned {
+			_ = s.sessions.Bye(id)
+		}
+		lock.Unlock()
+	}
+	s.talkMu.Lock()
+	for id := range s.talks {
+		if _, err := s.onlineChannel(id); err != nil || !s.server.TalkStatusFor(id).Active {
+			_ = s.server.StopTalk(id)
+			delete(s.talks, id)
+		}
+	}
+	s.talkMu.Unlock()
+}
+
+// release 在通道锁内调用，保证旧会话不会删掉后继会话的 go2rtc 注册。
+func (s *Service) release(channelID string, state *playState) {
+	s.playMu.Lock()
+	if s.plays[channelID] != state {
 		s.playMu.Unlock()
 		return
 	}
 	delete(s.plays, channelID)
 	s.playMu.Unlock()
-	state.hub.Unsubscribe("gb28181-h264")
-	state.cancel()
+	_ = s.server.ByeChannel(state.deviceID, channelID)
 	s.source.remove(state.streamName)
-	if s.registrar != nil {
-		_ = s.registrar.DeleteStream(context.Background(), state.streamName)
+	if state.ready {
+		s.deleteStream(state.streamName)
 	}
+}
+
+func (s *Service) deleteStream(name string) {
+	if s.registrar == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = s.registrar.DeleteStream(ctx, name)
 }
 
 // snapshotRunning 读取运行标记。

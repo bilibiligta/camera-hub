@@ -1,0 +1,119 @@
+/* 只在人工按压期间采集音频。用户松手时同步停止媒体轨，晚到的授权不得恢复采集。 */
+(function (global) {
+  'use strict';
+  var CH = global.CH = global.CH || {};
+  // 同一设备的停止接口按设备 ID 生效，必须等旧请求完成才能再次连接。
+  var stopping = new Map();
+
+  function open(id, volume, failure) {
+    var closed = false, started = false, requested = false;
+    var context, mic, processor, gain, starting, sending = false;
+    var abort = new AbortController();
+    var queue = [];
+
+    async function stopDevice() {
+      try {
+        var res = await CH.api.talk(id, 'stop');
+        if (res.ok) return;
+      } catch (_) {}
+      CH.ui.toast('本机已停止采集，请检查设备端对讲状态', 'warn');
+    }
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      abort.abort();
+      queue.length = 0;
+      if (mic) mic.getTracks().forEach(function (track) { track.onended = null; track.stop(); });
+      if (processor) {
+        processor.port.onmessage = null;
+        processor.onprocessorerror = null;
+        processor.disconnect();
+      }
+      if (context) context.close().catch(function () {});
+      if (requested) {
+        var done = Promise.allSettled([starting, stopDevice()]);
+        stopping.set(id, done);
+        done.then(function () {
+          if (stopping.get(id) === done) stopping.delete(id);
+        });
+      }
+    }
+
+    async function send() {
+      if (sending || closed || !started) return;
+      sending = true;
+      try {
+        while (queue.length && !closed) {
+          var packet = new Uint8Array(320 * queue.length);
+          queue.splice(0).forEach(function (f, i) { packet.set(f, i * 320); });
+          await CH.api.sendAudio(id, packet, abort.signal);
+        }
+      } catch (_) {
+        if (!closed) { close(); failure('音频发送失败，已停止对讲'); }
+      } finally { sending = false; }
+    }
+
+    function start() {
+      if (closed) return Promise.resolve(false);
+      if (!starting) starting = connect().catch(function (err) {
+        if (closed) return false;
+        close();
+        throw err;
+      });
+      return starting;
+    }
+
+    async function connect() {
+      if (CH.api.isDemo()) return true;
+      if (!global.isSecureContext || !navigator.mediaDevices || !global.AudioWorkletNode) {
+        throw new Error('请通过 HTTPS 或 localhost 打开，并允许使用麦克风');
+      }
+      context = new AudioContext();
+      await context.resume();
+      if (closed) return false;
+      await context.audioWorklet.addModule(new URL('js/talk-worklet.js', document.baseURI));
+      if (closed) return false;
+      while (stopping.has(id)) {
+        await stopping.get(id);
+        if (closed) return false;
+      }
+      mic = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }, video: false
+      });
+      if (closed) { mic.getTracks().forEach(function (t) { t.stop(); }); return false; }
+      mic.getAudioTracks()[0].onended = function () {
+        if (!closed) { close(); failure('麦克风已断开'); }
+      };
+      gain = context.createGain();
+      gain.gain.value = Math.max(0, Math.min(100, volume)) / 100;
+      processor = new AudioWorkletNode(context, 'camera-talk', {numberOfInputs: 1, numberOfOutputs: 0});
+      processor.onprocessorerror = function () {
+        if (!closed) { close(); failure('麦克风音频处理已中断'); }
+      };
+      processor.port.onmessage = function (event) {
+        if (!started || closed) return;
+        // 只保留最近 200 ms，网络变慢时不回放旧语音。
+        if (queue.length >= 5) queue.shift();
+        queue.push(event.data);
+        send();
+      };
+      requested = true;
+      var res = await CH.api.talk(id, 'start');
+      if (closed) {
+        if (res.ok) await stopDevice();
+        return false;
+      }
+      if (!res.ok) {
+        // 明确拒绝时不打断已存在的会话。网络超时则仍尝试释放设备。
+        requested = res.status === 0;
+        throw new Error(res.error || '设备未接受对讲');
+      }
+      started = true;
+      context.createMediaStreamSource(mic).connect(gain).connect(processor);
+      return true;
+    }
+    return { start: start, close: close };
+  }
+  CH.Talk = { open: open };
+})(window);

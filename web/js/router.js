@@ -16,6 +16,7 @@
     var main = document.getElementById('main-content');
     var view = views[name];
     if (!main || !view) return;
+    if (views[current] && typeof views[current].unmount === 'function') views[current].unmount();
     current = name;
     main.innerHTML = view.render();
     document.title = (view.title || '摄像头中心') + ' · 摄像头中心';

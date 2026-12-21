@@ -47,9 +47,24 @@ func NewEventRouter(sink ReminderSink) *EventRouter {
 	}
 }
 
+func knownEvent(t model.EventType) bool {
+	switch t {
+	case model.EventMotion, model.EventHuman, model.EventSound, model.EventAreaIntrusion,
+		model.EventLineCross, model.EventLoiter, model.EventBabyCry, model.EventGB28181Alarm:
+		return true
+	}
+	return false
+}
+
 // Route 把事件路由为提醒。
 // 关键：所有事件（包括 baby_cry）都只进入 ReminderSink，绝不调用 PTZ/Talk/Record。
 func (r *EventRouter) Route(ctx context.Context, event model.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !deviceIDPattern.MatchString(event.DeviceID) || !knownEvent(event.Type) {
+		return model.ErrUnsupported
+	}
 	if r.sink == nil {
 		return fmt.Errorf("提醒输出未配置")
 	}

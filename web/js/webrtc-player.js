@@ -17,12 +17,29 @@
 
   // 单例：当前播放器实例；新开一台设备前先销毁旧的，避免多路连接叠加占用 J3455。
   var current = null;
+  // 预览静音状态属于本地播放器偏好，不代表打开或关闭摄像头的麦克风。
+  var audioEnabledByDevice = Object.create(null);
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  // 仅用于信令请求，浏览器创建 offer 或处理 SDP 失败不属于网络错误。
+  function temporarySignalError(err) {
+    if (!err) return false;
+    var code = Number(err.status || 0);
+    if (code) {
+      // 代理会把中继拒绝的 HTTP 4xx 包装为 502，重新提交同一请求无效。
+      return code >= 500 && code < 600 &&
+        !/(?:go2rtc WebRTC 信令返回状态码\s*4\d\d\b|unauthorized|invalid username or password|disabled by safety policy)/i.test(err.message);
+    }
+    // fetch 的网络错误是 TypeError。api.js 把自己的超时转换为 status 0，
+    // 但演示模式和无效 URL 也使用 0，不能把所有无状态码的错误都当成超时。
+    return err.name === 'TypeError' || err.name === 'NetworkError' || err.name === 'TimeoutError' ||
+      err.message === 'WebRTC 信令超时';
   }
 
   /* 创建并挂载播放器。
@@ -32,7 +49,7 @@
    *   onStatus    - (state, detail) 回调，state: connecting|live|error|closed
    * 返回播放器对象 { dispose() }。 */
   function attach(opts) {
-    dispose(); // 先释放上一路
+    disposeCurrent(); // 先释放上一路
 
     var container = opts.container;
     var deviceId = opts.deviceId;
@@ -53,7 +70,9 @@
     container.innerHTML = '';
     var video = el('video', 'player-video');
     video.autoplay = true;
-    video.muted = true;          // 默认静音：平台安全策略，不自动外放
+    var audioEnabled = Object.prototype.hasOwnProperty.call(audioEnabledByDevice, deviceId)
+      ? audioEnabledByDevice[deviceId] : false;
+    video.muted = !audioEnabled; // 默认静音：用户主动开启后才在本机播放声音
     video.playsInline = true;
     video.setAttribute('playsinline', '');
     video.controls = false;
@@ -64,9 +83,187 @@
 
     var pc = null;
     var disposed = false;
+    var token = CH.api.getToken && CH.api.getToken();
+    var signalController = null;
+    var retryTimer = null;
+    var retried = false;
+    var everPlayed = false;
+    var playBlocked = false;
+    var negotiated = false;
+    var interrupted = false;
     var iceTimer = null;
+    var frameTimer = null;
+    var frameCallback = null;
+    var watchGeneration = 0;
+    var videoTrack = null;
+    var frameSeen = false;
+    var lastFrameAt = 0;
+    var lastState = '', lastDetail = '';
+    var useFrameCallback = typeof video.requestVideoFrameCallback === 'function';
+
+    function cancelRetry() {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
+    function stillSelected() {
+      if (disposed || current !== player || video.isConnected === false || container.isConnected === false) return false;
+      if (CH.api.getToken && (!token || token !== CH.api.getToken())) return false;
+      if (CH.api.isDemo && CH.api.isDemo()) return false;
+      var state = CH.store && CH.store.state;
+      if (!state) return true;
+      if (opts.gbChannel) return !state.gb28181 || state.gb28181.enabled;
+      if (state.selectedDeviceId && state.selectedDeviceId !== deviceId) return false;
+      if (opts.profile && state.streamProfile && opts.profile !== state.streamProfile) return false;
+      return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
+    }
+
+    // 每次挂载最多自动重建一次，首次成功播放后只允许手动重连。
+    // 短暂等待期间保留可恢复的媒体连接，迟到的首帧可取消重试。
+    function retryOnce() {
+      if (retried || everPlayed || playBlocked || document.hidden || !stillSelected()) return false;
+      if (retryTimer !== null) return true;
+      retryTimer = setTimeout(function () {
+        retryTimer = null;
+        if (disposed || everPlayed || playBlocked) return;
+        if (!stillSelected()) { dispose(); return; }
+        if (document.hidden) { setStatus('error', '连接失败，请重新连接'); return; }
+        retried = true;
+        closePeer();
+        connect();
+      }, 1500);
+      return true;
+    }
+
+    function canWatch() {
+      return !disposed && negotiated && !document.hidden && !interrupted &&
+        (!videoTrack || videoTrack.readyState !== 'ended');
+    }
+
+    function stopWatching() {
+      watchGeneration++;
+      clearTimeout(frameTimer);
+      frameTimer = null;
+      if (frameCallback !== null && video.cancelVideoFrameCallback) {
+        video.cancelVideoFrameCallback(frameCallback);
+      }
+      frameCallback = null;
+    }
+
+    function onFrame() {
+      if (!canWatch() || !videoTrack || video.paused || !video.videoWidth || !video.videoHeight) return;
+      lastFrameAt = Date.now();
+      if (!everPlayed) { everPlayed = true; cancelRetry(); }
+      frameSeen = true;
+      if (lastState !== 'live') setStatus('live', '');
+    }
+
+    // 部分浏览器没有逐帧回调。音轨也能推进 currentTime，只检查视频帧数。
+    function frameCount() {
+      if (video.getVideoPlaybackQuality) {
+        var quality = video.getVideoPlaybackQuality();
+        if (Number.isFinite(quality.totalVideoFrames)) {
+          return quality.totalVideoFrames - (quality.droppedVideoFrames || 0);
+        }
+      }
+      return video.webkitDecodedFrameCount;
+    }
+
+    function watchFrames() {
+      stopWatching();
+      if (!canWatch()) return;
+      var generation = watchGeneration;
+      var previous = useFrameCallback ? undefined : frameCount();
+      var sampling = false;
+      lastFrameAt = Date.now();
+      function active() { return generation === watchGeneration && canWatch(); }
+      function rendered() {
+        if (!active()) return;
+        onFrame();
+        if (active()) frameCallback = video.requestVideoFrameCallback(rendered);
+      }
+      function observe(count) {
+        if (!active() || !Number.isFinite(count)) return;
+        if (count > previous) onFrame();
+        previous = count;
+      }
+      function sample() {
+        var count = frameCount();
+        if (Number.isFinite(count)) { observe(count); return; }
+        if (!pc.getStats || !videoTrack || sampling) return;
+        sampling = true;
+        pc.getStats(videoTrack).then(function (stats) {
+          if (!active()) return;
+          stats.forEach(function (report) {
+            if (report.type === 'inbound-rtp' && (report.kind || report.mediaType) === 'video') {
+              observe(report.framesDecoded);
+            }
+          });
+        }).catch(function () {}).then(function () { sampling = false; });
+      }
+      function check() {
+        if (!active()) return;
+        if (!useFrameCallback) sample();
+        if (lastState !== 'error' && retryTimer === null && Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000)) {
+          if (!frameSeen && retryOnce()) setStatus('connecting', '首帧超时，正在重试一次…');
+          else setStatus('error', frameSeen ? '视频画面已停止更新，请重新连接'
+            : '未收到可播放的视频帧，请检查网络与视频编码，或尝试 H.264 子码流');
+        }
+        if (active()) frameTimer = setTimeout(check, 1000);
+      }
+      if (useFrameCallback) frameCallback = video.requestVideoFrameCallback(rendered);
+      else sample();
+      frameTimer = setTimeout(check, 1000);
+    }
+
+    function visibilityChanged() {
+      if (disposed) return;
+      if (document.hidden) { stopWatching(); return; }
+      if (interrupted) { connectionChanged(); return; }
+      if (!canWatch()) return;
+      if (frameSeen) setStatus('connecting', '等待视频画面恢复…');
+      watchFrames();
+    }
+
+    function bindVideoTrack(track) {
+      if (videoTrack === track) return;
+      if (videoTrack) {
+        videoTrack.onended = null;
+        if (video.srcObject.removeTrack) video.srcObject.removeTrack(videoTrack);
+        videoTrack.stop();
+      }
+      videoTrack = track;
+      frameSeen = false;
+      track.onended = function () {
+        if (disposed || videoTrack !== track) return;
+        cancelRetry();
+        stopWatching();
+        setStatus('error', '视频轨已结束，请重新连接');
+      };
+      if (track.readyState === 'ended') { track.onended(); return; }
+      if (interrupted) { connectionChanged(); return; }
+      setStatus('connecting', '等待视频首帧…');
+      watchFrames();
+    }
+
+    // 旧浏览器的首次 loadeddata / playing 可报告首帧，旧的宽高不能证明恢复。
+    video.onplaying = video.onloadeddata = function () {
+      if (!useFrameCallback && !frameSeen) onFrame();
+    };
+    video.onclick = function () {
+      var peer = pc;
+      if (video.srcObject) video.play().catch(function () {
+        if (disposed || pc !== peer) return;
+        playBlocked = true;
+        cancelRetry();
+        setStatus('error', '浏览器阻止了播放，请先静音再重试');
+      });
+    };
 
     function setStatus(state, detail) {
+      if (disposed || (lastState === state && lastDetail === detail)) return;
+      lastState = state;
+      lastDetail = detail;
       statusEl.textContent = detail || '';
       statusEl.className = 'player-status' + (state === 'error' ? ' is-error' : '') +
         (state === 'live' ? ' is-live' : '');
@@ -81,15 +278,31 @@
       try { video.srcObject = null; } catch (e) {}
     }
 
-    function dispose() {
-      disposed = true;
-      if (iceTimer) { clearTimeout(iceTimer); iceTimer = null; }
-      if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-      stopStreams();
-      if (container && statusEl && statusEl.parentNode === container) {
-        // 保留 DOM，由外部重绘清理
+    function closePeer() {
+      if (signalController) { signalController.abort(); signalController = null; }
+      stopWatching();
+      if (videoTrack) videoTrack.onended = null;
+      videoTrack = null;
+      frameSeen = negotiated = interrupted = playBlocked = false;
+      clearTimeout(iceTimer);
+      iceTimer = null;
+      if (pc) {
+        pc.ontrack = pc.oniceconnectionstatechange = null;
+        try { pc.close(); } catch (e) {}
+        pc = null;
       }
+      stopStreams();
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      cancelRetry();
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      video.onplaying = video.onloadeddata = video.onclick = null;
+      closePeer();
       if (current && current._video === video) current = null;
+      onStatus('closed', '');
     }
 
     function waitIceComplete(pc, done) {
@@ -108,73 +321,130 @@
       iceTimer = setTimeout(finish, 2500); // 兜底：最多等 2.5s
     }
 
-    try {
-      pc = new global.RTCPeerConnection({ iceServers: [] });
-    } catch (e) {
-      setStatus('error', '创建 WebRTC 连接失败：' + (e && e.message || '未知错误'));
-      return { dispose: dispose };
-    }
-
-    // 只请求接收视频；音频默认不请求（平台默认静音，避免自动外放）。
-    try {
-      pc.addTransceiver('video', { direction: 'recvonly' });
-    } catch (e) {
-      setStatus('error', '浏览器不支持设置接收视频流');
-      return { dispose: dispose };
-    }
-
-    pc.ontrack = function (event) {
-      if (disposed) return;
-      if (!video.srcObject && event.streams && event.streams[0]) {
-        video.srcObject = event.streams[0];
-        setStatus('live', '');
-        // 部分浏览器需要显式 play()
-        var p = video.play();
-        if (p && typeof p.catch === 'function') {
-          p.catch(function () { /* 自动播放被拦截时，用户点击画面即可播放 */ });
-        }
-      }
-    };
-
-    pc.oniceconnectionstatechange = function () {
+    function connectionChanged() {
       if (disposed || !pc) return;
       var state = pc.iceConnectionState;
-      if (state === 'failed') {
-        setStatus('error', 'WebRTC 连接失败（可能网络不可达或 go2rtc 无法访问）');
-      } else if (state === 'disconnected') {
-        setStatus('error', '连接中断，正在尝试重连…');
+      var ended = videoTrack && videoTrack.readyState === 'ended';
+      var connected = state === 'connected' || state === 'completed';
+      if (state === 'failed' || state === 'disconnected' || (interrupted && !connected)) {
+        interrupted = true;
+        stopWatching();
+        if (document.hidden || ended || !negotiated) return;
+        if (retryOnce()) setStatus('connecting', '网络连接中断，正在重试一次…');
+        else setStatus('error', state === 'failed'
+          ? 'WebRTC 连接失败，请检查网络或重新连接' : '连接中断，等待网络恢复或手动重连');
+      } else if (interrupted && connected) {
+        cancelRetry();
+        interrupted = false;
+        if (ended) return;
+        if (!document.hidden) setStatus('connecting', '等待视频画面恢复…');
+        watchFrames();
       }
-    };
+    }
 
-    setStatus('connecting', '正在获取 SDP offer…');
+    async function connect() {
+      var peer;
+      try {
+        peer = pc = new global.RTCPeerConnection({iceServers: []});
+        peer.addTransceiver('video', {direction: 'recvonly'});
+        peer.addTransceiver('audio', {direction: 'recvonly'});
+      } catch (_) {
+        closePeer();
+        setStatus('error', '浏览器无法创建 WebRTC 音视频接收连接');
+        return;
+      }
 
-    pc.createOffer().then(function (offer) {
-      if (disposed) return;
-      return pc.setLocalDescription(offer).then(function () {
-        if (disposed) return;
+      function active() { return !disposed && peer === pc; }
+      peer.oniceconnectionstatechange = function () { if (active()) connectionChanged(); };
+      peer.ontrack = function (event) {
+        if (!active()) return;
+        if (event.track && global.MediaStream) {
+          if (!video.srcObject) video.srcObject = new global.MediaStream();
+          if (!video.srcObject.getTracks().includes(event.track)) video.srcObject.addTrack(event.track);
+        } else if (!video.srcObject && event.streams && event.streams[0]) {
+          video.srcObject = event.streams[0];
+        }
+        if (!video.srcObject) return;
+        var track = event.track || video.srcObject.getTracks().find(function (t) { return t.kind === 'video'; });
+        if (track && track.kind === 'video') bindVideoTrack(track);
+        var p = video.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(function (err) {
+            if (!active() || frameSeen || lastState !== 'connecting' || (err && err.name === 'AbortError')) return;
+            playBlocked = true;
+            cancelRetry();
+            setStatus('connecting', '请点击画面开始播放');
+          });
+        }
+      };
+
+      var signaling = false;
+      try {
+        setStatus('connecting', '正在获取 SDP offer…');
+        var offer = await peer.createOffer();
+        if (!active()) return;
+        await peer.setLocalDescription(offer);
+        if (!active()) return;
         setStatus('connecting', '正在收集网络候选…');
-        return new Promise(function (resolve) { waitIceComplete(pc, resolve); });
-      }).then(function () {
-        if (disposed) return;
-        var sdp = pc.localDescription && pc.localDescription.sdp;
+        await new Promise(function (resolve) { waitIceComplete(peer, resolve); });
+        if (!active()) return;
+        if (retried && !stillSelected()) { dispose(); return; }
+        var sdp = peer.localDescription && peer.localDescription.sdp;
         if (!sdp) throw new Error('本地 SDP 为空');
         setStatus('connecting', '正在与 go2rtc 协商…');
-        return CH.api.webrtcSignal(deviceId, sdp);
-      }).then(function (answerSDP) {
-        if (disposed) return;
+        if (!active()) return;
+        signalController = typeof AbortController === 'function' ? new AbortController() : null;
+        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal);
+        signaling = true;
+        var answerSDP = await pending;
+        signaling = false;
+        if (!active()) return;
+        signalController = null;
+        if (retried && !stillSelected()) { dispose(); return; }
         if (!answerSDP) throw new Error('go2rtc 未返回 SDP answer');
-        return pc.setRemoteDescription({ type: 'answer', sdp: answerSDP });
-      }).then(function () {
-        if (disposed) return;
-        setStatus('connecting', '已协商，等待媒体流…');
-      });
-    }).catch(function (err) {
-      if (disposed) return;
-      setStatus('error', '实时画面连接失败：' + (err && err.message || '未知错误'));
-    });
+        await peer.setRemoteDescription({type: 'answer', sdp: answerSDP});
+        if (!active()) return;
+        negotiated = true;
+        if (interrupted) { connectionChanged(); return; }
+        if (!video.srcObject) setStatus('connecting', '已协商，等待媒体流…');
+        watchFrames();
+      } catch (err) {
+        if (!active()) return;
+        closePeer();
+        if (signaling && temporarySignalError(err) && retryOnce()) {
+          setStatus('connecting', '实时画面连接失败，正在重试一次…');
+          return;
+        }
+        // 仅展示固定说明和 HTTP 状态，避免把上游响应或设备信息放到画面上。
+        var status = signaling && err && Number(err.status);
+        var code = Number.isInteger(status) && status >= 400 && status < 600 ? '（HTTP ' + status + '）' : '';
+        setStatus('error', signaling ? '实时画面连接失败' + code + '，请检查设备与网络后重试'
+          : '实时画面协商失败，请检查浏览器支持和视频编码');
+      }
+    }
 
-    var player = { dispose: dispose, _video: video };
+    var player = {
+      dispose: dispose,
+      _video: video,
+      _deviceId: deviceId,
+      setAudioEnabled: function (enabled) {
+        if (disposed) return false;
+        audioEnabled = !!enabled;
+        audioEnabledByDevice[deviceId] = audioEnabled;
+        video.muted = !audioEnabled;
+        var peer = pc;
+        if (audioEnabled && video.srcObject) video.play().catch(function () {
+          if (disposed || peer !== pc) return;
+          playBlocked = true;
+          cancelRetry();
+          setStatus('error', '播放被阻止，请重新开启声音');
+        });
+        return audioEnabled;
+      }
+    };
     current = player;
+    document.addEventListener('visibilitychange', visibilityChanged);
+    connect();
     return player;
   }
 
@@ -183,5 +453,21 @@
     current = null;
   }
 
-  CH.WebRTCPlayer = { attach: attach, dispose: disposeCurrent };
+  function setAudioEnabled(deviceId, enabled) {
+    audioEnabledByDevice[deviceId] = !!enabled;
+    if (current && current._deviceId === deviceId) current.setAudioEnabled(enabled);
+    return !!enabled;
+  }
+
+  function isAudioEnabled(deviceId) {
+    return !!audioEnabledByDevice[deviceId];
+  }
+
+  CH.WebRTCPlayer = {
+    attach: attach,
+    dispose: disposeCurrent,
+    reset: function () { disposeCurrent(); audioEnabledByDevice = Object.create(null); },
+    setAudioEnabled: setAudioEnabled,
+    isAudioEnabled: isAudioEnabled
+  };
 })(window);

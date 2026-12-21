@@ -20,7 +20,7 @@
 
 ## 0. 构建真实性声明（v1.1 更新：已实测）
 
-> 用户授权后，主理人安装便携版 Go 1.23.4（位于 `D:/Agent-data/workbuddy/HA/.tools/go`，未装系统目录、未改 PATH）。审查师用绝对路径 `D:/Agent-data/workbuddy/HA/.tools/go/bin/go.exe` 在 `core/` 独立复跑，结果与主理人一致。
+> 用户授权后，主理人安装便携版 Go 1.23.4（位于 `../.tools/go`，未装系统目录、未改 PATH）。审查师用绝对路径 `../.tools/go/bin/go.exe` 在 `core/` 独立复跑，结果与主理人一致。
 
 | 检查项 | 命令/方式 | 结果 |
 |---|---|---|
@@ -93,7 +93,7 @@ ok   camera-hub/internal/protocol
 |---|---|---|
 | 源码无真实凭据/令牌 | **通过** | `core/**/*.go`、`web/**/*.js` 中关键字命中均为变量名、占位符解析或注释；无真实值 |
 | 配置文件全占位符 | **通过** | `core/config.example.yaml:1-173` 全部 `<...>` 或 `${ENV_VAR}`；`deploy/docker/.env.example` 全空值/占位；`deploy/haos-addon/config.yaml:47,50,63,66` 密码为空/类型声明；无 `config.yaml`/`.env` 真值文件入库 |
-| 无云端上传代码路径 | **通过** | grep `upload/http.Post/cloud/telemetry/https://` 仅命中注释与 ONVIF 规范说明（`protocol/onvif.go:234`）；无外传媒体实现 |
+| 无云端上传代码路径 | **通过** | grep `upload/http.Post/cloud/telemetry/httpGo 工具目录` 仅命中注释与 ONVIF 规范说明（`protocol/onvif.go:234`）；无外传媒体实现 |
 | 日志/事件脱敏 | **通过** | `protocol/go2rtc.go:14,34-46` 错误信息不含 `src`；`record/recorder.go:159-161` ffmpeg stdout/stderr 丢弃；`model/model.go:78-84` Event.Data 不含媒体 |
 | 小米凭据边界 | 通过 | `protocol/xiaomi.go:12-14,52-56` 账号由本地 go2rtc 配置，平台不存储不代理 |
 | 隐私铁律例外 | 已知残余 | 与 `qa/SAFETY_REVIEW.md:166-169` 一致，属用户知情确认项，非缺陷 |

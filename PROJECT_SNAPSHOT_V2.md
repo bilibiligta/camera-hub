@@ -10,8 +10,8 @@ V1 已在 HAOS 加载项跑通，但用户反馈产品形态问题，需重构�
 - 其余按清单做
 
 ## 源码权威位置（重要）
-- **后端 Go 权威源码**：`D:/Agent-data/workbuddy/HA/camera-hub/core/`（根目录 core/）
-- **前端权威源码**：`D:/Agent-data/workbuddy/HA/camera-hub/web/`（根目录 web/）
+- **后端 Go 权威源码**：`core/`（根目录 core/）
+- **前端权威源码**：`web/`（根目录 web/）
 - `camera_hub/core/` 与 `camera_hub/web/` 是构建上下文副本，**主理人最终同步**；成员只改权威目录，不碰 camera_hub/ 副本
 - 预编译二进制 `camera_hub/bin/` 由主理人在成员改完后端后重新交叉编译
 

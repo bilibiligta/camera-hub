@@ -1,4 +1,4 @@
-// Package protocol 定义四类摄像头协议适配器的统一接口与实现。
+// Package protocol 定义五类摄像头协议适配器的统一接口与实现。
 // 平台不自己实现 RTSP/RTP 协议栈：所有流统一由本地 go2rtc 通过 REST API 动态管理。
 package protocol
 
@@ -45,11 +45,26 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 	if httpClient == nil {
 		return nil, fmt.Errorf("协议适配器需要受出站白名单约束的 HTTP 客户端")
 	}
+	if err := cfg.NormalizeTalkProtocol(); err != nil {
+		return nil, err
+	}
+	if cfg.ONVIFLowPreview && cfg.Protocol != model.ProtocolONVIF {
+		return nil, fmt.Errorf("%w: 仅 ONVIF 设备可设置低清预览", model.ErrUnsupported)
+	}
 	switch cfg.Protocol {
+	case model.ProtocolXM:
+		if cfg.XMChannel < 0 || cfg.XMChannel > 255 {
+			return nil, fmt.Errorf("%w: XM 通道范围为 0–255", model.ErrUnsupported)
+		}
+		return NewXMAdapter(cfg, httpClient, go2rtc), nil
 	case model.ProtocolRTSP:
 		return NewRTSPAdapter(cfg, go2rtc), nil
 	case model.ProtocolONVIF:
-		return NewONVIFAdapter(cfg, httpClient, go2rtc), nil
+		a := NewONVIFAdapter(cfg, httpClient, go2rtc)
+		if transcode.Enabled && cfg.TranscodeH264 {
+			a.limiter = limiter
+		}
+		return a, nil
 	case model.ProtocolGB28181:
 		return NewGB28181Adapter(cfg, httpClient, go2rtc), nil
 	case model.ProtocolXiaomi:
@@ -62,12 +77,19 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 // newDevice 由配置构造统一设备模型。
 func newDevice(cfg model.DeviceConfig) *model.Device {
 	return &model.Device{
-		ID:           cfg.ID,
-		Name:         cfg.Name,
-		Protocol:     cfg.Protocol,
-		StreamURL:    cfg.StreamURL,
-		SubStreamURL: cfg.SubStreamURL,
-		Enabled:      cfg.Enabled,
-		Capabilities: cfg.Capabilities,
+		ID:       cfg.ID,
+		Name:     cfg.Name,
+		Protocol: cfg.Protocol,
+
+		Enabled:         cfg.Enabled,
+		Capabilities:    cfg.Capabilities,
+		TranscodeH264:   cfg.TranscodeH264,
+		ONVIFLowPreview: cfg.ONVIFLowPreview,
+		TalkProtocol:    cfg.TalkProtocol,
 	}
+}
+
+// TalkAudioWriter 只接收已经鉴权的 8 kHz G.711 A-law 单声道分帧。
+type TalkAudioWriter interface {
+	WriteTalkAudio(context.Context, []byte) error
 }

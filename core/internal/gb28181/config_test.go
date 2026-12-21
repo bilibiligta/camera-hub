@@ -35,6 +35,8 @@ func TestValidateConfigFailClosed(t *testing.T) {
 		{"平台编号位数错误", func(c *model.GB28181Config) { c.ServerID = "123" }, "20 位"},
 		{"平台编号含字母", func(c *model.GB28181Config) { c.ServerID = strings.Repeat("a", 20) }, "数字"},
 		{"非法传输", func(c *model.GB28181Config) { c.MediaTransport = "http" }, "media_transport"},
+		{"信令端口缺失", func(c *model.GB28181Config) { c.SIPListen = ":0" }, "sip_listen"},
+		{"无效信令地址", func(c *model.GB28181Config) { c.SIPListen = "invalid:5060" }, "sip_listen"},
 		{"非环回源", func(c *model.GB28181Config) { c.StreamSourceListen = "0.0.0.0:19850" }, "环回"},
 	}
 	for _, tc := range cases {
@@ -62,7 +64,7 @@ func TestParsePortRange(t *testing.T) {
 	if err != nil || lo != 40000 || hi != 40000 {
 		t.Fatalf("单端口解析错误: %d-%d %v", lo, hi, err)
 	}
-	for _, value := range []string{"", "abc-1", "1-abc", "0-10", "70000"} {
+	for _, value := range []string{"", "abc-1", "1-abc", "0-10", "70000", "30050-30000"} {
 		if _, _, err := parsePortRange(value); err == nil {
 			t.Fatalf("非法端口范围 %q 应报错", value)
 		}

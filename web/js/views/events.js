@@ -1,101 +1,147 @@
-/* 事件中心：事件流 + 每类事件开关 + 限流/免打扰状态 */
+/* 事件中心与本地分析共用同一份后端事件快照。更新列表时保留筛选和编辑状态。 */
 (function (global) {
   'use strict';
 
   var CH = global.CH = global.CH || {};
+  var u = CH.ui;
   var typeFilter = 'all';
+  var unsubscribe;
+
+  function localDetection(e) {
+    var detector = e.Data && e.Data.detector;
+    return (detector === 'local-motion' && e.Type === 'motion') ||
+      (detector === 'local-sound' && e.Type === 'sound');
+  }
+
+  function describe(e, type) {
+    var data = e.Data || {};
+    var parts = [];
+    if (localDetection(e)) {
+      parts.push(e.Type === 'motion' ? '本地灰度帧差' : '本地音量检测');
+      if (Number.isFinite(data.score) && data.score >= 0 && data.score <= 1) {
+        parts.push('检测得分 ' + Math.round(data.score * 100) + '%');
+      }
+    } else if (e.Type === 'baby_cry') {
+      parts.push('外部提醒，非安全保证，不可无人值守依赖');
+    } else {
+      if (e.Type === 'gb28181_alarm') {
+        if (data.channel_id) parts.push('通道 ' + data.channel_id);
+        if (data.priority) parts.push('优先级 ' + data.priority);
+        if (data.method) parts.push('告警方式 ' + data.method);
+      } else if (data.source === 'xm') {
+        parts.push('XM 设备上报');
+        if (Number.isInteger(data.channel) && data.channel >= 0) parts.push('通道 ' + data.channel);
+      }
+      var message = data.summary || data.message;
+      if (typeof message === 'string' && message) parts.push(message.slice(0, 240));
+      else if (!parts.length) parts.push(type.desc || '设备事件');
+    }
+    return parts.join(' · ');
+  }
+
+  function eventItem(e) {
+    var t = CH.store.eventType(e.Type) || {label: e.Type, icon: 'bell'};
+    var device = CH.store.state.devices.find(function (d) { return d.ID === e.DeviceID; });
+    var title = e.Type === 'baby_cry' ? '疑似哭声提醒' : t.label;
+    return '<div class="event-item' + (t.level === 'alert' ? ' is-alert' : '') + '">' +
+      '<span class="event-icon">' + CH.icon(t.icon) + '</span>' +
+      '<div class="event-main"><div class="event-title">' + u.esc(title) + ' · 请人工查看确认</div>' +
+      '<div class="event-desc">' + u.esc(device ? device.Name : e.DeviceID || '未关联设备') + ' · ' +
+      u.esc(describe(e, t)) + '</div></div>' +
+      '<time class="event-time">' + u.fmtDateTime(e.Timestamp) + '</time></div>';
+  }
+
+  CH.localDetection = localDetection;
+  CH.eventItem = eventItem;
+
+  function feed() {
+    var events = CH.store.state.events.filter(function (e) { return typeFilter === 'all' || e.Type === typeFilter; });
+    return events.length ? events.map(eventItem).join('') : u.emptyState('没有匹配的事件', '新事件会自动出现在这里', 'bell');
+  }
+
+  function refresh() {
+    var el = document.getElementById('events-feed');
+    if (el) el.innerHTML = feed();
+  }
 
   function render() {
     var s = CH.store.state;
-    var u = CH.ui;
     var isAdmin = CH.auth.isAdmin();
     var stopped = CH.safety.stopped();
-    var filtered = s.events.filter(function (e) { return typeFilter === 'all' || e.Type === typeFilter; });
-
-    var chips = '<button class="button button-sm" type="button" data-type="all" aria-pressed="' + (typeFilter === 'all') + '">全部</button>' +
-      CH.store.EVENT_TYPES.map(function (t) {
-        return '<button class="button button-sm" type="button" data-type="' + t.key + '" aria-pressed="' +
-          (typeFilter === t.key) + '">' + t.label + '</button>';
-      }).join('');
-
-    var feed = filtered.length ? filtered.map(function (e) {
-      var t = CH.store.eventType(e.Type) || { label: e.Type, icon: 'bell', level: 'normal' };
-      var device = s.devices.find(function (d) { return d.ID === e.DeviceID; });
-      return '<div class="event-item' + (t.level === 'alert' ? ' is-alert' : '') + '">' +
-        '<span class="event-icon">' + CH.icon(t.icon) + '</span>' +
-        '<div class="event-main">' +
-          '<div class="event-title">' + t.label + ' · 请人工查看确认</div>' +
-          '<div class="event-desc">' + u.esc(device ? device.Name : '占位设备') + ' · ' +
-            u.esc((e.Data && e.Data.summary) || t.desc) + '</div>' +
-        '</div>' +
-        '<time class="event-time">' + u.fmtDateTime(e.Timestamp) + '</time>' +
-      '</div>';
-    }).join('') : u.emptyState('没有匹配的事件', '换个类型筛选看看', 'bell');
-
-    var rules = CH.store.EVENT_TYPES.map(function (t) {
-      var rule = s.eventRules[t.key] || { enabled: true, notify: true };
-      return '<div class="event-rule">' +
-        '<span class="event-rule-name">' + CH.icon(t.icon) + t.label + '</span>' +
-        CH.ui.switchHTML('rule-' + t.key, '开启', rule.enabled && !stopped,
-          rule.notify ? '记录并推送提醒' : '仅记录，不推送', !isAdmin || stopped) +
-      '</div>';
+    var types = [{key: 'all', label: '全部'}].concat(CH.store.EVENT_TYPES);
+    var chips = types.map(function (t) {
+      return '<button class="button button-sm" type="button" data-type="' + t.key + '" aria-pressed="' +
+        (typeFilter === t.key) + '">' + t.label + '</button>';
     }).join('');
-
-    var settingsCard =
-      '<section class="card">' +
-        '<div class="card-head"><h2>事件类型开关</h2>' +
-          (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
-        '</div>' +
-        '<div class="card-pad" style="padding-top:8px"><div class="event-rule-list">' + rules + '</div></div>' +
-        '<div class="card-foot">' +
-          '通知冷却 ' + s.settings.notifyCooldownMin + ' 分钟 · ' +
-          (s.settings.nightDND ? '夜间免打扰 ' + s.settings.nightStart + '–' + s.settings.nightEnd : '夜间免打扰关闭') +
-        '</div>' +
-      '</section>';
-
-    var headActions = CH.ui.infoHint(
-      '事件仅作提醒，均需人工查看确认；不会自动驱动云台或对讲。' +
-      '算法事件<strong>不会</strong>自动转动云台、<strong>不会</strong>自动发起对讲或发声；如需操作请人工确认后手动进行。',
-      'warn', '事件安全说明') +
-      '<a class="button" href="#/baby">' + CH.icon('baby') + '婴儿监测说明</a>';
-    return u.pageHead('事件中心', '', headActions) +
-      '<div class="event-layout"><div>' +
-        '<div class="row" style="margin-bottom:12px">' + chips + '</div>' +
-        '<section class="card"><div class="event-feed">' + feed + '</div></section>' +
-      '</div><div>' +
-        '<div>' + CH.ui.infoHint(
-          '通知已合并限流；夜间免打扰期间事件仍记录在本地，可在事件中查看。', '', '通知说明') +
-          '<span class="small muted"> 通知说明</span></div>' +
-        '<div class="mt-4">' + settingsCard + '</div>' +
-      '</div></div>';
+    var rules = CH.store.EVENT_TYPES.map(function (t) {
+      var rule = s.eventRules[t.key] || { enabled: true };
+      return '<div class="event-rule"><span class="event-rule-name">' + CH.icon(t.icon) + t.label + '</span>' +
+        u.switchHTML('rule-' + t.key, '允许提醒', rule.enabled,
+          t.key === 'motion' || t.key === 'human' ? '同时允许联动录像' : '', !isAdmin || stopped || s.rulesUnavailable) +
+        '</div>';
+    }).join('');
+    var eventOnly = CH.auth.state.role === 'event';
+    var status = s.rulesUnavailable ? '提醒规则加载失败，请重新加载页面。'
+      : stopped ? '已停用，恢复安全默认后可修改规则。'
+      : s.settings.automationEnabled ? '自动化已开启。' : '自动化已关闭，开启后提醒规则生效。';
+    var settingsCard = eventOnly ? '<section class="card card-pad">当前账号仅可查看事件。</section>' :
+      '<section class="card"><div class="card-head"><h2>提醒规则</h2>' +
+        (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
+      '</div><div class="card-pad" style="padding-top:8px"><div class="event-rule-list">' + rules + '</div></div>' +
+      '<div class="card-foot">' + status + '关闭规则后仍可查看收到的事件。同一设备同类提醒间隔至少 30 秒。移动和人形联动录像还需启用本地录像及对应设备的录像策略。</div></section>';
+    var actions = u.infoHint('收到事件后请人工查看确认，平台不会自动转动云台或发起对讲。', 'warn', '事件安全说明') +
+      (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '本地分析</a>');
+    return u.pageHead('事件中心', '', actions) +
+      '<div class="event-layout"><div><div class="row" style="margin-bottom:12px">' + chips + '</div>' +
+      '<section class="card"><div class="event-feed" id="events-feed">' + feed() + '</div></section>' +
+      '</div><div>' + settingsCard + '</div></div>';
   }
 
   function mount() {
-    document.querySelectorAll('[data-type]').forEach(function (btn) {
+    unsubscribe = CH.store.subscribe('events', refresh);
+    var buttons = document.querySelectorAll('[data-type]');
+    buttons.forEach(function (btn) {
       btn.addEventListener('click', function () {
         typeFilter = btn.getAttribute('data-type');
-        CH.router.render();
+        buttons.forEach(function (item) { item.setAttribute('aria-pressed', String(btn === item)); });
+        refresh();
       });
     });
-    document.querySelectorAll('[id^="rule-"]').forEach(function (sw) {
-      sw.addEventListener('change', function () {
-        if (!CH.auth.requireAdmin('修改事件开关')) { sw.checked = !sw.checked; return; }
+    var switches = document.querySelectorAll('[id^="rule-"]');
+    switches.forEach(function (sw) {
+      sw.addEventListener('change', async function () {
         var key = sw.id.replace(/^rule-/, '');
-        var rules = Object.assign({}, CH.store.state.eventRules);
-        rules[key] = Object.assign({}, rules[key] || {}, { enabled: sw.checked });
-        CH.api.saveEventRules(rules).then(function (res) {
-          if (!res.ok) {
-            CH.ui.toast('事件规则保存失败：' + (res.error || '未知错误'), 'error');
-            CH.router.render();
-            return;
-          }
-          CH.store.set({ eventRules: rules }, 'events');
-          CH.ui.toast((res.demo ? '演示模式：' : '') + (sw.checked ? '事件已开启' : '事件已关闭'), sw.checked ? 'ok' : 'warn');
-          CH.router.render();
-        });
+        var current = CH.store.state.eventRules;
+        if (sw.disabled || CH.safety.stopped() || !CH.auth.requireAdmin('修改提醒规则')) {
+          sw.checked = !current[key] || current[key].enabled;
+          return;
+        }
+        var token = CH.api.getToken();
+        var rules = Object.assign({}, current);
+        rules[key] = { enabled: sw.checked };
+        // 后端接收整份规则。串行保存，避免两个并行请求互相覆盖。
+        switches.forEach(function (item) { item.disabled = true; });
+        try {
+          var res = await CH.api.saveEventRules(rules);
+          if (token !== CH.api.getToken()) return;
+          if (!res.ok) throw new Error();
+          CH.store.state.eventRules = rules;
+          u.toast((res.demo ? '演示模式下' : '') + (sw.checked ? '已开启提醒' : '已关闭提醒'), 'ok');
+        } catch (_) {
+          if (token !== CH.api.getToken()) return;
+          sw.checked = !current[key] || current[key].enabled;
+          u.toast('提醒规则保存失败，请检查连接和管理员权限', 'error');
+        } finally {
+          switches.forEach(function (item) { item.disabled = CH.safety.stopped() || !CH.auth.isAdmin(); });
+        }
       });
     });
   }
 
-  CH.router.register('events', { title: '事件中心', render: render, mount: mount });
+  function unmount() {
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
+  }
+
+  CH.router.register('events', { title: '事件中心', render: render, mount: mount, unmount: unmount });
 })(window);

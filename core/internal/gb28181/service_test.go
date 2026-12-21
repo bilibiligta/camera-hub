@@ -37,11 +37,9 @@ func (f *fakeRegistrar) StreamURL(name string) string {
 }
 
 // fakeSink 记录告警事件。国标告警绝不能调用控制器，这里没有任何控制器字段。
-type fakeSink struct {
-	events []model.Event
-}
+type fakeSink struct{ events chan model.Event }
 
-func (f *fakeSink) Emit(event model.Event) { f.events = append(f.events, event) }
+func (f *fakeSink) Emit(event model.Event) { f.events <- event }
 
 // TestServiceDisabledByDefault 验证未启用时 Start 不监听端口。
 func TestServiceDisabledByDefault(t *testing.T) {
@@ -116,7 +114,7 @@ func TestServiceSnapshots(t *testing.T) {
 
 // TestAlarmOnlyNotifies 验证国标告警只转成提醒事件，不触发任何执行器。
 func TestAlarmOnlyNotifies(t *testing.T) {
-	sink := &fakeSink{}
+	sink := &fakeSink{events: make(chan model.Event, 1)}
 	svc, err := NewService(validTestConfig(), newFakeRegistrar(), sink)
 	if err != nil {
 		t.Fatal(err)
@@ -127,15 +125,13 @@ func TestAlarmOnlyNotifies(t *testing.T) {
 		AlarmMethod: "2", AlarmDescription: "移动侦测", ReceivedAt: time.Now(),
 	}}
 	go svc.alarmLoop(ctx)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(sink.events) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	defer cancel()
+	var event model.Event
+	select {
+	case event = <-sink.events:
+	case <-time.After(2 * time.Second):
+		t.Fatal("未收到提醒事件")
 	}
-	cancel()
-	if len(sink.events) != 1 {
-		t.Fatalf("告警应转成一条提醒事件: %+v", sink.events)
-	}
-	event := sink.events[0]
 	if event.Type != model.EventGB28181Alarm || !event.Type.IsReminderOnly() {
 		t.Fatalf("告警类型必须是仅提醒: %+v", event)
 	}

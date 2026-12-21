@@ -31,9 +31,20 @@ Thumbs.db
 
 # --- 录像数据 ---
 record/
+!core/internal/record/
+!camera_hub/core/internal/record/
 recordings/
 *.mp4
 
 # --- Go 构建缓存（若有）---
 core/camera-hub
 core/*.test
+
+# 本地运行数据
+devices.json
+settings.json
+record_plans.json
+auth_users.json
+embed_tokens.json
+go2rtc.yaml
+*.recording.json

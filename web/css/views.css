@@ -369,3 +369,13 @@
 .player-audio-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; }
 .check-inline input { accent-color: var(--primary); }
+
+/* 国标目录和预览 */
+#gb-server-card { margin-block: 1rem; overflow-wrap: anywhere; }
+#gb-server-card [data-gb-channel], #gb-server-card [data-gb-add] { margin: .25rem .5rem .25rem 0; }
+#gb-dialog { width: min(92vw, 960px); color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+#gb-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+#gb-dialog .row { justify-content: flex-end; margin-bottom: .75rem; }
+#gb-dialog .player-stage { position: relative; width: 100%; aspect-ratio: 16/9; background: #101419; overflow: hidden; }
+#gb-dialog .player-video { width: 100%; height: 100%; object-fit: contain; }
+#ptz-gate { white-space: normal; }

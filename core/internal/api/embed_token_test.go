@@ -77,7 +77,7 @@ func TestEmbedTokenIPAllowlist(t *testing.T) {
 	}{
 		{"192.168.1.10", true},
 		{"192.168.1.11", false},
-		{"10.1.2.3", true},   // CIDR 命中
+		{"10.1.2.3", true},    // CIDR 命中
 		{"172.16.0.1", false}, // 不在任何网段
 		{"not-an-ip", false},  // 非法来源 fail closed
 		{"", false},
@@ -126,9 +126,9 @@ func TestEmbedTokenDeviceScope(t *testing.T) {
 		[]string{EmbedFeatureLive}, []string{"127.0.0.1"}, nil, 0)
 
 	for _, tc := range []struct {
-		token    string
-		device   string
-		want     bool
+		token  string
+		device string
+		want   bool
 	}{
 		{scoped, "cam-1", true},
 		{scoped, "cam-2", true},

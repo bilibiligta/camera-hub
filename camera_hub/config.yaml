@@ -2,9 +2,9 @@
 # 不含任何真实账号/令牌/密码；凭据由用户在加载项配置页填写。
 
 name: "Camera Hub"
-version: "1.1.6"
+version: "1.2.0"
 slug: "camera_hub"
-description: "多协议摄像头统一接入平台（GB28181 / RTSP / ONVIF / 小米）"
+description: "多协议摄像头统一接入平台（GB28181 / RTSP / ONVIF / 小米 / XM）"
 url: "https://github.com/bilibiligta/camera-hub"
 documentation: "https://github.com/bilibiligta/camera-hub/blob/main/camera_hub/DOCS.md"
 
@@ -24,8 +24,8 @@ host_network: true
 # 默认 Web UI 端口 8020；如需自定义，改下方 options.http_port 并同步改这里的 8020
 ports:
   "8020/tcp": 8020
-  "1984/tcp": 1984
-  "8554/tcp": 8554
+  "8555/tcp": 8555
+  "8555/udp": 8555
   # GB28181 SIP 注册端口（UDP/TCP）；设备填写本服务器信息时使用
   "5060/tcp": 5060
   "5060/udp": 5060
@@ -70,10 +70,10 @@ schema:
   mqtt_host: "str"
   mqtt_port: "int"
   mqtt_user: "str"
-  mqtt_password: "str"
+  mqtt_password: "password"
   topic_prefix: "str"
   xiaomi_account: "str"
-  xiaomi_password: "str"
+  xiaomi_password: "password"
   http_port: "int(1,65535)"
   go2rtc_enabled: "bool"
   record_path: "str"
@@ -82,7 +82,7 @@ schema:
   gb28181_enabled: "bool"
   gb28181_server_id: "str"
   gb28181_realm: "str"
-  gb28181_password: "str"
+  gb28181_password: "password"
   gb28181_media_transport: "list(udp|tcp-passive|tcp-active)"
   gb28181_port_range: "str"
   gb28181_strict_auth: "bool"

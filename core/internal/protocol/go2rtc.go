@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,8 +14,9 @@ import (
 // 平台不实现 RTSP/RTP 栈，只负责把协议适配器给出的源地址注册进 go2rtc。
 // 注意：错误信息中不得携带 src（可能含账号），避免凭据进入日志。
 type Go2RTCClient struct {
-	BaseURL string
-	HTTP    *http.Client
+	BaseURL    string
+	HTTP       *http.Client
+	MemoryOnly bool
 }
 
 // EnsureStream 注册或更新一条流（幂等）。
@@ -38,6 +40,17 @@ func (c *Go2RTCClient) EnsureStream(ctx context.Context, name, source string) er
 	query.Set("src", source)
 	endpoint := strings.TrimRight(c.BaseURL, "/") + "/api/streams?" + query.Encode()
 
+	// HAOS 随附的 go2rtc 使用 PATCH 仅在内存注册，PUT 会把源和凭据写回配置。
+	if c.MemoryOnly {
+		status, err := c.doRegister(ctx, http.MethodPatch, endpoint)
+		if err != nil {
+			return err
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("go2rtc 内存注册失败（状态码 %d）", status)
+		}
+		return nil
+	}
 	// 优先 PUT（当前部署的 PTZ fork 与新版官方 go2rtc 的要求）。
 	status, err := c.doRegister(ctx, http.MethodPut, endpoint)
 	// PUT 被服务端明确拒绝（方法不支持/路径不存在）→ 回退旧版 POST 注册。
@@ -65,11 +78,11 @@ func (c *Go2RTCClient) EnsureStream(ctx context.Context, name, source string) er
 func (c *Go2RTCClient) doRegister(ctx context.Context, method, endpoint string) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
-		return 0, fmt.Errorf("构造 go2rtc 注册请求失败: %w", err)
+		return 0, fmt.Errorf("go2rtc 注册地址无效")
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("无法连接本地媒体服务")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -111,4 +124,16 @@ func (c *Go2RTCClient) StreamURL(name string) string {
 		return ""
 	}
 	return strings.TrimRight(c.BaseURL, "/") + "/webrtc/" + url.PathEscape(name)
+}
+
+// RelayURL 供本地 FFmpeg 取流，进程参数不含摄像机源地址或凭据。
+func (c *Go2RTCClient) RelayURL(name string) (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("未配置媒体服务")
+	}
+	relay, err := url.Parse(c.BaseURL)
+	if err != nil || relay.Hostname() == "" {
+		return "", fmt.Errorf("无效的 go2rtc 地址")
+	}
+	return (&url.URL{Scheme: "rtsp", Host: net.JoinHostPort(relay.Hostname(), "8554"), Path: "/" + name}).String(), nil
 }

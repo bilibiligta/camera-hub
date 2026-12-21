@@ -3,6 +3,7 @@
   'use strict';
 
   var EVENT_TYPES = [
+    { key: 'gb28181_alarm', label: '国标告警', icon: 'bell', level: 'alert', desc: '国标设备上报告警' },
     { key: 'motion', label: '移动侦测', icon: 'motion', level: 'normal', desc: '画面出现移动变化' },
     { key: 'human', label: '人形识别', icon: 'human', level: 'alert', desc: '识别到人形轮廓' },
     { key: 'sound', label: '声音检测', icon: 'sound', level: 'normal', desc: '检测到异常音量' },
@@ -16,7 +17,7 @@
     PTZ: '云台', Audio: '声音', Talk: '对讲', Record: '录像', Events: '事件'
   };
   var PROTOCOL_LABELS = {
-    gb28181: 'GB28181', rtsp: 'RTSP', onvif: 'ONVIF', xiaomi: '小米'
+    gb28181: 'GB28181', rtsp: 'RTSP', onvif: 'ONVIF', xiaomi: '小米', xm: 'XM / iCSee'
   };
 
   function mockDevices() {
@@ -93,12 +94,12 @@
       ptzEnabled: false,
       talkEnabled: false,
       recordEnabled: false,
-      algorithmEnabled: true,
+      algorithmEnabled: false,
       automationEnabled: false,
       safetyStopped: false,
       // 执行器限值
       ptzMaxDurationMs: 800,
-      ptzCooldownMs: 500,
+      ptzCooldownMs: 1000,
       talkVolume: 35,
       talkMaxDay: 70,
       talkMaxNight: 40,
@@ -113,7 +114,7 @@
       storageQuotaGB: 256,
       retentionDays: 14,
       // 算法配置：动作恒为 notify，绝不驱动执行器
-      algorithmModel: 'baby-cry-basic',
+      algorithmModel: 'local-motion',
       algorithmConfidence: 0.7,
       algorithmAction: 'notify',
       // 录像存储路径：默认本地路径，部署层挂载 NAS 后可在设置页修改

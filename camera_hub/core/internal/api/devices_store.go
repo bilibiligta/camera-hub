@@ -11,9 +11,41 @@ import (
 	"camera-hub/internal/model"
 )
 
+// 编辑时省略字段保留原值，明确提交空字符串才恢复默认回传协议。
+type talkProtocolField struct {
+	value   string
+	present bool
+}
+
+func (f *talkProtocolField) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil || value == nil {
+		return fmt.Errorf("%w: talk_protocol 必须为字符串", model.ErrUnsupported)
+	}
+	f.value, f.present = *value, true
+	return nil
+}
+
+// 省略和 false 含义不同，不接受 null 或字符串等会导致误关的值。
+type lowPreviewField struct {
+	value, present bool
+}
+
+func (f *lowPreviewField) UnmarshalJSON(data []byte) error {
+	var value *bool
+	if err := json.Unmarshal(data, &value); err != nil || value == nil {
+		return fmt.Errorf("%w: onvif_low_preview 必须为布尔值", model.ErrUnsupported)
+	}
+	f.value, f.present = *value, true
+	return nil
+}
+
 // devicePayload 是设备 CRUD 的对外 DTO（snake_case 字段）。
 // 凭据字段留空表示保持原值；对外 API 绝不回显明文密码。
 type devicePayload struct {
+	TalkProtocol        talkProtocolField  `json:"talk_protocol"`
+	XMEndpoint          string             `json:"xm_endpoint,omitempty"`
+	XMChannel           *int               `json:"xm_channel,omitempty"`
 	ID                  string             `json:"id,omitempty"`
 	Name                string             `json:"name"`
 	Protocol            model.Protocol     `json:"protocol"`
@@ -23,6 +55,7 @@ type devicePayload struct {
 	RTSPURL             string             `json:"rtsp_url,omitempty"`
 	ONVIFEndpoint       string             `json:"onvif_endpoint,omitempty"`
 	ONVIFProfile        string             `json:"onvif_profile,omitempty"`
+	ONVIFLowPreview     lowPreviewField    `json:"onvif_low_preview"`
 	Username            string             `json:"username,omitempty"`
 	Password            string             `json:"password,omitempty"`
 	GB28181Channel      string             `json:"gb28181_channel,omitempty"`
@@ -39,20 +72,30 @@ type devicePayload struct {
 }
 
 // toConfig 把 DTO 转为设备配置。缺省的录像策略使用安全兜底值。
-func (p devicePayload) toConfig() model.DeviceConfig {
+func (p devicePayload) toConfig(create bool) model.DeviceConfig {
 	retention := p.RetentionDays
-	if retention <= 0 {
+	if create && retention <= 0 {
 		retention = 7
 	}
 	maxBytes := p.MaxBytesMB
-	if maxBytes <= 0 {
+	if create && maxBytes <= 0 {
 		maxBytes = 10240 // 10GB 默认配额
 	}
 	playPath := p.MediaServerPlayPath
-	if playPath == "" {
+	if create && playPath == "" {
 		playPath = "/api/play"
 	}
+	channel := -1
+	if p.XMChannel != nil {
+		channel = *p.XMChannel
+	}
+	talk := p.TalkProtocol.value
+	if p.TalkProtocol.present && talk == "" && (p.Protocol == model.ProtocolRTSP || p.Protocol == model.ProtocolONVIF) {
+		talk = model.TalkProtocolRTSP
+	}
 	return model.DeviceConfig{
+		TalkProtocol: talk,
+		XMEndpoint:   p.XMEndpoint, XMChannel: channel,
 		ID:                  strings.TrimSpace(p.ID),
 		Name:                strings.TrimSpace(p.Name),
 		Protocol:            p.Protocol,
@@ -62,6 +105,7 @@ func (p devicePayload) toConfig() model.DeviceConfig {
 		RTSPURL:             p.RTSPURL,
 		ONVIFEndpoint:       p.ONVIFEndpoint,
 		ONVIFProfile:        p.ONVIFProfile,
+		ONVIFLowPreview:     p.ONVIFLowPreview.value,
 		Username:            p.Username,
 		Password:            p.Password,
 		GB28181Channel:      p.GB28181Channel,

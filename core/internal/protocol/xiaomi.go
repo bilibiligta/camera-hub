@@ -2,130 +2,177 @@ package protocol
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"camera-hub/internal/model"
 )
 
-// XiaomiAdapter 通过 go2rtc 内置的 xiaomi:// 源接入小米摄像头（MISS / cs2 会话）。
-// 隐私边界：账号由用户在本地 go2rtc 配置中填入，平台不存储、不代理、不外传任何小米云凭据；
-// 设备与厂商云之间的通信属设备固有行为，平台不主动发起任何云端访问（见 SEC-PRIV-02）。
+// XiaomiAdapter 保留原始小米会话，供云台、音频回传与录像共享。
+// 登录令牌由本机 go2rtc 管理，部分设备需要 go2rtc 访问小米云才能建立连接。
 type XiaomiAdapter struct {
-	device       *model.Device
-	deviceID     string
-	modelID      string
-	go2rtc       *Go2RTCClient
-	transcode    bool
-	targetCodec  string
-	limiter      *TranscodeLimiter
-	mu           sync.Mutex
-	reservedSlot bool
+	relayTalk   *RelayTalk
+	device      *model.Device
+	deviceID    string
+	modelID     string
+	go2rtc      *Go2RTCClient
+	transcode   bool
+	targetCodec string
+	limiter     *TranscodeLimiter
+	mu          sync.Mutex
+	preview     string
+	closed      bool
 }
 
-// NewXiaomiAdapter 构造小米适配器。
-// 小米原生 H.265 需转 H.264；转码额度由 TranscodeLimiter 统一限制。
 func NewXiaomiAdapter(cfg model.DeviceConfig, go2rtc *Go2RTCClient, transcodeEnabled bool, targetCodec string, limiter *TranscodeLimiter) *XiaomiAdapter {
-	if targetCodec == "" {
-		targetCodec = "H264"
-	}
+	relay := NewRelayTalk(go2rtc, cfg.ID)
+	relay.xiaomi = true
 	return &XiaomiAdapter{
+		relayTalk:   relay,
 		device:      newDevice(cfg),
 		deviceID:    cfg.XiaomiDeviceID,
 		modelID:     cfg.XiaomiModel,
 		go2rtc:      go2rtc,
 		transcode:   transcodeEnabled && cfg.TranscodeH264,
-		targetCodec: targetCodec,
+		targetCodec: strings.ToLower(strings.TrimSpace(targetCodec)),
 		limiter:     limiter,
 	}
 }
 
-// Device 返回统一设备模型。
 func (a *XiaomiAdapter) Device() *model.Device { return a.device }
 
-// SourceURL 不支持：xiaomi:// 源只能由 go2rtc 消费，ffmpeg 无法直接读取。
-// 如需本地录像，请由 go2rtc 侧录制或配置其 RTSP 输出后再接入。
-func (a *XiaomiAdapter) SourceURL(ctx context.Context) (string, error) {
-	return "", model.ErrUnsupported
-}
+// 仅允许内部设备名作为 FFmpeg 的输入，不能从配置中拼接任意参数。
+var streamIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$`)
 
-// StreamURL 注册 xiaomi:// 源到 go2rtc。账号/令牌由 go2rtc 侧本地配置，不经过本平台。
-// XiaomiDeviceID 兼容两种写法：
-//  1. 裸设备标识（如 "123456"）→ 自动补 xiaomi:// 前缀与 model 参数；
-//  2. 完整源地址（如 "xiaomi://userID:region@ip?did=xxx&model=yyy"）→ 直接复用，
-//     由登录向导从 go2rtc 设备列表回填，避免重复拼接 scheme 导致拉流失败。
-func (a *XiaomiAdapter) StreamURL(ctx context.Context) (string, error) {
+func (a *XiaomiAdapter) registerSource(ctx context.Context) error {
+	if a.closed {
+		return model.ErrDisabled
+	}
+	if !streamIDPattern.MatchString(a.device.ID) {
+		return errors.New("小米设备标识无效")
+	}
 	raw := strings.TrimSpace(a.deviceID)
 	if raw == "" {
-		return "", fmt.Errorf("小米设备标识未配置")
+		return errors.New("小米设备地址未配置")
 	}
-
-	a.mu.Lock()
-	if a.transcode && !a.reservedSlot && a.limiter.TryAcquire() {
-		a.reservedSlot = true
-		// 额度用尽时不转码，回退为设备原生编码，避免 CPU 过载。
+	// 保留旧配置中的裸标识，也接受登录向导返回的完整 xiaomi:// 地址。
+	if !strings.Contains(raw, "://") {
+		raw = "xiaomi://" + raw
 	}
-	transcode := a.reservedSlot
-	a.mu.Unlock()
-
-	// 完整 URL 与裸标识统一走 URL 解析，合并参数而非二次拼接。
-	source := raw
-	if !strings.HasPrefix(source, "xiaomi://") {
-		source = "xiaomi://" + source
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "xiaomi" || parsed.Hostname() == "" || parsed.Fragment != "" {
+		return errors.New("小米设备地址无效")
 	}
-	parsed, err := url.Parse(source)
+	query, err := url.ParseQuery(parsed.RawQuery)
 	if err != nil {
-		return "", fmt.Errorf("小米设备地址非法: %w", err)
+		return errors.New("小米设备参数无效")
 	}
-	query := parsed.Query()
-	if strings.TrimSpace(a.modelID) != "" && query.Get("model") == "" {
-		query.Set("model", a.modelID)
+	if modelID := strings.TrimSpace(a.modelID); modelID != "" && query.Get("model") == "" {
+		query.Set("model", modelID)
 	}
-	if transcode && query.Get("transcode") == "" {
-		query.Set("transcode", a.targetCodec)
-	}
+	// xiaomi:// 没有 transcode 参数。清除旧版伪参数，转码由独立的 FFmpeg 源完成。
+	query.Del("transcode")
 	parsed.RawQuery = query.Encode()
-	source = parsed.String()
-
-	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, source); err != nil {
-		return "", err
-	}
-	a.device.StreamURL = a.go2rtc.StreamURL(a.device.ID)
-	return a.device.StreamURL, nil
-}
-
-// PTZ 限制：当前 go2rtc 的 cs2 会话未暴露通用的小米云台控制 API。
-// 首版不提供平台侧小米云台；如需云台请使用设备厂商本地客户端。
-// 未来若 go2rtc 增加 cs2 PTZ 能力，可在此处实现，但仍须经 control 层人工会话校验。
-func (a *XiaomiAdapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
-	return model.ErrUnsupported
-}
-
-// Close 归还转码额度并复位标记。设备删除/重建时必须调用，否则额度只增不减。
-func (a *XiaomiAdapter) Close() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.reservedSlot {
-		a.limiter.Release()
-		a.reservedSlot = false
+	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, parsed.String()); err != nil {
+		return err
 	}
 	return nil
 }
 
-// Audio 不支持：小米音频由设备自身/go2rtc 源配置决定。
-func (a *XiaomiAdapter) Audio(ctx context.Context, on bool) error {
-	return model.ErrUnsupported
+// SourceURL 录像使用原码流，避免重复转码，也不把小米地址放入进程参数。
+func (a *XiaomiAdapter) SourceURL(ctx context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return "", model.ErrDisabled
+	}
+	if err := a.registerSource(ctx); err != nil {
+		return "", err
+	}
+	return a.go2rtc.RelayURL(a.device.ID)
 }
 
-// Talk 限制：小米对讲依赖 cs2 会话能力；当前版本不提供稳定的通用 push-to-talk API。
-// 推荐路径：使用 go2rtc WebRTC backchannel（若部署版本支持），且默认关闭、需人工实时发起。
+// RawStreamURL 在启动预注册或本地检测时只登记原始流，不占用预览额度。
+func (a *XiaomiAdapter) RawStreamURL(ctx context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.registerSource(ctx); err != nil {
+		return "", err
+	}
+	return a.go2rtc.StreamURL(a.device.ID), nil
+}
+
+// StreamURL 使用独立的预览流。go2rtc 的内存注册 PATCH 每次只能接收一个源。
+// 原设备名始终关联 xiaomi://，以便复用同一条支持 Motor 和对讲的连接。
+func (a *XiaomiAdapter) StreamURL(ctx context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.transcode && a.targetCodec != "" && a.targetCodec != "h264" {
+		return "", errors.New("小米预览转码仅支持 H.264")
+	}
+	if err := a.registerSource(ctx); err != nil {
+		return "", err
+	}
+	if !a.transcode {
+		return a.go2rtc.StreamURL(a.device.ID), nil
+	}
+	name, err := a.limiter.Preview(ctx, a.go2rtc, a.device.ID)
+	if err != nil {
+		return "", err
+	}
+	if name != a.device.ID {
+		a.preview = name
+	} else {
+		a.preview = ""
+	}
+	return a.go2rtc.StreamURL(name), nil
+}
+
+// PreviewStreamName 仅返回后端已注册的名称，不接受浏览器提供的源地址。
+func (a *XiaomiAdapter) PreviewStreamName() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.preview != "" {
+		return a.preview
+	}
+	return a.device.ID
+}
+
+// 小米步进命令通过 API 层的 XiaomiPTZProxy 和 go2rtc motor 接口发送。
+func (a *XiaomiAdapter) PTZ(context.Context, model.PTZCommand) error { return model.ErrUnsupported }
+
+func (a *XiaomiAdapter) Close() error {
+	_ = a.relayTalk.Talk(context.Background(), false)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	if a.preview == "" {
+		return nil
+	}
+	name := a.preview
+	a.preview = ""
+	a.limiter.DropPreview(a.device.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return a.go2rtc.DeleteStream(ctx, name)
+}
+
+// 预览静音由播放器实现，不修改摄像机音频配置。
+func (a *XiaomiAdapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
+
 func (a *XiaomiAdapter) Talk(ctx context.Context, on bool) error {
-	return model.ErrUnsupported
+	return a.relayTalk.Talk(ctx, on)
 }
 
-// Events 不支持：小米事件走厂商云，平台侧不订阅、不外传。
-func (a *XiaomiAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
+func (a *XiaomiAdapter) WriteTalkAudio(ctx context.Context, audio []byte) error {
+	return a.relayTalk.WriteTalkAudio(ctx, audio)
+}
+
+// 不订阅厂商云端告警。
+func (a *XiaomiAdapter) Events(context.Context) (<-chan model.Event, error) {
 	return nil, model.ErrUnsupported
 }

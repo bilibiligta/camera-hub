@@ -9,93 +9,174 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mickeyzzc/gb28181-go/nalutil"
 )
 
-// streamNamePattern 限制流名称只允许国标编号、字母数字、下划线与连字符。
-// 这是路径穿越防护：流名直接出现在本地 HTTP 源路径里。
+// 通道名用于环回 HTTP 路径，不允许路径分隔符。
 var streamNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// h264Broadcaster 为一个通道 fan-out H.264 Annex-B 字节流。
-// 慢消费者采用"丢弃最旧帧"策略，保证实时性优先，且不阻塞 RTP 接收路径。
-type h264Broadcaster struct {
-	mu          sync.Mutex
-	subscribers map[chan []byte]struct{}
-	keyframe    []byte // 最近一个 IDR 访问单元（含 SPS/PPS），供新订阅者立即起播
+// 短暂断线、切换预览或录像换段时复用同一会话，给 go2rtc 留出连接源的时间。
+const mediaIdleGrace = 20 * time.Second
+
+type broadcaster struct {
+	mu                   sync.Mutex
+	closed               bool
+	subscribers          map[chan mediaFrame]struct{}
+	idleSince            time.Time
+	videoType, audioType byte
+	audioReady           chan struct{}
+	keyframe             mediaFrame
+	params               [][]byte
 }
 
-// newH264Broadcaster 构造空广播器。
-func newH264Broadcaster() *h264Broadcaster {
-	return &h264Broadcaster{subscribers: make(map[chan []byte]struct{})}
+func newBroadcaster() *broadcaster {
+	return &broadcaster{
+		subscribers: make(map[chan mediaFrame]struct{}),
+		idleSince:   time.Now(),
+		audioReady:  make(chan struct{}),
+	}
 }
 
-// publish 把一个访问单元广播给所有订阅者。
-func (b *h264Broadcaster) publish(data []byte, isIDR bool) {
-	if len(data) == 0 {
+// 点流请求先于 HTTP 读者到达。只有显式请求和读者变动可以重置空闲计时，
+// 摄像机持续送来的 RTP 以及状态轮询都不代表下游仍需要媒体。
+func (b *broadcaster) requested() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.subscribers) == 0 {
+		b.idleSince = time.Now()
+	}
+}
+
+// 与 subscribe 用同一把锁查读者并关闭入口，防止清理检查与新订阅交错。
+func (b *broadcaster) retireIfIdle(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || len(b.subscribers) != 0 || now.Sub(b.idleSince) < mediaIdleGrace {
+		return false
+	}
+	b.closed = true
+	return true
+}
+
+func (b *broadcaster) video(au [][]byte, pts int64, key, hevc bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || len(au) == 0 {
+		return
+	}
+	kind := byte(tsAVC)
+	if hevc {
+		kind = tsHEVC
+	}
+	if b.videoType != kind {
+		b.videoType = kind
+		b.params = nil
+		b.keyframe = mediaFrame{}
+	}
+	// 某些摄像头只在开流时发一次 SPS/PPS，后来的观看者也必须能解码。
+	if nalutil.HasCompleteParamSets(au, hevc) {
+		var vps, sps, pps []byte
+		if hevc {
+			vps, sps, pps = nalutil.ExtractParamSetsH265(au)
+		} else {
+			sps, pps = nalutil.ExtractParamSetsH264(au)
+		}
+		b.params = [][]byte{append([]byte(nil), vps...), append([]byte(nil), sps...), append([]byte(nil), pps...)}
+	} else if key && len(b.params) > 0 {
+		au = append(b.params, au...)
+	}
+	if !key && len(b.subscribers) == 0 {
+		return
+	}
+	f := mediaFrame{data: annexB(au), pts: pts, key: key}
+	if key {
+		b.keyframe = f
+	}
+	b.publishLocked(f)
+}
+
+func (b *broadcaster) audio(codec string, data, config []byte, pts int64, _ int) {
+	kind, payload := audioPayload(codec, data, config)
+	if kind == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if isIDR {
-		b.keyframe = append([]byte(nil), data...)
+	if b.closed {
+		return
 	}
+	if b.audioType == 0 {
+		close(b.audioReady)
+	}
+	b.audioType = kind
+	b.publishLocked(mediaFrame{data: payload, pts: pts, audio: true})
+}
+
+// 网络慢时丢最旧的帧，RTP 回调不能等待 HTTP 客户端。
+func (b *broadcaster) publishLocked(f mediaFrame) {
 	for ch := range b.subscribers {
-		// 队列满时丢弃最旧帧，再尝试投递最新帧。
 		select {
-		case ch <- data:
+		case ch <- f:
 		default:
 			select {
 			case <-ch:
 			default:
 			}
-			select {
-			case ch <- data:
-			default:
-			}
+			ch <- f // 锁内只有当前生产者可写。
 		}
 	}
 }
 
-// subscribe 返回新订阅通道与取消函数。
-func (b *h264Broadcaster) subscribe() (<-chan []byte, func()) {
-	ch := make(chan []byte, 32)
-	var once sync.Once
-	cancel := func() {
-		once.Do(func() {
-			b.mu.Lock()
-			delete(b.subscribers, ch)
-			b.mu.Unlock()
-			close(ch)
-		})
-	}
+func (b *broadcaster) subscribe() (<-chan mediaFrame, func()) {
 	b.mu.Lock()
-	if len(b.keyframe) > 0 {
+	if b.closed {
+		b.mu.Unlock()
+		return nil, nil
+	}
+	ch := make(chan mediaFrame, 64)
+	if b.keyframe.key {
 		ch <- b.keyframe
 	}
 	b.subscribers[ch] = struct{}{}
 	b.mu.Unlock()
-	return ch, cancel
+	return ch, func() {
+		b.mu.Lock()
+		if _, ok := b.subscribers[ch]; ok {
+			delete(b.subscribers, ch)
+			close(ch)
+			if len(b.subscribers) == 0 {
+				b.idleSince = time.Now()
+			}
+		}
+		b.mu.Unlock()
+	}
 }
 
-// h264Source 在环回口提供未经鉴权的 H.264 Annex-B HTTP 源，
-// 由 go2rtc 的 http 源（format.Open 通过 Annex-B 起始码自动识别）消费。
-// 安全约束：只监听环回地址，禁止把裸视频流暴露到局域网。
-type h264Source struct {
-	listen string
-
-	mu      sync.Mutex
-	server  *http.Server
-	addr    string // 实际监听地址（端口为 0 时由系统分配）
-	streams map[string]*h264Broadcaster
-	lastErr string
+func (b *broadcaster) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	for ch := range b.subscribers {
+		delete(b.subscribers, ch)
+		close(ch)
+	}
 }
 
-// newH264Source 构造本地 H264 源。
-func newH264Source(listen string) *h264Source {
-	return &h264Source{listen: listen, streams: make(map[string]*h264Broadcaster)}
+type mediaSource struct {
+	listen    string
+	mu        sync.Mutex
+	server    *http.Server
+	serveDone chan struct{}
+	addr      string
+	streams   map[string]*broadcaster
 }
 
-// start 绑定并启动 HTTP 源服务。
-func (s *h264Source) start() error {
+func newMediaSource(listen string) *mediaSource {
+	return &mediaSource{listen: listen, streams: make(map[string]*broadcaster)}
+}
+
+func (s *mediaSource) start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.server != nil {
@@ -103,115 +184,79 @@ func (s *h264Source) start() error {
 	}
 	listener, err := net.Listen("tcp", s.listen)
 	if err != nil {
-		return fmt.Errorf("启动国标本地视频源失败: %w", err)
+		return fmt.Errorf("启动国标本地视频源失败，请检查环回地址和端口占用")
+	}
+	if !listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = listener.Close()
+		return fmt.Errorf("国标本地媒体源只允许环回地址")
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/gb28181/stream/", s.handleStream)
+	mux.HandleFunc("GET /gb28181/stream/", s.handleStream)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	s.server = server
 	s.addr = listener.Addr().String()
+	done := make(chan struct{})
+	s.serveDone = done
 	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			s.mu.Lock()
-			s.lastErr = err.Error()
-			s.mu.Unlock()
-		}
+		defer close(done)
+		_ = server.Serve(listener)
 	}()
 	return nil
 }
 
-// close 停止本地视频源服务并清空订阅者。
-func (s *h264Source) close() error {
+func (s *mediaSource) close() error {
 	s.mu.Lock()
-	server := s.server
-	s.server = nil
-	broadcasters := make([]*h264Broadcaster, 0, len(s.streams))
-	for _, b := range s.streams {
-		broadcasters = append(broadcasters, b)
+	server, done := s.server, s.serveDone
+	s.server, s.serveDone = nil, nil
+	for name, b := range s.streams {
+		delete(s.streams, name)
+		b.close()
 	}
-	s.streams = make(map[string]*h264Broadcaster)
 	s.mu.Unlock()
-	for _, b := range broadcasters {
-		b.mu.Lock()
-		for ch := range b.subscribers {
-			delete(b.subscribers, ch)
-			close(ch)
-		}
-		b.mu.Unlock()
-	}
 	if server == nil {
 		return nil
 	}
+	// 端口冲突可能在 Serve() 注册监听器前触发回滚。此时 Shutdown
+	// 会立即返回，仍需等 Serve 退出并关闭监听器才可重试。
+	defer func() { <-done }()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return server.Shutdown(ctx)
-}
-
-// ensure 为通道创建广播器（幂等）。
-func (s *h264Source) ensure(name string) {
-	s.mu.Lock()
-	if _, ok := s.streams[name]; !ok {
-		s.streams[name] = newH264Broadcaster()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+		return err
 	}
-	s.mu.Unlock()
+	return nil
 }
 
-// subscribe 订阅指定通道的 Annex-B 帧，返回通道与取消函数。
-func (s *h264Source) subscribe(name string) (<-chan []byte, func()) {
+func (s *mediaSource) ensure(name string) *broadcaster {
 	s.mu.Lock()
-	b := s.streams[name]
-	s.mu.Unlock()
-	if b == nil {
-		noop := make(chan []byte)
-		close(noop)
-		return noop, func() {}
+	defer s.mu.Unlock()
+	if s.streams[name] == nil {
+		s.streams[name] = newBroadcaster()
 	}
-	return b.subscribe()
+	return s.streams[name]
 }
 
-// remove 删除通道广播器，断开所有订阅者。
-func (s *h264Source) remove(name string) {
+func (s *mediaSource) remove(name string) {
 	s.mu.Lock()
 	b := s.streams[name]
 	delete(s.streams, name)
 	s.mu.Unlock()
 	if b != nil {
-		b.mu.Lock()
-		for ch := range b.subscribers {
-			delete(b.subscribers, ch)
-			close(ch)
-		}
-		b.mu.Unlock()
+		b.close()
 	}
 }
 
-// publish 向指定通道写入一个访问单元。
-func (s *h264Source) publish(name string, au [][]byte, isIDR bool) {
+func (s *mediaSource) url(name string) string {
 	s.mu.Lock()
-	b := s.streams[name]
-	s.mu.Unlock()
-	if b != nil {
-		b.publish(annexB(au), isIDR)
-	}
+	defer s.mu.Unlock()
+	return "http://" + s.addr + "/gb28181/stream/" + name + ".ts"
 }
 
-// url 返回该通道的本地源地址（不含任何凭据）。
-func (s *h264Source) url(name string) string {
-	host := s.addr
-	if host == "" {
-		host = s.listen
-	}
-	if strings.HasPrefix(host, ":") {
-		host = "127.0.0.1" + host
-	}
-	return "http://" + host + "/gb28181/stream/" + name + ".h264"
-}
-
-// handleStream 提供一个长连接的 H.264 Annex-B 字节流。
-func (s *h264Source) handleStream(w http.ResponseWriter, r *http.Request) {
+func (s *mediaSource) handleStream(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/gb28181/stream/")
-	name := strings.TrimSuffix(rest, ".h264")
-	if !streamNamePattern.MatchString(name) {
+	name, ok := strings.CutSuffix(rest, ".ts")
+	if !ok || !streamNamePattern.MatchString(name) {
 		http.NotFound(w, r)
 		return
 	}
@@ -223,34 +268,65 @@ func (s *h264Source) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	frames, cancel := b.subscribe()
+	if frames == nil {
+		http.NotFound(w, r)
+		return
+	}
 	defer cancel()
 
-	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	rc := http.NewResponseController(w)
+	if rc.Flush() != nil {
+		return
 	}
+	var mux tsMux
+	idle := time.NewTimer(12 * time.Second)
+	defer idle.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case frame, alive := <-frames:
+		case <-idle.C:
+			return
+		case f, alive := <-frames:
 			if !alive {
 				return
 			}
-			if _, err := w.Write(frame); err != nil {
+			if mux.videoType == 0 {
+				if !f.key {
+					continue
+				}
+				// PS 的首帧视频通常先于同一包中的音频回调，等短暂探测期再写第一张 PMT。
+				select {
+				case <-r.Context().Done():
+					return
+				case <-b.audioReady:
+				case <-time.After(350 * time.Millisecond):
+				}
+				b.mu.Lock()
+				mux.videoType, mux.audioType = b.videoType, b.audioType
+				b.mu.Unlock()
+			}
+			if f.audio && mux.audioType == 0 {
+				continue
+			}
+			if !f.audio {
+				idle.Reset(12 * time.Second)
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if _, err := w.Write(mux.packetize(f)); err != nil {
 				return
 			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			if rc.Flush() != nil {
+				return
 			}
 		}
 	}
 }
 
-// annexB 把库侧 NALU 列表拼成 Annex-B 字节流（每个 NALU 前加 4 字节起始码）。
 func annexB(au [][]byte) []byte {
 	var size int
 	for _, nalu := range au {

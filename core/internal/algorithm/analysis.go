@@ -1,0 +1,167 @@
+package algorithm
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"os/exec"
+	"time"
+
+	"camera-hub/internal/model"
+)
+
+const (
+	analysisRegistrationTimeout = 16 * time.Second
+	analysisFrameTimeout        = 20 * time.Second
+)
+
+// 只解码本地中继的 160×90 灰度帧或 8 kHz 单声道 PCM，不保存画面或音频。
+func runAnalysis(ctx context.Context, adapter Source, relay Relay, id string, cfg model.AlgorithmConfig, out chan<- model.Event) {
+	if ctx.Err() != nil {
+		return
+	}
+	src, err := relay.RelayURL(id)
+	if err != nil {
+		return
+	}
+	args, err := analysisArgs(src, id, cfg.Model)
+	if err != nil {
+		return
+	}
+	// 注册流即可，不使用返回的预览地址，更不向子进程传递设备凭据。
+	register := adapter.StreamURL
+	if raw, ok := adapter.(interface {
+		RawStreamURL(context.Context) (string, error)
+	}); ok {
+		register = raw.RawStreamURL
+	}
+	registration, stopRegistration := context.WithTimeout(ctx, analysisRegistrationTimeout)
+	_, err = register(registration)
+	expired := registration.Err() != nil
+	stopRegistration()
+	if err != nil || expired || ctx.Err() != nil {
+		return
+	}
+	process, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(process, "ffmpeg", args...)
+	cmd.Env = analysisEnv()
+	rd, err := cmd.StdoutPipe()
+	if err != nil {
+		return
+	}
+	if err = cmd.Start(); err != nil {
+		rd.Close()
+		return
+	}
+	_ = analyze(process, rd, id, cfg, out, cancel)
+	cancel()
+	_ = rd.Close()
+	_ = cmd.Wait()
+}
+
+// 子进程无需访问平台令牌、设备配置或 FFREPORT 指定的日志目录。
+func analysisEnv() []string {
+	env := []string{}
+	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+func analysisArgs(src, id, detector string) ([]string, error) {
+	u, err := url.Parse(src)
+	if err != nil || u.Scheme != "rtsp" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.Fragment != "" || u.Path != "/"+id || !deviceIDPattern.MatchString(id) {
+		return nil, model.ErrUnsupported
+	}
+	args := []string{"-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "15000000", "-fflags", "+discardcorrupt", "-threads", "1", "-allowed_media_types"}
+	switch detector {
+	case "local-motion":
+		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf", "fps=2,scale=160:90,format=gray", "-threads", "1", "-f", "rawvideo", "pipe:1"), nil
+	case "local-sound":
+		return append(args, "audio", "-i", src, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"), nil
+	default:
+		return nil, model.ErrUnsupported
+	}
+}
+
+func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmConfig, out chan<- model.Event, onStall func()) error {
+	var kind model.EventType
+	var size int
+	switch cfg.Model {
+	case "local-motion":
+		size, kind = 160*90, model.EventMotion
+	case "local-sound":
+		size, kind = 8000, model.EventSound
+	default:
+		return model.ErrUnsupported
+	}
+	threshold := model.NormalizeAlgorithm(cfg).Confidence
+	if math.IsNaN(threshold) {
+		return model.ErrUnsupported
+	}
+	// RTSP 保活或残缺的数据包不会触发网络超时。若 FFmpeg 一直没有
+	// 交付完整样本，结束本轮，让调度器按原来的退避间隔重新注册取流。
+	var timer *time.Timer
+	if onStall != nil {
+		timer = time.AfterFunc(analysisFrameTimeout, onStall)
+		defer timer.Stop()
+	}
+	current := make([]byte, size)
+	var previous []byte
+	var last time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(rd, current); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if timer != nil && !timer.Reset(analysisFrameTimeout) {
+			return context.DeadlineExceeded
+		}
+		score := 0.0
+		switch kind {
+		case model.EventMotion:
+			if previous == nil {
+				previous = current
+				current = make([]byte, size)
+				continue
+			}
+			changed := 0
+			for i, v := range current {
+				delta := int(v) - int(previous[i])
+				if delta > 24 || delta < -24 {
+					changed++
+				}
+			}
+			score = math.Min(1, float64(changed)/(0.2*float64(size)))
+			previous, current = current, previous
+		case model.EventSound:
+			var sum float64
+			for i := 0; i < size; i += 2 {
+				x := float64(int16(binary.LittleEndian.Uint16(current[i:]))) / 32768
+				sum += x * x
+			}
+			score = math.Min(1, math.Sqrt(sum/float64(size/2))*5)
+		}
+		if score < threshold || time.Since(last) < CooldownWindow() {
+			continue
+		}
+		last = time.Now()
+		select {
+		case out <- model.Event{DeviceID: id, Timestamp: last, Type: kind, Data: map[string]any{"detector": cfg.Model, "score": score}}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}

@@ -1,22 +1,25 @@
 # camera-hub 配置示例
 # 隐私铁律：本文件只含占位符，无任何真实地址、账号、令牌、密码、设备 ID。
-# 所有凭据仅通过 ${ENV_VAR} 从环境变量注入；复制本文件为 config.yaml 后由部署者填写。
+# 静态配置可引用环境变量。界面添加的设备保存在本机，请限制数据目录的读取权限。
 # 平台是增强层：停机/故障/断网时摄像头本体仍可由厂商客户端或本地 RTSP 访问。
 
 server:
   # 仅绑定内网地址；端口 8080 同时提供 REST API(/api/v1) 与 Web UI。
-  listen: "<LISTEN_ADDR>"
+  listen: "127.0.0.1:8080"
   read_timeout_ms: 10000
-  write_timeout_ms: 10000
+  write_timeout_ms: 30000
 
 go2rtc:
   # 本地 go2rtc REST API 地址，平台通过 REST 动态管理流。
   enabled: true
-  api_url: "<GO2RTC_API_URL>"
+  api_url: "http://127.0.0.1:1984"
 
 # 设备通过管理员会话调用 POST /api/v1/devices 添加，配置持久化在 devices_file（0600）。
 # 本示例不内置任何演示设备；API 添加的设备写入本地文件，重启后自动加载。
-# 设备凭据（RTSP/ONVIF/GB28181/小米）只存本地，不上传、不写日志、不回显。
+# 设备凭据（RTSP/ONVIF/GB28181/小米/XM）保存在本机。小米登录由用户主动发起并连接厂商服务。
+
+# RTSP 和 ONVIF 的 talk_protocol 可选 rtsp（默认）或 multitrans（部分机型）。
+# ONVIF 可设 onvif_low_preview: true 单独降低预览分辨率，录像和检测继续使用主流。
 
 # 本地持久化文件（相对工作目录；HAOS 加载项建议置于 /data 下）。
 devices_file: "devices.json"
@@ -24,7 +27,7 @@ settings_file: "settings.json"
 # 嵌入令牌文件：只存 sha256+盐摘要，绝不存明文；权限 0600、父目录 0700。
 # 供 Home Assistant 等外部自动化通过 POST /api/v1/embed/tokens 签发专用令牌后使用，
 # 令牌绑定 features / ip_allowlist / device_ids。命令行 -embed-token-file 优先。
-embed_token_file: "/data/camera-hub/embed_tokens.json"
+embed_token_file: "embed_tokens.json"
 
 record:
   # 录像根路径必须是本地目录；若存到 NAS，由部署层（Docker volume / HAOS 挂载 / fstab）
@@ -37,7 +40,7 @@ record:
   motion_record_seconds: 30
 
 transcode:
-  # J3455 硬转码上限约 1–2 路；默认最多 1 路，额度用尽后回退原生编码。
+  # 五种协议可选 H.264 + Opus 兼容预览，默认最多 1 路。满额时保留正在观看的流并回退原始编码。
   enabled: true
   max_concurrent: 1
   target_codec: "H264"
@@ -60,9 +63,9 @@ auth:
 
 algorithms:
   # 算法配置。action 只允许 notify（仅提醒），后端拒绝云台/对讲/发声等执行器动作。
-  # baby_cry 仅提醒，文案提示"请人工查看确认"，非安全保证。
+  # local-motion 检测灰度变化，local-sound 检测音量。均不能识别婴儿哭声。
   enabled: false
-  model: ""
+  model: "local-motion"
   confidence: 0.7
   action: "notify"
 
@@ -76,11 +79,10 @@ safety:
   ptz_max_y: 1.0
   talk_max_duration_ms: 30000
   # 出站默认拒绝 + 白名单（IP 或 CIDR）。默认已内置环回与私网段，这里可追加。
-  egress_allowlist:
-    - "<EXTRA_CIDR_OR_IP>"
+  egress_allowlist: []
 
 # GB/T 28181 平台端（SIP UAS）：让支持国标的设备填本程序地址后直接注册。
-# 默认关闭；只有显式启用才监听 SIP/RTP 端口。本服务只做视频接入与点流，
+# 默认关闭；只有显式启用才监听 SIP/RTP 端口。设备注册后支持点流、云台与兼容设备对讲，
 # 告警只转成提醒，绝不驱动云台/对讲/门锁等执行器。
 gb28181:
   enabled: false
@@ -95,7 +97,7 @@ gb28181:
   catalog_interval: "30m"
   allowed_device_ids: []          # 国标设备编号白名单，空表示不限制
   strict_auth: true               # 无密钥时拒绝注册（fail-closed）
-  # 本地裸 H264 源只允许环回地址，由 go2rtc 消费，不暴露到局域网。
+  # 本地 MPEG-TS 源只允许环回地址，由 go2rtc 消费，不暴露到局域网。
   stream_source_listen: "127.0.0.1:19850"
   auto_play_on_register: false    # 设备目录上线后是否自动点流
   # 老用户的 config.yaml 不会被覆盖，部署层可用以下环境变量优先覆盖本段：

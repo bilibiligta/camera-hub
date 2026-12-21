@@ -4,138 +4,202 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net"
 	"net/http"
-	"regexp"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"camera-hub/internal/model"
 )
 
-// ONVIFAdapter 是一个轻量的 ONVIF SOAP 客户端（仅标准库实现）。
-// 覆盖：WS-Discovery 发现、GetStreamUri、PTZ ContinuousMove/Stop、
-// SetAudioEncoderConfiguration 尽力控制、Events PullMessages 订阅。
-// 如需更完整的 ONVIF Profile T/S/G 能力，可在保持 Adapter 接口不变的前提下替换实现。
+// ONVIFAdapter 从设备服务定位 Media、PTZ 和 Events，各服务可能使用不同的路径或端口。
 type ONVIFAdapter struct {
 	device   *model.Device
-	endpoint string
+	endpoint *url.URL
 	username string
 	password string
-	profile  string
 	http     *http.Client
 	go2rtc   *Go2RTCClient
+	talk     *RelayTalk
+
+	serviceMu sync.Mutex
+	services  *onvifServices
+	profileMu sync.Mutex
+	profile   string
+	selection onvifSelection
+
+	previewMu     sync.Mutex
+	preview       string
+	lowRegistered bool
+	limiter       *TranscodeLimiter
+	closed        bool
 }
 
-// NewONVIFAdapter 构造 ONVIF 适配器。凭据来自配置（仅环境变量注入），不硬编码。
+type onvifServices struct {
+	media, ptz, events string
+}
+
 func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTCClient) *ONVIFAdapter {
-	profile := cfg.ONVIFProfile
-	if strings.TrimSpace(profile) == "" {
-		profile = "Profile_1"
+	endpoint := strings.TrimSpace(cfg.ONVIFEndpoint)
+	if endpoint != "" && !strings.Contains(endpoint, "://") {
+		endpoint = "http://" + endpoint
+		if !strings.Contains(strings.TrimPrefix(endpoint, "http://"), "/") {
+			endpoint += "/onvif/device_service"
+		}
 	}
-	return &ONVIFAdapter{
-		device:   newDevice(cfg),
-		endpoint: cfg.ONVIFEndpoint,
-		username: cfg.Username,
-		password: cfg.Password,
-		profile:  profile,
-		http:     client,
-		go2rtc:   go2rtc,
+	address, err := url.Parse(endpoint)
+	if err != nil || (address.Scheme != "http" && address.Scheme != "https") ||
+		address.Hostname() == "" || address.User != nil || address.Fragment != "" {
+		address = nil
+	} else if address.Path == "" || address.Path == "/" {
+		address.Path = "/onvif/device_service"
 	}
+	// 保留出站白名单和超时，禁止重定向将整个 SOAP 认证报文转发给其他主机。
+	if client != nil {
+		local := *client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+	}
+	a := &ONVIFAdapter{
+		device: newDevice(cfg), endpoint: address,
+		username: cfg.Username, password: cfg.Password,
+		profile: strings.TrimSpace(cfg.ONVIFProfile),
+		http:    client, go2rtc: go2rtc, talk: NewRelayTalk(go2rtc, cfg.ID),
+	}
+	if cfg.TalkProtocol == model.TalkProtocolMultitrans {
+		a.talk.multitransSource = a.SourceURL
+	}
+	return a
 }
 
-// Device 返回统一设备模型。
 func (a *ONVIFAdapter) Device() *model.Device { return a.device }
 
-// soap 发送一条 SOAP 请求并返回响应体文本。凭据只出现在 WS-Security 头，不写日志。
-func (a *ONVIFAdapter) soap(ctx context.Context, body string) (string, error) {
-	if strings.TrimSpace(a.endpoint) == "" {
-		return "", fmt.Errorf("ONVIF 设备地址未配置")
+// 摄像头可能返回通配地址或相对路径。仅接受同一台设备的服务和媒体流。
+func (a *ONVIFAdapter) deviceURL(raw string, stream bool) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" || a.endpoint == nil || u.Fragment != "" || u.Opaque != "" {
+		return nil, errors.New("ONVIF 设备返回的地址无效")
 	}
-	envelope := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" ` +
-		`xmlns:tds="http://www.onvif.org/ver10/device/wsdl" ` +
-		`xmlns:trt="http://www.onvif.org/ver10/media/wsdl" ` +
-		`xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" ` +
-		`xmlns:tev="http://www.onvif.org/ver10/events/wsdl" ` +
-		`xmlns:tt="http://www.onvif.org/ver10/schema">` +
-		`<s:Header>` + a.securityHeader() + `</s:Header>` +
-		`<s:Body>` + body + `</s:Body></s:Envelope>`
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint, strings.NewReader(envelope))
-	if err != nil {
-		return "", fmt.Errorf("构造 ONVIF 请求失败: %w", err)
+	if stream {
+		if u.Scheme != "rtsp" && u.Scheme != "rtsps" {
+			return nil, errors.New("ONVIF 设备未返回 RTSP 地址")
+		}
+	} else {
+		u = a.endpoint.ResolveReference(u)
+		if u.User != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+			(a.endpoint.Scheme == "https" && u.Scheme != "https") {
+			return nil, errors.New("ONVIF 服务地址无效")
+		}
 	}
-	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
-	resp, err := a.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("ONVIF 请求失败: %w", err)
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsUnspecified() {
+		host := a.endpoint.Hostname()
+		if u.Port() != "" {
+			host = net.JoinHostPort(host, u.Port())
+		} else if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		u.Host = host
 	}
-	defer resp.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", fmt.Errorf("读取 ONVIF 响应失败: %w", err)
+	if !strings.EqualFold(u.Hostname(), a.endpoint.Hostname()) {
+		return nil, errors.New("ONVIF 服务或媒体地址与设备主机不匹配")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ONVIF 返回状态码 %d", resp.StatusCode)
-	}
-	return string(payload), nil
+	return u, nil
 }
 
-// securityHeader 生成 WS-Security UsernameToken（PasswordDigest）。
-func (a *ONVIFAdapter) securityHeader() string {
-	if strings.TrimSpace(a.username) == "" {
-		return ""
+// 只缓存成功的发现结果。老固件可能仅支持统一的设备服务地址。
+func (a *ONVIFAdapter) resolveServices(ctx context.Context) (*onvifServices, error) {
+	a.serviceMu.Lock()
+	defer a.serviceMu.Unlock()
+	if a.services != nil {
+		return a.services, nil
 	}
-	created := time.Now().UTC().Format(time.RFC3339)
-	nonceBytes := make([]byte, 16)
-	if _, err := rand.Read(nonceBytes); err != nil {
-		return ""
+	if a.endpoint == nil || a.http == nil {
+		return nil, errors.New("请检查 ONVIF 设备地址和 HTTP 客户端")
 	}
-	nonce := base64.StdEncoding.EncodeToString(nonceBytes)
-	digestInput := string(nonceBytes) + created + a.password
-	sum := sha1.Sum([]byte(digestInput))
-	digest := base64.StdEncoding.EncodeToString(sum[:])
-	return fmt.Sprintf(
-		`<s:Security s:mustUnderstand="true" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">`+
-			`<wsse:UsernameToken><wsse:Username>%s</wsse:Username>`+
-			`<wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">%s</wsse:Password>`+
-			`<wsse:Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">%s</wsse:Nonce>`+
-			`<wsu:Created>%s</wsu:Created></wsse:UsernameToken></s:Security>`,
-		xmlEscape(a.username), xmlEscape(digest), xmlEscape(nonce), xmlEscape(created))
+	endpoint := a.endpoint.String()
+	response, err := a.soap(ctx, endpoint, deviceNS+"/GetCapabilities",
+		`<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>`)
+	if errors.Is(err, model.ErrUnsupported) {
+		response, err = a.soap(ctx, endpoint, deviceNS+"/GetServices",
+			`<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>`)
+	}
+	if err != nil && !errors.Is(err, model.ErrUnsupported) {
+		return nil, err
+	}
+	services := &onvifServices{media: endpoint, ptz: endpoint, events: endpoint}
+	if err == nil {
+		media, ptz, events := response.Media, response.PTZ, response.Events
+		for _, service := range response.Services {
+			switch strings.TrimSpace(service.Namespace) {
+			case mediaNS:
+				media = service.XAddr
+			case ptzNS:
+				ptz = service.XAddr
+			case eventsNS:
+				events = service.XAddr
+			}
+		}
+		for field, raw := range map[*string]string{&services.media: media, &services.ptz: ptz, &services.events: events} {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			// 单项地址失效时仍可尝试统一端点，不影响其他服务。
+			if u, err := a.deviceURL(raw, false); err == nil {
+				*field = u.String()
+			}
+		}
+	}
+	a.services = services
+	return services, nil
 }
 
-func xmlEscape(value string) string {
-	var buffer bytes.Buffer
-	_ = xml.EscapeText(&buffer, []byte(value))
-	return buffer.String()
+func (a *ONVIFAdapter) profileToken(ctx context.Context, media string) (string, error) {
+	selection, err := a.profiles(ctx, media, false)
+	return selection.main, err
 }
 
-// SourceURL 通过 GetStreamUri 取得设备原始 RTSP 地址，供本地录像使用。
+// SourceURL 仅供本机媒体管道使用，带凭据的地址不得写入设备模型或日志。
 func (a *ONVIFAdapter) SourceURL(ctx context.Context) (string, error) {
-	body := fmt.Sprintf(
-		`<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-multicast</tt:Stream>`+
-			`<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>`+
-			`<trt:ProfileToken>%s</trt:ProfileToken></trt:GetStreamUri>`,
-		xmlEscape(a.profile))
-	response, err := a.soap(ctx, body)
+	services, err := a.resolveServices(ctx)
 	if err != nil {
 		return "", err
 	}
-	uri, err := extractFirst(response, `(?s)<(?:trt:|tt:)?Uri>(.*?)</(?:trt:|tt:)?Uri>`)
+	profile, err := a.profileToken(ctx, services.media)
 	if err != nil {
-		return "", fmt.Errorf("解析 GetStreamUri 响应失败: %w", err)
+		return "", err
 	}
-	return strings.TrimSpace(uri), nil
+	return a.sourceForProfile(ctx, services.media, profile)
 }
 
-// StreamURL 通过 GetStreamUri 取得设备 RTSP 地址，再注册进 go2rtc。
-func (a *ONVIFAdapter) StreamURL(ctx context.Context) (string, error) {
+func (a *ONVIFAdapter) sourceForProfile(ctx context.Context, media, profile string) (string, error) {
+	body := fmt.Sprintf(
+		`<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>`+
+			`<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>`+
+			`<trt:ProfileToken>%s</trt:ProfileToken></trt:GetStreamUri>`, xmlEscape(profile))
+	response, err := a.soap(ctx, media, mediaNS+"/GetStreamUri", body)
+	if err != nil {
+		return "", err
+	}
+	uri, err := a.deviceURL(response.URI, true)
+	if err != nil {
+		return "", err
+	}
+	if a.username != "" && uri.User == nil {
+		uri.User = url.UserPassword(a.username, a.password)
+	}
+	return uri.String(), nil
+}
+
+// RawStreamURL 按原设备名注册录像和本地算法的输入，不占用预览转码额度。
+func (a *ONVIFAdapter) RawStreamURL(ctx context.Context) (string, error) {
 	uri, err := a.SourceURL(ctx)
 	if err != nil {
 		return "", err
@@ -143,29 +207,34 @@ func (a *ONVIFAdapter) StreamURL(ctx context.Context) (string, error) {
 	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, uri); err != nil {
 		return "", err
 	}
-	a.device.StreamURL = a.go2rtc.StreamURL(a.device.ID)
-	return a.device.StreamURL, nil
+	return a.go2rtc.StreamURL(a.device.ID), nil
 }
 
-// PTZ 执行 ContinuousMove 或 Stop。
-// 连续转动的时长/冷却由 control 层强制截断，本适配器不接收无限指令。
+// PTZ 除控制器的定时 Stop 外还向设备发送超时，防止网络断开后持续转动。
 func (a *ONVIFAdapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
-	profile := xmlEscape(a.profile)
+	if !cmd.Direction.Valid() {
+		return model.ErrUnsupported
+	}
+	services, err := a.resolveServices(ctx)
+	if err != nil {
+		return err
+	}
+	selection, err := a.profiles(ctx, services.media, false)
+	if err != nil {
+		return err
+	}
+	profile := xmlEscape(selection.ptz)
 	if cmd.Direction == model.PTZStop {
-		body := fmt.Sprintf(
-			`<tptz:Stop><tptz:ProfileToken>%s</tptz:ProfileToken>`+
-				`<tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>`,
-			profile)
-		_, err := a.soap(ctx, body)
+		// ONVIF 规定省略两个可选参数时停止所有轴，兼容无光学变焦的球机。
+		body := `<tptz:Stop><tptz:ProfileToken>` + profile + `</tptz:ProfileToken></tptz:Stop>`
+		_, err := a.soap(ctx, services.ptz, ptzNS+"/Stop", body)
 		return err
 	}
 	speed := cmd.Speed
-	if speed <= 0 {
+	if speed <= 0 || math.IsNaN(speed) {
 		speed = 0.5
 	}
-	if speed > 1 {
-		speed = 1
-	}
+	speed = min(speed, 1)
 	var x, y, z float64
 	switch cmd.Direction {
 	case model.PTZUp:
@@ -180,133 +249,53 @@ func (a *ONVIFAdapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
 		z = speed
 	case model.PTZOut:
 		z = -speed
-	default:
-		return model.ErrUnsupported
 	}
-	body := fmt.Sprintf(
-		`<tptz:ContinuousMove><tptz:ProfileToken>%s</tptz:ProfileToken><tptz:Velocity>`+
-			`<tt:PanTilt x="%s" y="%s"/><tt:Zoom x="%s"/>`+
-			`</tptz:Velocity></tptz:ContinuousMove>`,
-		profile,
-		strconv.FormatFloat(x, 'f', -1, 64),
-		strconv.FormatFloat(y, 'f', -1, 64),
-		strconv.FormatFloat(z, 'f', -1, 64))
-	_, err := a.soap(ctx, body)
+	velocity := fmt.Sprintf(`<tt:PanTilt x="%g" y="%g"/>`, x, y)
+	if z != 0 {
+		velocity = fmt.Sprintf(`<tt:Zoom x="%g"/>`, z)
+	}
+	duration := cmd.DurationMS
+	if duration <= 0 || duration > 2000 {
+		duration = 2000
+	}
+	seconds := strconv.FormatFloat(float64(duration)/1000, 'f', -1, 64)
+	body := fmt.Sprintf(`<tptz:ContinuousMove><tptz:ProfileToken>%s</tptz:ProfileToken>`+
+		`<tptz:Velocity>%s</tptz:Velocity><tptz:Timeout>PT%sS</tptz:Timeout></tptz:ContinuousMove>`,
+		profile, velocity, seconds)
+	_, err = a.soap(ctx, services.ptz, ptzNS+"/ContinuousMove", body)
 	return err
 }
 
-// Audio 尽力通过 AudioEncoderConfiguration 控制设备声音编码。
-// ONVIF 标准没有统一的"声音开关"；不同厂商对 Bitrate=0 的解释不同，实际以设备为准。
-// 需要可靠的静音时，应优先使用设备厂商的本地方式。
-func (a *ONVIFAdapter) Audio(ctx context.Context, on bool) error {
-	listBody := `<trt:GetAudioEncoderConfigurations/>`
-	response, err := a.soap(ctx, listBody)
-	if err != nil {
-		return err
-	}
-	token, err := extractFirst(response, `<trt:Configuration[^>]*token="([^"]+)"`)
-	if err != nil {
-		return model.ErrUnsupported
-	}
-	bitrate := 0
-	if on {
-		bitrate = 64
-	}
-	body := fmt.Sprintf(
-		`<trt:SetAudioEncoderConfiguration><trt:Configuration token="%s">`+
-			`<tt:Name>camera-hub-audio</tt:Name><tt:UseCount>0</tt:UseCount>`+
-			`<tt:Encoding>G711</tt:Encoding><tt:Bitrate>%d</tt:Bitrate>`+
-			`<tt:SampleRate>8</tt:SampleRate><tt:SessionTimeout>PT10S</tt:SessionTimeout>`+
-			`</trt:Configuration><trt:ForcePersistence>true</trt:ForcePersistence>`+
-			`</trt:SetAudioEncoderConfiguration>`,
-		xmlEscape(token), bitrate)
-	_, err = a.soap(ctx, body)
-	return err
-}
+// Audio 预览静音由播放器控制，禁止为此改写摄像头音频编码配置。
+func (a *ONVIFAdapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
 
-// Talk 不支持：ONVIF 没有标准双向对讲接口。
-// 对讲能力请通过 go2rtc WebRTC backchannel（若当前版本支持）或小米 cs2 会话实现。
+// Talk 使用已注册 RTSP 源的回传通道。仅支持由 go2rtc 成功协商的机型。
 func (a *ONVIFAdapter) Talk(ctx context.Context, on bool) error {
-	return model.ErrUnsupported
+	return a.talk.Talk(ctx, on)
 }
 
-// Events 通过 PullMessages 轮询 ONVIF 事件，并将 topic 映射为统一事件类型。
-// topic 映射依据 ONVIF Analytics / RuleEngine 规范中的常见主题。
-func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
-	channel := make(chan model.Event, 16)
-	go func() {
-		defer close(channel)
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				a.pullMessages(ctx, channel)
-			}
-		}
-	}()
-	return channel, nil
+func (a *ONVIFAdapter) WriteTalkAudio(ctx context.Context, alaw []byte) error {
+	return a.talk.WriteTalkAudio(ctx, alaw)
 }
 
-func (a *ONVIFAdapter) pullMessages(ctx context.Context, out chan<- model.Event) {
-	body := `<tev:PullMessages><tev:Timeout>PT5S</tev:Timeout><tev:MessageLimit>50</tev:MessageLimit></tev:PullMessages>`
-	response, err := a.soap(ctx, body)
-	if err != nil {
-		return
+func (a *ONVIFAdapter) Close() error {
+	_ = a.talk.Talk(context.Background(), false)
+	a.previewMu.Lock()
+	defer a.previewMu.Unlock()
+	if a.closed {
+		return nil
 	}
-	re := regexp.MustCompile(`(?s)<(?:tt:|tev:)?Topic[^>]*>(.*?)</(?:tt:|tev:)?Topic>`)
-	for _, match := range re.FindAllStringSubmatch(response, -1) {
-		topic := strings.TrimSpace(match[1])
-		eventType := mapONVIFTopic(topic)
-		if eventType == "" {
-			continue
-		}
-		event := model.Event{
-			DeviceID:  a.device.ID,
-			Type:      eventType,
-			Timestamp: time.Now(),
-			Data: map[string]interface{}{
-				"topic": topic, // 仅主题字符串，不含任何原始媒体数据
-			},
-		}
-		select {
-		case out <- event:
-		default:
-			// 事件通道积压时丢弃，避免阻塞设备取数。
-		}
+	a.closed = true
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var err error
+	if a.limiter.DropPreview(a.device.ID) {
+		err = a.go2rtc.DeleteStream(ctx, ".camera-hub-h264-"+a.device.ID)
 	}
-}
-
-// mapONVIFTopic 把 ONVIF 事件主题映射为统一事件类型。
-func mapONVIFTopic(topic string) model.EventType {
-	value := strings.ToLower(topic)
-	switch {
-	case strings.Contains(value, "human"):
-		return model.EventHuman
-	case strings.Contains(value, "motionalarm"), strings.Contains(value, "motion"):
-		return model.EventMotion
-	case strings.Contains(value, "detectedsound"), strings.Contains(value, "audiosource"):
-		return model.EventSound
-	case strings.Contains(value, "fielddetector"), strings.Contains(value, "area"):
-		return model.EventAreaIntrusion
-	case strings.Contains(value, "linedetector"), strings.Contains(value, "line"):
-		return model.EventLineCross
-	case strings.Contains(value, "loiter"):
-		return model.EventLoiter
-	default:
-		return ""
+	if a.lowRegistered {
+		err = errors.Join(err, a.go2rtc.DeleteStream(ctx, onvifLowStreamName(a.device.ID)))
 	}
-}
-
-func extractFirst(text, pattern string) (string, error) {
-	re := regexp.MustCompile(pattern)
-	match := re.FindStringSubmatch(text)
-	if len(match) < 2 {
-		return "", fmt.Errorf("未找到匹配字段")
-	}
-	return strings.TrimSpace(match[1]), nil
+	return err
 }
 
 // Discover 通过 WS-Discovery（UDP 组播）发现局域网内 ONVIF 设备，返回设备服务地址。
@@ -330,15 +319,23 @@ func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
 		timeout = 3 * time.Second
 	}
 	_ = connection.SetDeadline(time.Now().Add(timeout))
+	messageID, err := discoveryMessageID()
+	if err != nil {
+		return nil, fmt.Errorf("生成 ONVIF 发现消息编号失败")
+	}
 	probe := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" ` +
-		`xmlns:tds="http://www.onvif.org/ver10/device/wsdl">` +
-		`<s:Body><tds:Probe><tds:Types>tds:Device</tds:Types></tds:Probe></s:Body></s:Envelope>`
+		`<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" ` +
+		`xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" ` +
+		`xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" ` +
+		`xmlns:dn="http://www.onvif.org/ver10/network/wsdl">` +
+		`<e:Header><a:MessageID>` + messageID + `</a:MessageID>` +
+		`<a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>` +
+		`<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></e:Header>` +
+		`<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`
 	target := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 3702}
 	if _, err := connection.WriteToUDP([]byte(probe), target); err != nil {
 		return nil, fmt.Errorf("发送 ONVIF 探测失败: %w", err)
 	}
-	re := regexp.MustCompile(`(?s)<[A-Za-z0-9]*:?XAddrs>(.*?)</[A-Za-z0-9]*:?XAddrs>`)
 	seen := make(map[string]bool)
 	buffer := make([]byte, 65535)
 	for {
@@ -346,12 +343,8 @@ func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
 		if err != nil {
 			break
 		}
-		for _, match := range re.FindAllStringSubmatch(string(buffer[:count]), -1) {
-			for _, address := range strings.Fields(strings.TrimSpace(match[1])) {
-				if strings.HasPrefix(address, "http") {
-					seen[address] = true
-				}
-			}
+		for _, address := range parseXAddrs(buffer[:count]) {
+			seen[address] = true
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -359,4 +352,48 @@ func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
 		out = append(out, address)
 	}
 	return out, nil
+}
+
+// discoveryMessageID 为每次 WS-Discovery 探测生成唯一的 MessageID。
+func discoveryMessageID() (string, error) {
+	value := make([]byte, 16)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	value[6] = (value[6] & 0x0f) | 0x40
+	value[8] = (value[8] & 0x3f) | 0x80
+	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", value[:4], value[4:6], value[6:8], value[8:10], value[10:]), nil
+}
+
+// parseXAddrs 从 WS-Discovery ProbeMatches 中提取受限的 HTTP(S) 服务地址。
+func parseXAddrs(payload []byte) []string {
+	decoder := xml.NewDecoder(bytes.NewReader(payload))
+	seen := make(map[string]bool)
+	var out []string
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || !strings.EqualFold(start.Name.Local, "XAddrs") {
+			continue
+		}
+		var value string
+		if err := decoder.DecodeElement(&value, &start); err != nil {
+			continue
+		}
+		for _, address := range strings.Fields(value) {
+			parsed, err := url.Parse(address)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
+				continue
+			}
+			canonical := parsed.String()
+			if !seen[canonical] {
+				seen[canonical] = true
+				out = append(out, canonical)
+			}
+		}
+	}
+	return out
 }

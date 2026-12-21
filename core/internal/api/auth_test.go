@@ -171,17 +171,65 @@ func TestSessionAbsoluteAndIdleTimeout(t *testing.T) {
 				t.Fatalf("登录失败: %v", err)
 			}
 			auth.mu.Lock()
-			session := auth.sessions[token]
+			session := auth.sessions[sessionKey(token)]
 			if tc.expire {
 				session.ExpiresAt = time.Now().Add(-time.Second)
 			} else {
 				session.LastUsedAt = time.Now().Add(-31 * time.Minute)
 			}
-			auth.sessions[token] = session
+			auth.sessions[sessionKey(token)] = session
 			auth.mu.Unlock()
 			if _, _, err := auth.Authenticate("Bearer " + token); !errors.Is(err, model.ErrUnauthorized) {
 				t.Fatalf("超时会话应失效，实际: %v", err)
 			}
 		})
+	}
+}
+
+func TestPersistOnlyAdminAndSessionDigests(t *testing.T) {
+	t.Setenv("CAMERA_HUB_EVENT_PASSWORD", testPassword)
+	a, path := newTestAuth(t)
+	if err := a.Setup("admin", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	session, _, _, err := a.Login("admin", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, _, err := a.Login("event", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(b, []byte(session)) || bytes.Contains(b, []byte(other)) || bytes.Contains(b, []byte("event")) || !bytes.Contains(b, []byte(sessionKey(session))) {
+		t.Fatal("unexpected session persistence")
+	}
+	t.Setenv("CAMERA_HUB_EVENT_PASSWORD", "")
+	// 以旧版本的会话格式验证升级并保留管理员登录。
+	if err := os.WriteFile(path, bytes.ReplaceAll(b, []byte(sessionKey(session)), []byte(session)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := NewAuthenticator(model.AuthConfig{UserFile: path, PBKDF2Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := next.Authenticate("Bearer " + session); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := next.Authenticate("Bearer " + other); err == nil {
+		t.Fatal("environment-derived session survived restart")
+	}
+	if _, _, _, err := next.Login("event", testPassword); err == nil {
+		t.Fatal("environment account persisted")
+	}
+	b, err = os.ReadFile(path)
+	if err != nil || bytes.Contains(b, []byte(session)) {
+		t.Fatal("migration did not remove plaintext session")
+	}
+	if !next.sessionActive("Bearer " + session) {
+		t.Fatal("valid event stream rejected")
+	}
+	if err := next.Logout("Bearer " + session); err != nil || next.sessionActive("Bearer "+session) {
+		t.Fatal("event stream survived logout")
 	}
 }

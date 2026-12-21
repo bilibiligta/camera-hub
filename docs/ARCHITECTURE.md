@@ -1,161 +1,58 @@
-# camera-hub 架构说明
+# Camera Hub 架构
 
-> 本文描述实际代码结构。所有路径、端点、标识符均来自本仓库；地址、凭据、设备 ID 一律以占位符表示。
-> 用户语言：中文；代码标识符、路径、协议名保持英文。
+## 运行组件
 
----
+| 组件 | 职责 |
+|---|---|
+| [Web 前端](../web/) | 登录、设备表单、接收 WebRTC 媒体、控制会话、录像与事件页面 |
+| [Go 核心](../core/cmd/camera-hub/main.go) | 加载配置、启动 HTTP 服务、管理设备与权限、调度录像和本地分析、按需启用 SIP 平台 |
+| [协议适配器](../core/internal/protocol/) | 解析设备源，提供协议支持的控制与事件接口 |
+| go2rtc | 维护流、承载 WebRTC 和本机 RTSP 中继，适配小米及部分设备音频回传 |
+| FFmpeg | 为兼容预览转码、录制 MP4、解码本地检测所需的采样数据 |
 
-## 1. 总体分层
+[Go 模块](../core/go.mod) 指定 Go 1.26.6 工具链，内置国标服务依赖 `github.com/mickeyzzc/gb28181-go`。Docker 从 `core/` 构建并使用 `web/`。加载项使用 `camera_hub/bin/` 和 `camera_hub/web/`，发布时需同步两种架构的二进制与前端资源。
 
-```
-  浏览器 / Web UI (web/)
-        │  HTTP：REST /api/v1 + 静态资源
-        ▼
-  Go 核心 (core/cmd/camera-hub/main.go)
-        │
-        ├── protocol/   四协议适配器 → 源地址注册进 go2rtc
-        ├── control/    安全状态机 + 云台/声音/对讲（仅人工会话）
-        ├── record/     录像 + 逐设备保留策略
-        ├── algorithm/  事件适配 + 提醒路由（无执行器引用）
-        └── api/        REST 路由 + Hub + 鉴权 + MQTT 出站
-                 │
-                 ▼
-         go2rtc（RTSP / WebRTC / 流分发）
-                 │
-       摄像头 / 外部媒体服务器 / NAS（由部署层挂载）
-```
+## 从设备到播放器
 
-**分层原则**：Web UI 不直连摄像头；所有写操作经鉴权 REST 进入 `Hub`；`Hub` 是 REST 层与协议/控制/录像/算法之间的唯一中介。核心不实现 RTSP/RTP/SIP、SMB/NFS 协议栈，分别交给 go2rtc、外部媒体服务器与部署层挂载。
+1. [Hub](../core/internal/api/hub.go) 为设备创建适配器。启动时预注册普通设备的原始流，国标按需点播。注册成功只说明中继接受了源，仍需等待解码帧。
+2. [媒体客户端](../core/internal/protocol/go2rtc.go) 在默认部署中以 `PATCH /api/streams` 将动态流注册到本机 go2rtc 内存。媒体源可能包含凭据，不应记录请求 URL、查询参数或原始响应。设备配置和小米登录状态另行持久化。
+3. 浏览器向 `POST /api/v1/devices/{id}/webrtc` 发送只接收媒体的 SDP。核心校验会话和设备，选取流名并将信令转交 go2rtc。媒体通过 `8555/TCP、UDP` 在浏览器与 go2rtc 间传输。[网络配置](../camera_hub/relay-local.yaml) 默认将中继 API 和 RTSP 绑定在 `127.0.0.1` 的 `1984` 和 `8554`。
+4. `profile=main` 默认使用主码流。五种协议均可通过 `transcode_h264` 选择独立的 H.264 + Opus 兼容预览流。新建小米设备时表单默认勾选。`transcode.max_concurrent` 默认 1，可设 1–2。额度已满时先尝试回收空闲流，无可用额度则回退原流。`profile=sub` 使用单独填写的 RTSP 子码流。预览转码与切换不改变录像、分析、云台和对讲通道。
+5. ONVIF 的 `onvif_low_preview` 独立选择同一视频源的低分辨率 Profile，保留主流供录像和检测。RTSP 与 ONVIF 默认 `talk_protocol=rtsp`，可选择 `multitrans`，仅在对讲期间向本机中继登记临时回传流。
+6. 网页按设备在页面内存中维护静音状态。预览开声无需下发设备指令，也不打开浏览器麦克风。对讲由独立的限时会话传输。
 
----
+## 协议差异
 
-## 2. Go 核心（`core/`）
+| 来源 | 取流和设备交互 |
+|---|---|
+| RTSP | 解析主码流 URL 和可选认证字段。支持回传音轨的设备可尝试 go2rtc 对讲。无通用 PTZ 和设备事件 |
+| ONVIF | 从设备服务查询 Media、PTZ、Events 地址，按给定 Profile 或 `GetProfiles` 结果获取 RTSP URI。服务和流地址受同主机检查。使用 `ContinuousMove`、`Stop` 和 PullPoint 事件订阅，对讲使用媒体回传轨或 MULTITRANS |
+| GB28181 | [内置平台](../core/internal/gb28181/) 接收 SIP REGISTER、目录、心跳和告警。点播时发 INVITE，接收 RTP 并转换为本机 MPEG-TS 媒体源，由 go2rtc 分发。支持 H.264、H.265 及兼容的 G.711、AAC 音轨。云台走国标控制，对讲另建 SIP 音频会话。配置外部点流服务的通道不走内置控制接口 |
+| 小米 | 登录向导经本机 go2rtc 访问小米云，支持图形验证码及二次验证。原始 `xiaomi://` 会话供取流、录像及兼容机型的云台步进、音频回传复用。未订阅小米云告警 |
+| XM / iCSee | 复用 RTSP 媒体源。另用本地 DVRIP-Web 会话实现云台、对讲及支持的告警。默认使用 RTSP 主机的 TCP `34567`，通道编号 `0–255`。固件需提供对应服务，无相机存储卡检索与回放 |
 
-模块名 `camera-hub`，`go 1.21`，**仅使用 Go 标准库**（`go.mod` 无第三方依赖），以保证离线可构建。
+国标服务默认关闭。启用时必须设置独立 SIP 密码、20 位数字的平台编号和非空域。保留严格认证，限制注册来源。默认信令端口为 `5060`，RTP 池为 `30000–30050`，本机媒体源仅监听回环 `19850`。部署方式和设备注册流程见[加载项文档](../camera_hub/DOCS.md)与 [Docker 文档](../deploy/docker/DEPLOY.md)。
 
-| 包 | 职责 | 关键文件 |
-|---|---|---|
-| `cmd/camera-hub` | 入口：加载配置、构造发布器/Hub/鉴权、启动 HTTP、优雅退出时安全停 | `main.go` |
-| `internal/model` | 统一数据模型、配置结构、YAML 解析与环境变量展开 | `model.go`、`config.go`、`yaml.go`、`errors.go` |
-| `internal/protocol` | `Adapter` 接口与四协议适配器、go2rtc 客户端、转码额度 | `protocol.go`、`go2rtc.go`、`rtsp.go`、`onvif.go`、`gb28181.go`、`xiaomi.go`、`transcode.go` |
-| `internal/control` | 安全状态机、控制锁、云台/声音/对讲、人工会话、出站白名单 | `safety.go`、`session.go`、`lock.go`、`ptz.go`、`audio.go`、`talk.go`、`egress.go` |
-| `internal/record` | 录像器、逐设备保留策略、移动侦测录像 | `recorder.go`、`retention.go` |
-| `internal/algorithm` | `Detector` 接口、ONVIF 事件适配、提醒路由、婴儿哭声插件位 | `algorithm.go`、`onvif_event.go`、`reminder.go` |
-| `internal/api` | REST 路由、`Hub` 组装、鉴权、MQTT 发布 | `api.go`、`hub.go`、`auth.go`、`mqtt.go` |
+## 会话与控制
 
-启动流程（`main.go`）：`LoadConfig` → `NewPublisher` → `NewHub` → `NewAuthenticator` → `Hub.Start` → `http.Server.ListenAndServe`；收到退出信号后先 `cancel()` 后台任务，再 `hub.SafetyStop()`，保证不残留转动或拾音。命令行参数：`-config`（默认 `config.yaml`）、`-web`（Web UI 静态目录）。
+- 首次设置后，普通 API 用 `Authorization` 中的 Bearer 会话鉴权。`admin` 可管理设备、控制和写入设置，`view` 用于查看，`event` 仅可读取事件列表和事件流。嵌入接口使用[单独令牌](EMBED_CARDS.md)。
+- 管理员在实时画面按压云台时启用控制，松开时发送停止。默认单次动作上限 2 秒，冷却 1 秒。对讲需进入安全浏览器环境并授权麦克风，默认会话上限 30 秒。控制器限制同一设备的并发控制。
+- `POST /api/v1/talk/{id}` 启动对讲，`POST /api/v1/talk/{id}/audio` 上传 8 kHz 单声道 G.711 A-law 音频，`DELETE /api/v1/talk/{id}` 结束。适配器按设备能力处理回传。
+- 「停用所有执行器」关闭控制、录像和自动化，并请求正在运行的会话结束。解除停用或核心重启后运行开关均关闭。预览静音由浏览器独立管理。事件不调用云台和对讲。
+- MQTT 默认关闭。开启时使用受信内网代理，按 QoS 0 发布 `camera_hub/events/{id}`、`camera_hub/reminders/{id}`，安全停用时发布 `camera_hub/status/`。无 MQTT 控制命令订阅。
 
-**冷启动安全态**：`NewHub` 与 `NewSafetyState` 不调用任何执行器、不注册流、不联网；云台/对讲/声音/录像/自动化全部默认关闭，配置文件不提供"启动时自动启用执行器"的开关。
+## 录像、分析和持久化
 
----
+[录像器](../core/internal/record/) 针对同一设备同时只运行一个任务。需要认证的源通过本地中继交给 FFmpeg。收到首帧后报告启动成功。默认按 300 秒分段并复制原视频，实际切分受关键帧影响。录音默认关闭，核心 `record.audio` 允许且录制请求或设备策略启用时才尝试将音轨转为 AAC。
 
-## 3. go2rtc 流分发
+录像按设备子目录保存，保留期和容量按设备执行，缺省为 7 天和 20 GiB。录像总开关和相应策略开启时，每 5 分钟清理过期或超额的旧分片，跳过当前正在写入的文件。NAS 由宿主机负责挂载。[本地分析与事件](ALGORITHM.md) 独立读取原始中继，检测过程只处理内存数据。符合规则的移动或人员事件可由录像服务录制。
 
-`Go2RTCClient` 通过本地 go2rtc REST API 管理流，核心自身不实现媒体协议栈：
+| 状态 | 存储位置与优先级 |
+|---|---|
+| 核心、媒体配置 | `config.yaml`、`go2rtc.yaml`。首次启动补齐缺失文件。小米登录令牌可能保存在后者 |
+| 平台账号、嵌入令牌 | `auth_users.json`、`embed_tokens.json`。网页会话标识保存在浏览器 `localStorage` |
+| 设备 | `devices.json` 存在时优先于静态设备配置。可能包含明文设备凭据 |
+| 设置与计划 | `settings.json` 持久化录像位置、检测设置与规则等，录像计划保存在 `settings.json.recording.json` |
+| 最近事件 | 内存最多 200 条，重启清空。`GET /api/v1/events/list` 提供快照，`GET /api/v1/events` 提供 SSE 增量 |
 
-| 操作 | 调用 | 说明 |
-|---|---|---|
-| 注册/更新流 | `POST <GO2RTC_API_URL>/api/streams?name=<DEVICE_ID>&src=<SOURCE>` | 幂等；由适配器在 `StreamURL()` 中调用 |
-| 删除流 | `DELETE <GO2RTC_API_URL>/api/streams?name=<DEVICE_ID>` | 设备删除时调用，避免残留流 |
-| 播放地址 | `<GO2RTC_API_URL>/webrtc/<DEVICE_ID>` | 写入 `Device.StreamURL` 供前端预览 |
-
-`model.Device` 区分 `StreamURL`（平台侧播放地址）与协议适配器持有的原始源地址；错误信息**不得携带 `src`**（可能含账号），避免凭据进入日志。
-
----
-
-## 4. 四协议适配器
-
-统一接口 `protocol.Adapter`：`Device()` / `SourceURL(ctx)` / `StreamURL(ctx)` / `PTZ(ctx, cmd)` / `Audio(ctx, on)` / `Talk(ctx, on)` / `Events(ctx)`；工厂函数 `NewAdapter(cfg, ...)` 按 `cfg.Protocol` 分派。
-
-| 协议 | 原始源 | 云台 | 声音 | 对讲 | 事件 | 实现要点 |
-|---|---|---|---|---|---|---|
-| `rtsp` | 配置的 `rtsp_url`，由 go2rtc 消费 | 未确认，默认关闭（能力探测后启用） | 否 | 否 | 否 | 核心不实现 RTSP/RTP 栈 |
-| `onvif` | `GetStreamUri` 返回的 RTSP 地址 | **支持**：`ContinuousMove` / `Stop`，ProfileToken 默认 `Profile_1` | 尽力：`SetAudioEncoderConfiguration`，实际以设备为准 | 否（ONVIF 无标准双向对讲） | **支持**：`PullMessages` 轮询，主题映射为统一事件 | WS-Security `UsernameToken` (PasswordDigest)；`Discover()` 用 UDP 组播做 WS-Discovery |
-| `gb28181` | 外部媒体服务器 REST 播放接口返回的 `stream_url` / `url` | 否（SIP PTZ 由外部服务器处理） | 否 | 否 | 否 | 核心不实现 SIP 栈；请求头 `X-GB28181-Password` 传密码，不进 URL/日志 |
-| `xiaomi` | go2rtc 的 `xiaomi://<DEVICE_ID>` 源 | 否 | 否 | 否 | 否 | 账号由用户在 go2rtc 本地配置；原生 H.265 需转 H.264，由 `TranscodeLimiter` 限流 |
-
-`TranscodeLimiter` 限制同时启用的 H.265→H.264 转码路数（J3455 约 1–2 路，默认 1，配置上限 2）；额度用尽时新流回退为原生编码，避免 CPU 打满。
-
----
-
-## 5. 统一数据模型（`core/internal/model/model.go`）
-
-| 类型 | 关键字段 | 说明 |
-|---|---|---|
-| `Device` | `ID`、`Name`、`Protocol`、`StreamURL`、`SubStreamURL`、`Enabled`、`Capabilities` | 平台统一设备视图；协议原始源由适配器持有 |
-| `Protocol` | `rtsp` / `onvif` / `gb28181` / `xiaomi` | `Valid()` 校验 |
-| `Capabilities` | `PTZ`、`Audio`、`Talk`、`Record`、`Events` | 只代表平台侧能力；平台停用不影响设备本地能力 |
-| `Event` | `DeviceID`、`Type`、`Timestamp`、`Data` | `Data` 只含类型/时间/占位标识，禁止原始媒体 |
-| `EventType` | `motion`、`human`、`sound`、`area_intrusion`、`line_cross`、`loiter`、`baby_cry` | `IsReminderOnly()` 标记 `baby_cry` 仅提醒 |
-| `RecordingPlan` | `DeviceID`、`Enabled`、`RetentionDays`、`MaxBytes`、`Audio` | 每摄像头独立保留策略 |
-| `PTZCommand` | `Direction`、`DurationMS`、`Speed` | `DurationMS` 被安全上限截断，不接受无限指令 |
-| `Role` | `admin` / `view` / `event` | 执行器与设置类操作仅 `admin` |
-
-配置加载见 `config.go`：所有凭据字段只通过 `${ENV_VAR}` 从环境变量注入（`getString` 等调用 `os.ExpandEnv`）；`PTZMaxDurationMS` 硬上限为 2000ms，配置文件无法放宽。
-
----
-
-## 6. REST 与 MQTT
-
-**REST 前缀 `/api/v1`**，由 `api.Server.Handler()` 注册；除 `/api/v1/setup` 与 `/api/v1/auth/session` 外均经 `authRequired` 包装。该中间件把已鉴权用户包装成人工会话上下文 `control.WithHumanSession(...)`；自动化与算法事件路径不经过它，因此拿不到人工会话，无法驱动执行器。
-
-| 方法 | 端点 | 用途 |
-|---|---|---|
-| POST | `/api/v1/setup` | 首次启动设置管理员令牌（无默认口令） |
-| GET/POST | `/api/v1/auth/session` | 校验令牌 / 返回当前角色 |
-| GET/POST | `/api/v1/devices` | 列出设备 / 新增设备（写需管理员） |
-| GET/PUT/DELETE | `/api/v1/devices/{id}` | 单设备查询/更新/删除 |
-| GET | `/api/v1/devices/{id}/stream?profile=main\|sub` | 获取播放地址 |
-| POST | `/api/v1/devices/{id}/ptz` | 云台动作（`source` 字段被忽略） |
-| POST | `/api/v1/ptz/{id}`、`/api/v1/ptz/{id}/stop`、`/api/v1/ptz/stop` | 云台动作 / 单设备停止 / 全部停止 |
-| POST | `/api/v1/audio`、`/api/v1/audio/{id}` | 声音开关 |
-| POST/DELETE | `/api/v1/talk`、`/api/v1/talk/{id}` | 对讲开始 / 结束（push-to-talk） |
-| POST/DELETE | `/api/v1/record/{id}` | 开始 / 停止录像 |
-| GET | `/api/v1/recordings` | 录像文件列表（查看历史不受安全停影响） |
-| GET | `/api/v1/events` | 事件 SSE 推送（`text/event-stream`） |
-| GET/POST | `/api/v1/events/rules` | 事件规则 / 自动化开关（只影响提醒与录像） |
-| GET/POST | `/api/v1/settings` | 设置快照 / 更新全局录像兜底值 |
-| GET | `/api/v1/safety/status` | 安全状态快照 |
-| POST | `/api/v1/safety/stop` | 一键安全停（锁存） |
-| POST | `/api/v1/safety/restore` | 清除安全停锁存，回到默认安全态 |
-| POST | `/api/v1/safety` | 单项开关（`key`: `ptz`/`talk`/`audio`/`record`/`automation`/`reset`） |
-| GET/POST | `/api/v1/algorithms` | 查询 / 启停算法（需管理员会话） |
-
-**MQTT 仅出站**：主题前缀 `camera_hub/`，常量 `TopicEvents = "camera_hub/events/"`、`TopicReminders = "camera_hub/reminders/"`、`TopicStatus = "camera_hub/status/"`。平台**不订阅 MQTT 命令**——所有写操作必须走带鉴权的 REST，避免未鉴权 MQTT 成为执行器旁路。未启用时返回 `NoopPublisher`，保证零出站。
-
----
-
-## 7. 录像路径与 NAS（部署层职责）
-
-- Go 核心零第三方依赖，**不实现 SMB/NFS 客户端**；只写一个可配置的本地目录 `record.dir`（进程内为 `CAMERA_HUB_RECORD_PATH`）。
-- 目录结构：`<dir>/<DEVICE_ID>/<timestamp>.mp4`（见 `record.ListRecordings`）。
-- 每台摄像头通过 `RecordingPlan` 独立设置 `RetentionDays` 与 `MaxBytes`；`StartRetentionLoop` 每 5 分钟先按天数删除、再按容量从最旧开始循环覆盖。
-- 默认不录音频（`Audio: false`）；移动侦测录像仅处理 `motion`/`human` 事件，且需自动化与录像同时启用、有冷却时间，**不调用 PTZ/Talk**。
-- NAS 挂载由部署层完成：Docker 用宿主 `/etc/fstab` + compose bind mount；HAOS 加载项通过 Samba/NFS 类加载项挂到 `/share`。详见 `deploy/docker/DEPLOY.md` 第 9 节与 `deploy/haos-addon/DOCS.md` 第 9 节。
-
----
-
-## 8. 算法适配器接口
-
-详见 [ALGORITHM.md](ALGORITHM.md)。要点：
-
-- `Detector` 接口只有 `Name()` / `Start(ctx, device, out)` / `Close()`，**没有任何 PTZ/Talk 方法**；`Registry` 默认 `enabled=false`，由人工管理员会话启用。
-- `ONVIFEventDetector` 把 ONVIF 事件流转发到统一通道；`mapONVIFTopic` 映射人形/移动/声音/区域入侵/越线/逗留等主题。
-- `EventRouter` 把所有事件（含 `baby_cry`）只送入 `ReminderSink`，带 30 秒限流；婴儿哭声插件 `BabyCryPlugin` 默认不加载（`BabyCrySlot`），需注册实现后才存在。
-- `algorithm` 包不持有执行器引用，结构上无法驱动云台或对讲（对应 `SEC-BABY-01` / `ACT-05`）。
-
----
-
-## 9. 安全结构性约束
-
-| 机制 | 实现 | 约束 |
-|---|---|---|
-| 默认安全态 | `control.NewSafetyState()` | 冷启动全部执行器与录像关闭，重启不自动产生物理动作 |
-| 一键安全停 | `SafetyState.StopAll()` + `Hub.SafetyStop()` | 锁存位 `stopLatched`；所有开关读取均返回关闭；强制结束对讲/云台/拾音/录像 |
-| 人工会话 | `control.WithHumanSession` / `RequireHumanSession` | 执行器入口必须来自鉴权后的人工会话；忽略客户端自称的 `source` |
-| 动作限位 | `SafetyConfig` + `PTZController` | 单次 ≤2000ms、冷却 1000ms、速度归一化限位、控制锁互斥 |
-| 对讲超时 | `TalkMaxDuration()` | push-to-talk 30 秒硬上限，超时释放音频链路 |
-| 出站白名单 | `control.NewEgressHTTPClient` | 默认仅环回与私网，白名单可追加；构造时不联网 |
-| 角色分离 | `Role` + `requireAdmin` | 执行器、录制、设置、算法开关仅管理员可操作 |
-
-> 架构与实现的最终验收，以 `qa/SAFETY_REVIEW.md` 第 9 节复核清单为准。
+加载项配置目录为 `/data/camera-hub/`，Docker 核心配置目录为 `/app/config/`。默认录像根目录是 `/data/recordings`。配置、部署选项、登录令牌和备份都应限制读取权限。使用小米协议前请确认允许访问小米云。

@@ -108,7 +108,6 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub.Start(ctx)
 
 	// 国标平台端（SIP UAS）默认关闭；启动失败只影响国标能力，不影响 RTSP/ONVIF 等主流程。
 	// 安全约束：国标服务只做视频接入与点流，告警只转提醒，不驱动任何执行器。
@@ -131,12 +130,13 @@ func main() {
 		apiServer.SetGB28181(gbService)
 	}
 
+	hub.Start(ctx)
 	server := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutMS) * time.Millisecond,
-		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMS) * time.Millisecond,
+		WriteTimeout:      max(25*time.Second, time.Duration(cfg.Server.WriteTimeoutMS)*time.Millisecond),
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -158,13 +158,13 @@ func main() {
 	}
 
 	// 退出时先取消后台任务并一键安全停，确保不残留转动或拾音。
+	hub.SafetyStop()
 	cancel()
 	if gbService != nil {
 		if err := gbService.Stop(); err != nil {
 			log.Printf("关闭 GB28181 服务失败: %v", err)
 		}
 	}
-	hub.SafetyStop()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {

@@ -7,6 +7,7 @@ import (
 
 	"camera-hub/internal/gb28181"
 	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
 )
 
 // GB28181Service 是 REST 层对国标服务的最小依赖。
@@ -20,6 +21,18 @@ type GB28181Service interface {
 // SetGB28181 注入国标服务。未配置时保持 nil，相关接口返回 404。
 func (s *Server) SetGB28181(service GB28181Service) {
 	s.gb28181 = service
+	if s.hub == nil {
+		return
+	}
+	p, _ := service.(protocol.GBPlatform)
+	s.hub.mu.Lock()
+	defer s.hub.mu.Unlock()
+	s.hub.gbPlatform = p
+	for _, a := range s.hub.adapters {
+		if gb, ok := a.(*protocol.GB28181Adapter); ok {
+			gb.SetPlatform(p)
+		}
+	}
 }
 
 // handleGB28181Devices 返回已注册国标设备及其目录快照。
@@ -65,7 +78,12 @@ func (s *Server) handleGB28181Play(w http.ResponseWriter, r *http.Request) {
 	}
 	// 同时兼容 /channels/{id} 与 /channels/{id}/play 两种写法。
 	channelID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/gb28181/channels/"), "/")
-	channelID = strings.TrimSuffix(channelID, "/play")
+	signal := strings.HasSuffix(channelID, "/webrtc")
+	if signal {
+		channelID = strings.TrimSuffix(channelID, "/webrtc")
+	} else {
+		channelID = strings.TrimSuffix(channelID, "/play")
+	}
 	if channelID == "" || strings.Contains(channelID, "/") {
 		handleError(w, model.ErrNotFound)
 		return
@@ -73,6 +91,10 @@ func (s *Server) handleGB28181Play(w http.ResponseWriter, r *http.Request) {
 	url, err := s.gb28181.Play(r.Context(), channelID)
 	if err != nil {
 		handleError(w, err)
+		return
+	}
+	if signal {
+		s.signalStream(w, r, "gb28181-"+channelID)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "url": url})

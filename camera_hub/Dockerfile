@@ -1,31 +1,40 @@
 # camera-hub HAOS 加载项镜像
-# 大陆网络优化：预编译二进制随仓库分发，构建期不编译、不下载、不装包，
-# 唯一外部依赖是基础镜像（build.yaml 指向 ghcr.nju.edu.cn 加速源）。
-
+# 核心与媒体服务使用预编译文件，录像依赖 Alpine FFmpeg。
 ARG BUILD_FROM
-FROM ${BUILD_FROM}
+FROM ${BUILD_FROM} AS package
 ARG TARGETARCH
+ARG BUILD_ARCH
 
-# 预编译二进制（amd64/aarch64 各两个）随仓库分发
-COPY bin/ /bin/
-
-# buildx 的 arm64 与 run.sh 期望的 aarch64 做映射
-RUN set -eux; \
-    case "${TARGETARCH}" in \
-      amd64) S=amd64 ;; \
-      arm64|aarch64) S=aarch64 ;; \
-      *) echo "unsupported arch ${TARGETARCH}"; exit 1 ;; \
+# 仅保留当前架构的二进制，兼容 HA 的 aarch64 与 BuildKit 的 arm64。
+WORKDIR /tmp/camera-hub-bin
+COPY bin/ ./
+COPY go2rtc.sha256 ./
+RUN set -eu; \
+    sed 's/\r$//' go2rtc.sha256 | sha256sum -c -; \
+    case "${TARGETARCH:-${BUILD_ARCH:-$(uname -m)}}" in \
+      amd64|x86_64) SRC=amd64; S=amd64 ;; \
+      arm64|aarch64) SRC=arm64; S=aarch64 ;; \
+      *) echo "unsupported architecture"; exit 1 ;; \
     esac; \
-    mkdir -p /opt/camera-hub/bin /data; \
-    cp "/bin/camera-hub-${TARGETARCH}" "/opt/camera-hub/bin/camera-hub-${S}"; \
-    cp "/bin/go2rtc-${TARGETARCH}" "/opt/camera-hub/bin/go2rtc-${S}"; \
-    chmod +x /opt/camera-hub/bin/camera-hub-${S} /opt/camera-hub/bin/go2rtc-${S}; \
+    mkdir -p /out; \
+    for name in camera-hub go2rtc; do \
+      cp "$name-$SRC" "/out/$name-$S"; \
+      chmod 755 "/out/$name-$S"; \
+    done
+
+FROM ${BUILD_FROM}
+COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
+COPY --from=package /out/ /opt/camera-hub/bin/
+RUN set -eu; \
+    apk add --no-cache ffmpeg ca-certificates tzdata; \
+    mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
-      addgroup -g 1000 -S abc 2>/dev/null || true; \
-      adduser -u 1000 -G abc -S -D -H abc 2>/dev/null || true; \
+      getent group abc >/dev/null || addgroup -S -g 1000 abc; \
+      adduser -u 1000 -G abc -S -D -H abc; \
     fi
 
+COPY relay-local.yaml /opt/camera-hub/relay-local.yaml
 COPY run.sh /opt/camera-hub/run.sh
 COPY web/ /opt/camera-hub/web/
-RUN chmod +x /opt/camera-hub/run.sh
+RUN sed -i 's/\r$//' /opt/camera-hub/run.sh && chmod +x /opt/camera-hub/run.sh
 CMD ["/opt/camera-hub/run.sh"]

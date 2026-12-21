@@ -13,8 +13,8 @@ import (
 // 开麦属于隐私敏感操作，要求人工管理员会话并受一键安全停约束；
 // 每设备状态由后端维护，供 GET /devices 的 audio_enabled 回读（M-02 静音落后端）。
 type AudioController struct {
-	adapters map[string]protocol.Adapter
-	safety   *SafetyState
+	lookup func(string) protocol.Adapter
+	safety *SafetyState
 
 	mu     sync.RWMutex
 	states map[string]bool // deviceID -> 音频采集是否开启；默认 false（静音）
@@ -23,9 +23,9 @@ type AudioController struct {
 // NewAudioController 构造声音控制器。冷启动所有设备默认静音。
 func NewAudioController(adapters map[string]protocol.Adapter, safety *SafetyState) *AudioController {
 	return &AudioController{
-		adapters: adapters,
-		safety:   safety,
-		states:   make(map[string]bool),
+		lookup: func(id string) protocol.Adapter { return adapters[id] },
+		safety: safety,
+		states: make(map[string]bool),
 	}
 }
 
@@ -37,8 +37,8 @@ func (c *AudioController) Set(ctx context.Context, deviceID string, on bool) err
 	if !c.safety.AudioEnabled() {
 		return model.ErrDisabled
 	}
-	adapter, ok := c.adapters[deviceID]
-	if !ok || adapter == nil {
+	adapter := c.lookup(deviceID)
+	if adapter == nil {
 		return model.ErrNotFound
 	}
 	if !adapter.Device().Capabilities.Audio {
@@ -69,12 +69,16 @@ func (c *AudioController) Drop(deviceID string) {
 
 // ForceOffAll 供一键安全停调用：关闭所有设备的声音采集并复位状态。
 func (c *AudioController) ForceOffAll() {
-	for _, adapter := range c.adapters {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = adapter.Audio(ctx, false)
-		cancel()
-	}
 	c.mu.Lock()
+	states := c.states
 	c.states = make(map[string]bool)
 	c.mu.Unlock()
+	for id, on := range states {
+		if adapter := c.lookup(id); on && adapter != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = adapter.Audio(ctx, false)
+			cancel()
+		}
+	}
 }
+func (c *AudioController) SetLookup(f func(string) protocol.Adapter) { c.lookup = f }

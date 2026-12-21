@@ -33,9 +33,12 @@ type BabyCryPlugin interface {
 type Registry struct {
 	safety *control.SafetyState
 
+	// 控制路径串行更新。取消任务后等待退出时不占用 mu。
+	update    sync.Mutex
 	mu        sync.Mutex
 	detectors map[string]Detector
 	enabled   bool
+	jobs      map[jobKey]*job
 }
 
 // NewRegistry 构造算法注册表。默认 enabled=false。
@@ -43,6 +46,7 @@ func NewRegistry(safety *control.SafetyState) *Registry {
 	return &Registry{
 		safety:    safety,
 		detectors: make(map[string]Detector),
+		jobs:      make(map[jobKey]*job),
 	}
 }
 
@@ -70,9 +74,7 @@ func (r *Registry) SetEnabled(ctx context.Context, enabled bool) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.enabled = enabled
+	r.SetEnabledInternal(enabled)
 	return nil
 }
 
@@ -83,43 +85,54 @@ func (r *Registry) Enabled() bool {
 	return r.enabled
 }
 
-// SetEnabledInternal 在构造期从持久化配置恢复算法开关，仅供 Hub 初始化调用。
-// 算法只产生提醒、不产生物理动作，且仍受自动化总开关与安全停约束，因此不要求人工会话。
+// SetEnabledInternal 供 Hub 恢复持久化设置。关闭本地检测不影响设备原生告警。
 func (r *Registry) SetEnabledInternal(enabled bool) {
+	r.update.Lock()
+	defer r.update.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.enabled = enabled
+	r.mu.Unlock()
+	if !enabled {
+		r.stopIf(func(k jobKey, _ *job) bool { return k.kind != deviceEvents })
+	}
 }
 
-// StartAll 启动所有已注册适配器。
-// 即使启用，算法也只产生提醒；自动化总开关与一键安全停仍可随时关闭。
+// StartAll 将注册插件纳入同一生命周期，重复调用不会为同一设备重复订阅。
 func (r *Registry) StartAll(ctx context.Context, devices []*model.Device, out chan<- model.Event) error {
+	r.update.Lock()
+	defer r.update.Unlock()
+	wanted := make(map[jobKey]jobSpec)
 	r.mu.Lock()
-	enabled := r.enabled
-	detectors := make([]Detector, 0, len(r.detectors))
-	for _, detector := range r.detectors {
-		detectors = append(detectors, detector)
-	}
-	r.mu.Unlock()
-	if !enabled || !r.safety.AutomationEnabled() {
-		return nil
-	}
-	for _, device := range devices {
-		if device == nil || !device.Enabled || !device.Capabilities.Events {
-			continue
-		}
-		for _, detector := range detectors {
-			if err := detector.Start(ctx, device, out); err != nil {
-				// 单个适配器失败不影响其他适配器，也不影响执行器安全默认态。
+	if r.enabled {
+		for _, d := range devices {
+			if d == nil || !d.Enabled || !d.Capabilities.Events || !deviceIDPattern.MatchString(d.ID) {
 				continue
+			}
+			for name, detector := range r.detectors {
+				key := jobKey{kind: plugin, id: d.ID, name: name}
+				if target, ok := detector.(*ONVIFEventDetector); ok {
+					// 直接读取源通道，断开时与 Hub 订阅使用相同的重连机制。
+					if target.id == d.ID && target.source != nil {
+						wanted[key] = jobSpec{events: target.source, device: model.Device{Protocol: model.ProtocolONVIF}}
+					}
+					continue
+				}
+				// 插件不接收流地址、设备名称或上次错误。
+				device := model.Device{ID: d.ID, Protocol: d.Protocol, Enabled: true, Capabilities: d.Capabilities}
+				wanted[key] = jobSpec{detector: detector, device: device}
 			}
 		}
 	}
+	r.mu.Unlock()
+	r.reconcile(ctx, wanted, out, true)
 	return nil
 }
 
-// CloseAll 关闭所有适配器。
+// CloseAll 同步结束所有任务，退出后才允许关闭或替换旧适配器。
 func (r *Registry) CloseAll() {
+	r.update.Lock()
+	defer r.update.Unlock()
+	r.stopIf(func(jobKey, *job) bool { return true })
 	r.mu.Lock()
 	detectors := make([]Detector, 0, len(r.detectors))
 	for _, detector := range r.detectors {

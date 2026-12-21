@@ -12,17 +12,24 @@ const (
 	ProtocolONVIF   Protocol = "onvif"
 	ProtocolGB28181 Protocol = "gb28181"
 	ProtocolXiaomi  Protocol = "xiaomi"
+	ProtocolXM      Protocol = "xm"
 )
 
 // Valid 判断协议值是否受支持。
 func (p Protocol) Valid() bool {
 	switch p {
-	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi:
+	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi, ProtocolXM:
 		return true
 	default:
 		return false
 	}
 }
+
+// RTSP 和 ONVIF 设备可为对讲单独选择回传协议。
+const (
+	TalkProtocolRTSP       = "rtsp"
+	TalkProtocolMultitrans = "multitrans"
+)
 
 // EventType 表示算法/设备事件类型。
 // 注意：baby_cry 仅用于提醒，禁止驱动任何执行器（见 algorithm/reminder.go）。
@@ -59,13 +66,16 @@ type Capabilities struct {
 // Device 是统一设备模型。
 // StreamURL 是平台侧流地址（通常由 go2rtc 生成）；原始源地址由协议适配器持有。
 type Device struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	Protocol     Protocol     `json:"protocol"`
-	StreamURL    string       `json:"stream_url"`
-	SubStreamURL string       `json:"sub_stream_url,omitempty"`
-	Enabled      bool         `json:"enabled"`
-	Capabilities Capabilities `json:"capabilities"`
+	TalkProtocol    string       `json:"talk_protocol,omitempty"`
+	ONVIFLowPreview bool         `json:"onvif_low_preview,omitempty"`
+	TranscodeH264   bool         `json:"transcode_h264"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	Protocol        Protocol     `json:"protocol"`
+	StreamURL       string       `json:"stream_url"`
+	SubStreamURL    string       `json:"sub_stream_url,omitempty"`
+	Enabled         bool         `json:"enabled"`
+	Capabilities    Capabilities `json:"capabilities"`
 	// StreamReady 表示流是否已在 go2rtc 成功注册并可尝试播放。
 	// 它取代前端"无 Online 字段就默认在线"的假象：只有真正注册成功才为 true。
 	StreamReady bool `json:"stream_ready"`

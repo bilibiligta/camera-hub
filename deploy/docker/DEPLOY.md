@@ -1,286 +1,133 @@
-# camera-hub Docker 部署说明
+# camera-hub 的 Docker 部署
 
-本目录提供 **Docker 方式**运行 camera-hub：Go 核心（本仓库 `core/`）+ go2rtc 流媒体分发，可选挂载录像目录。
-所有账号、密码、令牌均以 `${VAR}` 占位，**仓库内不含任何真实值**。
+此方案面向 Linux 上的 Docker Engine 与 Compose v2，使用宿主机网络，支持 amd64 和 arm64。以下命令除非另有说明，均在 `deploy/docker/` 执行。Home Assistant 加载项的安装步骤见 [加载项文档](../../camera_hub/DOCS.md)。
 
----
+## 1. 组件与前提
 
-## 1. 前置条件
+- `camera-hub-core:local` 从仓库的 `core/` 编译，使用 Go 1.26.6，内含 `web/` 和 FFmpeg。核心负责 Web UI、REST API、设备管理、录像、算法和可选的 GB28181 平台服务。
+- `camera-hub-go2rtc:local` 使用仓库中的 `camera_hub/bin/go2rtc-amd64` 或 `go2rtc-arm64`，内含 FFmpeg。该版本与加载项共用，保留项目依赖的媒体和设备控制能力。
+- 首次构建需要访问基础镜像仓库、Go 模块源和 Alpine 软件源。两个运行容器都使用 UID/GID `10001:10001`。相对挂载路径以 Compose 文件所在目录为准。
 
-- Docker Engine 24+ 与 Docker Compose v2（`docker compose version` 可验证）。
-- 已由 connectivity 成员产出可编译的 `core/`（含 `go.mod`、`cmd/` 主包）。
-- 摄像头与宿主机网络互通；摄像头位于独立 IoT 网段（见第 7 节）。
+## 2. 首次启动
 
-目录结构：
+以下步骤适用于新安装。已有用户先看第 6 节，以免误改现有配置。请先将管理端口限制在受信网络内，首次打开时将由访问者创建管理员。
 
+```sh
+# 从仓库根目录进入
+cd deploy/docker
+umask 077
+cp -n .env.example .env
+mkdir -p config record recordings
+if [ ! -e config/go2rtc.yaml ]; then
+  printf 'streams: {}\n' > config/go2rtc.yaml
+fi
+sudo chown 10001:10001 config config/go2rtc.yaml record recordings
 ```
-camera-hub/
-├── core/                       # Go 核心源码（由 connectivity 成员维护）
-└── deploy/docker/
-    ├── Dockerfile
-    ├── docker-compose.yml
-    ├── .env.example
-    └── DEPLOY.md
+
+按需编辑 `.env`。如果更改了挂载路径，请在实际路径准备目录和 `go2rtc.yaml`。第一次启动时，核心仅在缺少 `config/config.yaml` 时复制 [默认模板](default.yaml)，保留其中的环境变量引用。需要自定义配置时可编辑宿主机上的副本。
+
+```sh
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps
 ```
 
----
+通过宿主机的内网地址和默认端口 `8080` 打开 Web UI，设置管理员账号和至少 12 位的密码。对讲需要 HTTPS 或 localhost 以及浏览器麦克风授权。使用 HTTPS 反向代理时仍需允许浏览器到宿主机的 WebRTC 媒体连接。
 
-## 2. 部署步骤
+从仓库根目录执行等效命令时，显式指定环境文件可避免误读工作目录下的其他配置。
 
-所有命令在**项目根目录 `camera-hub/`** 执行（构建上下文需能读到 `core/`）。
+```sh
+docker compose --env-file deploy/docker/.env -f deploy/docker/docker-compose.yml up -d --build
+```
 
-1. **准备配置文件**
+## 3. 网络与端口
 
-   ```bash
-   cd deploy/docker
-   cp .env.example .env          # 然后编辑 .env，填入本地 MQTT / 小米等凭据
-   mkdir -p config record
-   ```
+两项服务均使用 `network_mode: host`。先检查端口占用，尤其是宿主机已有其他 go2rtc 实例时。宿主机防火墙应只放行需要的来源。
 
-   编辑 `.env` 中的占位项；留空的凭据保持为空即可（对应功能禁用），切勿把真实凭据提交进版本库。
-   建议将 `.env`、`config/`、`record/` 加入 `.gitignore`。
+| 默认端口 | 服务 | 允许的来源 |
+|---|---|---|
+| 8080/TCP | Web UI 和 REST API | 受信管理网或反向代理 |
+| 1984/TCP、8554/TCP | go2rtc API 和 RTSP | 仅宿主机回环 |
+| 8555/TCP、UDP | WebRTC 媒体 | 使用预览的客户端 |
+| 5060/UDP、TCP | GB28181 注册和信令 | 启用后，仅摄像头网段 |
+| 30000–30050 | GB28181 RTP 端口池 | 启用后，按所选 UDP 或 TCP 传输放行 |
+| 19850/TCP | GB28181 本地媒体源 | 启用后，仅宿主机回环 |
 
-2. **准备 go2rtc 配置**
+go2rtc 先加载可写的 `config/go2rtc.yaml`，再加载镜像内的 [共用网络配置](../../camera_hub/relay-local.yaml)。后者将 API 和 RTSP 限定到 `127.0.0.1`，WebRTC 监听 `:8555`，默认不使用公网 STUN。保留 go2rtc 默认 API 路径和回环访问方式，避免自定义认证或路径导致健康检查失败。请勿把管理端口映射到公网。
 
-   在 `deploy/docker/config/go2rtc.yaml` 写入最小可用配置（流由核心通过 API 动态管理）：
+`CAMERA_HUB_HTTP_ADDR` 可改为具体内网地址和端口。修改后重建容器即可，宿主机网络不需要额外设置端口映射。自定义 `config.yaml` 时，确认 `server.listen` 和 `go2rtc.api_url` 保留了相应的环境变量引用或将值同步更新。
 
-   ```yaml
-   streams: {}
-   ```
+## 4. 持久化和权限
 
-3. **构建并启动**
+| 宿主机选项 | 默认宿主路径 | 容器路径和用途 |
+|---|---|---|
+| `CONFIG_PATH` | `./config` | 核心可写挂载至 `/app/config`，go2rtc 仅挂载其中的 `go2rtc.yaml` 至 `/config/go2rtc.yaml` |
+| `RECORD_PATH` | `./record` | 两个容器保留原有 `/record` 临时目录 |
+| `RECORDING_PATH` | `./recordings` | 核心录像目录 `/data/recordings`，支持宿主机已挂载的 NAS |
 
-   ```bash
-   # 回到项目根目录
-   cd ../..
-   docker compose -f deploy/docker/docker-compose.yml up -d --build
-   ```
+核心启动参数将 `auth_users.json`、`devices.json`、`settings.json` 和 `embed_tokens.json` 固定在配置目录。录像计划文件 `settings.json.recording.json` 与设置文件同目录。上述文件按需创建。配置目录需要允许容器用户创建、替换文件。保留原有 `go2rtc.yaml` 时也需允许该用户读写，建议文件权限为 `0600`、目录权限为 `0700`。不要对整块 NAS 递归修改属主。
 
-   若 `core/cmd/` 主包目录名不是 `camera-hub`，在 `.env` 中把 `MAIN_PKG` 改为实际路径（例如 `./cmd/hub`）。
+本地设备文件、媒体配置、`.env` 和备份可能包含敏感信息。限制读取权限，避免提交、公开或在排查时复制完整内容。仓库根目录 `.dockerignore` 仅允许构建所需的源码、前端资源、预编译媒体程序和部署模板进入构建上下文。
 
-4. **查看状态与日志**
+## 5. 验证
 
-   ```bash
-   docker compose -f deploy/docker/docker-compose.yml ps
-   docker compose -f deploy/docker/docker-compose.yml logs -f camera-hub
-   ```
+```sh
+docker compose ps
+docker compose exec camera-hub id
+docker compose exec go2rtc id
+docker compose exec camera-hub sh -ec 'test -w /app/config && test -w /data/recordings && command -v ffmpeg'
+docker compose exec go2rtc sh -ec 'test -f /config/go2rtc.yaml && test -w /config/go2rtc.yaml && command -v ffmpeg'
+curl -fsS -o /dev/null http://127.0.0.1:1984/api/streams
+curl -fsS -o /dev/null http://127.0.0.1:8080/
+```
 
-停止/清理：`docker compose -f deploy/docker/docker-compose.yml down`（默认保留 `record/` 数据）。
+更改监听地址后按实际地址检查。两个进程应使用 UID 10001。Compose 等待 go2rtc 健康检查成功后再启动核心。上述命令验证服务响应和权限，设备接入后还需检查实际画面、浏览器静音开关、手动录像及回放。完成首次设置后再次启动容器，确认仍能用已设账号登录且设备列表保留。
 
----
+## 6. 升级、回滚与备份
 
-## 3. 端口说明
+1. 在旧版本仍运行时确认账号、设备、设置和录像实际写入位置。若旧容器把数据写在未挂载的目录，先用 `docker compose cp` 将相应文件复制到受保护的本地备份目录，再替换容器。
+2. 停止录制并执行 `docker compose stop`，备份原镜像版本信息、编排文件、`.env`、配置和需要保留的录像。NAS 数据单独备份。
+3. 保留原有 `.env`、配置和挂载路径。原先只读的 `config/` 需要改成 UID 10001 可写。检查已有 `config.yaml`，将旧账号、设备、设置和令牌文件放到第 4 节约定位置，避免首启时重新创建管理员。不要用模板覆盖已有文件。
+4. 用新版本执行第 2、5 节的构建和验证命令。回滚时先停止服务，恢复匹配版本的镜像或源码、配置和状态备份，再重新启动。
+5. `docker compose down` 会删除容器，宿主机挂载的数据仍保留。文件式绑定挂载的 `go2rtc.yaml` 如被编辑器替换，请用 `docker compose up -d --force-recreate` 重新挂载。
 
-采用 `network_mode: host`，容器直接复用宿主机端口，便于 GB28181/ONVIF 的 UDP 发现与设备接入。
+## 7. 可选功能
 
-| 端口 | 服务 | 用途 | 是否应对公网开放 |
-|------|------|------|------------------|
-| 8080 | camera-hub | REST API `/api/v1` + Web UI | **否**，仅内网/VPN 访问 |
-| 1984 | go2rtc | HTTP API / WebRTC 信令 | **否** |
-| 8554 | go2rtc | RTSP 流输出 | **否** |
-| UDP 端口范围 | go2rtc/GB28181 | 媒体流与设备注册（依核心实现） | **否**，仅摄像头网段 |
+### GB28181 平台服务
 
-> 修改核心监听端口：改 `.env` 的 `CAMERA_HUB_HTTP_ADDR`（如 `:9090`），并同步 `Dockerfile`/`compose` 的 `EXPOSE`/文档。
+在 `.env` 设置 `CAMERA_HUB_GB28181_ENABLED=true`，填写独立的 `CAMERA_HUB_GB28181_PASSWORD` 并保留严格认证。不要复用设备管理密码。平台编号须为 20 位，设备端应填写同一编号、域、注册密钥以及宿主机可达的 IPv4 地址和 SIP 端口。多网卡环境可将 `CAMERA_HUB_GB28181_SIP_LISTEN` 设为摄像头网段对应的本机 IPv4 和端口。
 
----
+`CAMERA_HUB_GB28181_MEDIA_TRANSPORT` 支持 `udp`、`tcp-passive` 和 `tcp-active`，默认 `udp`。自动点流默认关闭，需要时设置 `CAMERA_HUB_GB28181_AUTO_PLAY_ON_REGISTER=true`。环境变量优先于 `config.yaml` 中的对应字段。要沿用文件设置，请移除相应的环境变量行。
 
-## 4. 权限说明
+执行 `docker compose up -d` 应用环境变量，在管理界面确认国标服务运行、设备注册和目录上线，再选择通道预览。密钥为空、端口冲突或配置无效时国标服务会拒绝启动，其他协议仍可独立工作。
 
-- 镜像运行时使用**非 root 用户** `hub`（UID/GID 10001），在 `Dockerfile` 中通过 `USER hub:hub` 强制切换。
-- 配置目录 `./config` 以 `:ro` 只读挂载；录像目录 `./record` 可写。
-- 若宿主机出现 permission denied，需保证挂载目录对 UID 10001 可写：
+### MQTT 与小米
 
-  ```bash
-  chown -R 10001:10001 record
-  ```
-
-- 容器不申请 `privileged`，不挂载宿主机 `/dev`、`/proc` 等敏感路径；如需 GPU 硬件加速，应按需单独授权设备节点（见 HAOS 文档），默认关闭。
-
----
-
-## 5. 验证方法
-
-1. **镜像构建成功**
-
-   ```bash
-   docker image inspect camera-hub-core:local --format '{{.Id}}'
-   ```
-
-2. **核心健康检查**（按核心实际实现的健康端点；若无 `/healthz`，用根路径或 API 版本接口）
-
-   ```bash
-   curl -fsS http://127.0.0.1:8080/api/v1/ || echo "检查 API 是否就绪"
-   ```
-
-3. **go2rtc 就绪**
-
-   ```bash
-   curl -fsS http://127.0.0.1:1984/api/version
-   ```
-
-4. **非 root 验证**（容器内进程用户）
-
-   ```bash
-   docker compose -f deploy/docker/docker-compose.yml exec camera-hub id
-   # 期望 uid=10001(hub) gid=10001(hub)
-   ```
-
-5. **YAML 语法校验**（部署前）
-
-   ```bash
-   docker compose -f deploy/docker/docker-compose.yml config --quiet && echo "compose OK"
-   ```
-
-6. **网络隔离自检**
-
-   ```bash
-   ss -lntup | grep -E ':8080|:1984|:8554'
-   # 确认只监听内网/回环，未绑定公网 0.0.0.0 对外部暴露管理端口
-   ```
-
----
-
-## 6. 升级、回滚与备份（变更前必须先备份）
-
-**铁律：任何镜像升级、配置迁移或加载项变更之前，先确认存在“当天”的完整备份，否则不操作。**
-
-1. **备份**（升级/迁移前执行）
-
-   ```bash
-   # 备份编排与环境变量（.env 含凭据，妥善离线保存）
-   cp deploy/docker/docker-compose.yml deploy/docker/docker-compose.yml.bak
-   cp deploy/docker/.env deploy/docker/.env.bak
-
-   # 备份配置与录像
-   tar czf camera-hub-backup-$(date +%F).tar.gz \
-     -C deploy/docker config record
-   ```
-
-2. **升级**：修改镜像 tag 或 `.env` 后 `docker compose ... up -d --build`，随后跑第 5 节验证。
-
-3. **回滚**：恢复备份文件后
-
-   ```bash
-   docker compose -f deploy/docker/docker-compose.yml down
-   cp deploy/docker/docker-compose.yml.bak deploy/docker/docker-compose.yml
-   cp deploy/docker/.env.bak deploy/docker/.env
-   tar xzf camera-hub-backup-<日期>.tar.gz -C deploy/docker
-   docker compose -f deploy/docker/docker-compose.yml up -d --build
-   ```
-
-4. **恢复演练**：在备用环境用上述备份做一次完整恢复验证，确认录像与配置可读，再执行真实变更。
-
----
-
-## 7. 网络隔离与安全建议
-
-- **摄像头网段独立**：将摄像头划入独立 IoT VLAN/网段，与办公/个人主网分离；仅放行核心与 go2rtc 所需的 RTSP(554)、ONVIF、GB28181 端口，默认禁止 IoT 网段主动访问主网。
-- **管理端口不上公网**：8080/1984/8554 仅在内网监听，或通过 VPN / 反向代理 + 认证访问；**不要**在路由器做管理端口的公网映射。
-- **防火墙最小放行**：只从需要的网段访问核心 API；MQTT 走内网地址，不暴露到公网。
-- **凭据本地化**：小米账号、MQTT 密码等只在 `.env` 本地填入，不提交、不上云、不写入镜像层。
-- **远程访问**：优先使用 VPN 或受管隧道，而非端口转发直连管理界面。
-- **固件与镜像**：摄像头固件与基础镜像定期更新，更新前同样遵循第 6 节备份铁律。
-
----
+默认关闭 MQTT。使用默认配置模板时，将 `CAMERA_HUB_MQTT_ENABLED` 设为 `true` 并填写内网代理主机、端口和相应凭据。当前核心使用固定的 `camera_hub/` 主题前缀，仅向代理发布事件、提醒和安全停用状态，不订阅控制命令。保留旧的 `CAMERA_HUB_TOPIC_PREFIX` 和小米相关变量以兼容原有部署。小米登录由管理界面发起，模板里的账号和密码可留空。
 
 ## 8. 故障排查
 
-| 现象 | 排查方向 |
-|------|----------|
-| 核心起不来 | 看 `logs camera-hub`；检查 `MAIN_PKG` 是否匹配 `core/cmd/` 目录名 |
-| 拉流失败 | 确认摄像头网段可达、`go2rtc.yaml` 正确、`curl 127.0.0.1:1984/api/version` |
-| 挂载目录权限错误 | 按第 4 节 `chown 10001:10001` |
-| 端口冲突 | `ss -lntup` 检查 8080/1984/8554 是否被占用，调整 `.env` 端口 |
-| 设备发现不到 | 检查 host 网络、防火墙 UDP 放行、摄像头与宿主机是否同 IoT 网段 |
-| 录像目录写不进 NAS | 见第 9 节：确认宿主已挂载、`RECORDING_PATH` 指向正确、NAS 端允许 UID 10001 写入 |
-| NAS 断网后录像卡住 | 见第 9 节“网络断开时的行为”：调整 `timeo`/`retrans` 或改用 soft mount |
+| 现象 | 检查项 |
+|---|---|
+| 构建缺少文件 | 使用完整仓库，确认两个架构对应的 go2rtc 文件和共用网络配置存在，构建上下文为仓库根目录 |
+| 提示绑定源文件不存在 | 在实际 `CONFIG_PATH` 中创建普通文件 `go2rtc.yaml`，内容可为 `streams: {}` |
+| go2rtc 不健康 | 检查 1984、8554、8555 的占用和用户配置中的 API 认证、路径，按第 5 节检查回环服务 |
+| 管理员无法保存或重启后丢失 | 核对配置目录的挂载路径、UID、可写权限和旧文件位置 |
+| 有页面但无法播放 | 核对浏览器到宿主机 8555 的连通性、设备在线状态和媒体编码 |
+| 国标无法注册 | 核对 SIP 监听地址和端口、认证密钥、平台编号和域，确认设备能到达宿主机 |
+| 录像未写入 NAS | 确认宿主机挂载来源和 UID 10001 权限，检查 Web 设置中的容器内录像路径 |
 
----
+## 9. 录像到 NAS
 
-## 9. 录像到 NAS（局域网 NAS 存储）
+先将 NAS 的 NFS 或 SMB 共享挂载至宿主机，再将其绝对路径填入 `RECORDING_PATH`。旧版宿主机挂载脚本的 `NAS_*` 变量仍保留，Compose 本身只使用已挂载的路径。SMB 凭据应由宿主机受限的凭据文件管理。
 
-### 9.1 设计说明
+以下示例假定挂载点为 `/mnt/nas/cameras`。先确认文件系统来源和类型确为目标共享。若共享未挂载，直接启动容器可能把录像写入宿主机本地磁盘。
 
-- **Go 核心零第三方依赖，不实现 SMB/NFS 客户端。** NAS 挂载完全由**部署层**完成：宿主把 NAS 共享挂成一个本地目录，compose 再把它 bind mount 到容器固定路径 `/data/recordings`。
-- 核心只认一个可配置本地路径：环境变量 `CAMERA_HUB_RECORD_PATH=/data/recordings`，往里写录像，**不感知底层是不是 NAS**。
-- **每台摄像头独立配置保留天数 / 容量上限**：由核心在其录像根路径下按设备 ID 建子目录并按配置执行清理策略（属核心配置范畴，见 `core/config.example.yaml`）。部署层只提供根路径与挂载，不实现清理逻辑。
-- go2rtc 的 `/record` 是本地临时/快照目录，与 NAS 录像相互独立。
-
-### 9.2 挂载步骤（选 NFS，写清一种）
-
-以下示例均为**占位符**（`<...>`），无真实值。
-
-1. **在 NAS 服务器端导出共享**：把给录像用的目录导出给本宿主机，并允许 UID/GID `10001`（核心进程用户）写入。推荐在服务器端把该目录属主设为 `10001:10001`，避免用 `no_root_squash`。
-
-2. **在宿主安装客户端并建挂载点**：
-
-   ```bash
-   sudo apt-get install -y nfs-common      # Debian/Ubuntu
-   sudo mkdir -p <HOST_MOUNT_DIR>          # 例如 /mnt/nas/cameras
-   ```
-
-3. **写入 `/etc/fstab`**（占位示例，`<HOST_MOUNT_DIR>` 与 `.env` 的 `RECORDING_PATH` 取同一个宿主目录）：
-
-   ```fstab
-   # <file system>                 <mount point>      <type>  <options>                                              <dump> <pass>
-   <NAS_HOST>:/<EXPORT_PATH>       <HOST_MOUNT_DIR>   nfs4    defaults,_netdev,nofail,x-systemd.automount,timeo=30,retrans=3  0  0
-   ```
-
-   - `_netdev`：等网络就绪后再挂载；`nofail`：NAS 不可用时宿主照常启动；`x-systemd.automount`：按需挂载。
-   - `timeo` / `retrans`：限制断网重试时长，避免核心写入长时间阻塞。
-
-4. **应用并验证挂载**：
-
-   ```bash
-   sudo mount -a
-   findmnt -T <HOST_MOUNT_DIR>      # 确认来源为 NAS、目标为本地挂载点
-   ```
-
-5. **在 `.env` 里设 `RECORDING_PATH` 为同一个宿主目录**：
-
-   ```env
-   RECORDING_PATH=<HOST_MOUNT_DIR>
-   ```
-
-6. **重启编排使挂载生效**：
-
-   ```bash
-   docker compose -f deploy/docker/docker-compose.yml up -d --force-recreate camera-hub
-   ```
-
-> **改用 SMB/CIFS（可选，与 NFS 二选一）**：把 fstab 首列改为 `//<NAS_HOST>/<SHARE>`、类型改为 `cifs`，并把凭据放到仅 root 可读的占位文件（如 `/etc/camera-hub-nas.creds`，内容 `username=<NAS_USER>` / `password=<NAS_PASSWORD>`，均占位），选项加 `credentials=/etc/camera-hub-nas.creds,vers=3.0,iocharset=utf8,_netdev,nofail`。凭据文件不入库、不外发。
-
-### 9.3 权限（核心进程 UID 10001）
-
-- 镜像以非 root 用户 `hub`（UID/GID **10001**）运行；它写 `/data/recordings` 时，底层就是宿主挂载目录里的 `10001` 身份。
-- NFS 采用服务器端 UID 映射：确保 NAS 导出目录对 UID/GID `10001` 可写（推荐属主设为 `10001:10001`）。若必须做身份 squash，可用 `all_squash,anonuid=10001,anongid=10001`（按实际 NAS 系统调整），不要依赖 root 权限。
-- 不要在容器里 `chown` NFS 挂载根来“修权限”——应到 NAS 服务器端调整属主/导出选项。
-
-### 9.4 验证方法
-
-```bash
-# 1) 宿主：确认 NAS 已挂载到 RECORDING_PATH 对应目录
-findmnt -T "${RECORDING_PATH}"
-
-# 2) 容器：以核心用户（UID 10001）做写测试
-docker compose -f deploy/docker/docker-compose.yml exec camera-hub \
-  sh -c 'touch /data/recordings/.write_test && rm -f /data/recordings/.write_test && echo WRITE_OK'
-
-# 3) 观察录像是否落到 NAS：查看是否出现以设备 ID 命名的子目录
-ls -lah "${RECORDING_PATH}"
-
-# 4) 确认核心收到的是 NAS 路径
-docker compose -f deploy/docker/docker-compose.yml exec camera-hub printenv CAMERA_HUB_RECORD_PATH
-# 期望 /data/recordings
+```sh
+findmnt --mountpoint /mnt/nas/cameras
+# 确认挂载后，在 .env 设置 RECORDING_PATH=/mnt/nas/cameras
+docker compose up -d --force-recreate camera-hub
+docker compose exec camera-hub sh -ec 'test -w /data/recordings'
 ```
 
-出现 `WRITE_OK` 且能看到设备子目录，即表示核心录像已写入 NAS。
-
-### 9.5 网络断开时的行为与注意事项
-
-- **NFS 默认 hard mount**：网络中断时写操作会重试并可能**阻塞**，核心录像线程可能短时卡住；链路恢复后自动续写。已通过 `timeo`/`retrans` 限制阻塞时长；若业务上更看重“不卡主服务”，可改用 `soft`（超时返回错误、可能丢失该段录像）。
-- **核心侧预期**：录像写入失败应只影响录像本身并记录日志，不应导致核心主服务或流分发崩溃（具体实现由 core 成员负责）。
-- **开机/断网恢复**：`_netdev` + `nofail` + `x-systemd.automount` 保证 NAS 未就绪时宿主与容器仍能启动；网络恢复后按需挂载，新录像自动继续写入 NAS。中断期间的录像是否补录取决于核心与 go2rtc 的缓冲策略。
-- **容量与保留天数**：逐设备策略由核心配置管理；请确保 NAS 共享有足够空间，并为核心保留清理策略留出余量，避免 NAS 写满影响其他服务。
-- **备份策略调整**：NAS 录像不再位于本地 `./record`，第 6 节的 `tar` 备份只覆盖配置与本地目录；**NAS 录像应由 NAS 自身的快照/RAID/异地备份负责**，不要误以为本地 tar 已包含录像。
-- **网络隔离**：NAS 与管理网/摄像头网之间按最小放行原则配置，录像共享仅对本宿主机开放，不暴露到公网。
+NAS 端应允许 UID/GID 10001 写入。保留容器内录像路径 `/data/recordings`。实际录制一段并在共享上核对文件和回放结果。NFS 硬挂载在网络故障时可能持续重试并阻塞写入，恢复后检查录像分片和剩余容量。请勿将 NAS 账户或密码填入镜像构建参数。

@@ -101,7 +101,7 @@ func (s *Server) authorizeEmbed(w http.ResponseWriter, r *http.Request, required
 // 关键：只在校验通过后调用，且 UserID 带 "embed:" 前缀以便审计区分于真人在 Web UI 的操作。
 // 控制器内部的 SafetyState / 冷却 / 控制锁 / 时长上限一概不绕过。
 func embedSessionContext(r *http.Request, tokenID string) context.Context {
-	return control.WithHumanSession(r.Context(), "embed:"+tokenID, model.RoleAdmin)
+	return control.WithAuthenticatedSession(r.Context(), "embed:"+tokenID, model.RoleAdmin, "embed:"+tokenID)
 }
 
 // handleEmbedTokens 提供管理员令牌管理：

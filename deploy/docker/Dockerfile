@@ -1,51 +1,55 @@
 # syntax=docker/dockerfile:1
-# camera-hub Go 核心镜像：多阶段构建 + 静态编译 + 运行时非 root。
-# 构建上下文必须是项目根目录 camera-hub/（因为要 COPY core/），详见 DEPLOY.md。
-
-# ---------------- 阶段 1：编译 ----------------
-FROM golang:1.22-alpine AS builder
-
+# 从仓库根目录构建。Compose 分别选择 relay 与 runtime 两个目标。
+FROM --platform=$BUILDPLATFORM golang:1.26.6-alpine AS builder
+ENV GOTOOLCHAIN=local
 WORKDIR /src
-
-# 复制 Go 核心源码（含 go.mod；go.sum 若已生成会一并复制）。
-# 未强制依赖 go.sum，便于在 core/ 尚未最终定稿时也能构建。
-COPY core/ ./
-
-# 可覆盖：主包路径。默认对应快照约定的 core/cmd/camera-hub。
-# 若 connectivity 成员调整了 cmd 目录名，用 --build-arg MAIN_PKG=./cmd/<name> 覆盖。
+COPY core/go.mod core/go.sum ./
+RUN go mod download
+COPY core/cmd/ ./cmd/
+COPY core/internal/ ./internal/
 ARG MAIN_PKG=./cmd/camera-hub
+ARG TARGETARCH
+RUN case "${TARGETARCH}" in amd64|arm64) ;; *) echo "unsupported architecture"; exit 1 ;; esac && \
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build \
+    -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \
+    -o /out/camera-hub "${MAIN_PKG}"
 
-# CGO_ENABLED=0 生成纯静态二进制，运行时无需 Go 工具链。
-# -trimpath / -ldflags="-s -w" 减小体积并去掉本地路径与符号表。
-RUN CGO_ENABLED=0 GOOS=linux go build \
-    -trimpath \
-    -ldflags="-s -w -buildid=" \
-    -o /out/camera-hub \
-    "${MAIN_PKG}"
-
-# ---------------- 阶段 2：运行 ----------------
-FROM alpine:3.20 AS runtime
-
-# ca-certificates：小米/HTTPS 出站所需；tzdata：时区数据库。
-# 创建非 root 用户 hub（UID/GID 10001），遵循最小权限原则。
-RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -S -g 10001 hub \
-    && adduser -S -u 10001 -G hub -h /app hub
-
-WORKDIR /app
-
-COPY --from=builder /out/camera-hub /app/camera-hub
-
-# 预建配置（只读挂载）与录像（可写挂载）目录并授权给非 root 用户。
-RUN mkdir -p /app/config /record \
-    && chown -R hub:hub /app /record
-
-# 显式切换到非 root 用户，容器内进程不得以 root 运行。
-USER hub:hub
-
+FROM alpine:3.24 AS base
+COPY camera_hub/THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 ENV TZ=Asia/Shanghai
+RUN apk add --no-cache ca-certificates tzdata ffmpeg \
+    && addgroup -S -g 10001 hub \
+    && adduser -S -H -u 10001 -G hub -h /app hub \
+    && mkdir -p /app/config /config /record /data/recordings \
+    && chown hub:hub /app/config /config /record /data/recordings
 
-# camera-hub REST API + Web UI 默认监听端口（可通过 CAMERA_HUB_HTTP_ADDR 覆盖）。
-EXPOSE 8080
+# 与 HAOS 加载项共用 go2rtc 构建及网络配置。首个 -c 是用户配置的写入目标。
+FROM base AS relay
+ARG TARGETARCH
+COPY --chmod=0755 camera_hub/bin/go2rtc-${TARGETARCH} /usr/local/bin/go2rtc
+COPY camera_hub/go2rtc.sha256 /etc/camera-hub/go2rtc.sha256
+RUN set -eu; \
+    hash="$(sed 's/\r$//' /etc/camera-hub/go2rtc.sha256 | awk -v name="go2rtc-${TARGETARCH}" '$2 == name { print $1 }')"; \
+    test -n "$hash"; \
+    printf '%s  /usr/local/bin/go2rtc\n' "$hash" | sha256sum -c -
+COPY camera_hub/relay-local.yaml /etc/camera-hub/relay-local.yaml
+WORKDIR /config
+USER hub:hub
+EXPOSE 8555/tcp 8555/udp
+ENTRYPOINT ["/usr/local/bin/go2rtc", "-c", "/config/go2rtc.yaml", "-c", "/etc/camera-hub/relay-local.yaml"]
 
-ENTRYPOINT ["/app/camera-hub"]
+# 单独执行 docker build 时，默认产物仍为核心镜像。
+FROM base AS runtime
+WORKDIR /app
+COPY --from=builder /out/camera-hub /app/camera-hub
+COPY web/ /app/web/
+COPY deploy/docker/default.yaml /etc/camera-hub/default.yaml
+COPY --chmod=0755 deploy/docker/start-core.sh /usr/local/bin/start-core
+RUN sed -i 's/\r$//' /usr/local/bin/start-core
+ENV CAMERA_HUB_HTTP_ADDR=:8080 \
+    CAMERA_HUB_GO2RTC_URL=http://127.0.0.1:1984 \
+    CAMERA_HUB_CONFIG_PATH=/app/config \
+    CAMERA_HUB_RECORD_PATH=/data/recordings
+USER hub:hub
+EXPOSE 8080/tcp
+ENTRYPOINT ["/usr/local/bin/start-core"]

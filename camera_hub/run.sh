@@ -4,6 +4,7 @@
 # 不修改 Home Assistant 现有配置，不触碰 Supervisor。
 
 set -euo pipefail
+umask 077
 
 # ---------------- 读取加载项配置 ----------------
 MQTT_HOST="$(bashio::config 'mqtt_host')"
@@ -11,8 +12,6 @@ MQTT_PORT="$(bashio::config 'mqtt_port')"
 MQTT_USER="$(bashio::config 'mqtt_user')"
 MQTT_PASS="$(bashio::config 'mqtt_password')"
 TOPIC_PREFIX="$(bashio::config 'topic_prefix')"
-XIAOMI_ACCOUNT="$(bashio::config 'xiaomi_account')"
-XIAOMI_PASSWORD="$(bashio::config 'xiaomi_password')"
 HTTP_PORT="$(bashio::config 'http_port')"
 RECORD_PATH="$(bashio::config 'record_path')"           # go2rtc 本地临时/快照目录
 RECORDING_PATH="$(bashio::config 'recording_path')"     # 核心录像根路径（可指向 /share 下的 NAS 挂载）
@@ -28,13 +27,13 @@ GB28181_STRICT_AUTH="$(bashio::config 'gb28181_strict_auth')"
 
 # ---------------- 导出给核心进程 ----------------
 export CAMERA_HUB_HTTP_ADDR=":${HTTP_PORT}"
+export CAMERA_HUB_MQTT_ENABLED=false
+if [ -n "${MQTT_HOST}" ]; then export CAMERA_HUB_MQTT_ENABLED=true; fi
 export CAMERA_HUB_MQTT_HOST="${MQTT_HOST}"
 export CAMERA_HUB_MQTT_PORT="${MQTT_PORT}"
 export CAMERA_HUB_MQTT_USER="${MQTT_USER}"
 export CAMERA_HUB_MQTT_PASS="${MQTT_PASS}"
 export CAMERA_HUB_TOPIC_PREFIX="${TOPIC_PREFIX}"
-export CAMERA_HUB_XIAOMI_ACCOUNT="${XIAOMI_ACCOUNT}"
-export CAMERA_HUB_XIAOMI_PASSWORD="${XIAOMI_PASSWORD}"
 # 核心录像根路径只认一个本地路径：recording_path（部署层负责把 NAS 挂到该路径）
 export CAMERA_HUB_RECORD_PATH="${RECORDING_PATH}"
 export CAMERA_HUB_GO2RTC_URL="http://127.0.0.1:1984"
@@ -72,6 +71,11 @@ server:
 go2rtc:
   enabled: true
   api_url: "${CAMERA_HUB_GO2RTC_URL}"
+mqtt:
+  enabled: "${CAMERA_HUB_MQTT_ENABLED}"
+  broker_url: "${CAMERA_HUB_MQTT_HOST}:${CAMERA_HUB_MQTT_PORT}"
+  username: "${CAMERA_HUB_MQTT_USER}"
+  password: "${CAMERA_HUB_MQTT_PASS}"
 record:
   dir: "${CAMERA_HUB_RECORD_PATH}"
 gb28181:
@@ -89,20 +93,26 @@ fi
 # 持久化文件绝对路径：通过命令行参数强制覆盖，优先级高于 config.yaml。
 # 这样即使 /data/camera-hub/config.yaml 是旧版本（无持久化路径）也能正确写盘，
 # 避免相对路径在非 root 用户的工作目录下不可写导致首启设置失败。
-PERSIST_ARGS="-user-file ${CONF_DIR}/auth_users.json -devices-file ${CONF_DIR}/devices.json -settings-file ${CONF_DIR}/settings.json"
+PERSIST_ARGS=(-user-file "${CONF_DIR}/auth_users.json" -devices-file "${CONF_DIR}/devices.json"
+  -settings-file "${CONF_DIR}/settings.json" -embed-token-file "${CONF_DIR}/embed_tokens.json")
 
-# ---------------- 非 root 执行 ----------------
-# 新版 base 镜像（3.24）：无 su-exec、无 gosu；setpriv 是 BusyBox 版不支持 --reuid。
-# 可行方案：s6-setuidgid + 用户名 abc（Dockerfile 构建时已创建，UID/GID 1000）。
-# 对 /share 上的 NAS 挂载点执行 chown 可能被拒绝，失败时忽略，由 NAS 端保证 UID 1000 可写。
-chown -R abc:abc "${CONF_DIR}" "${RECORD_PATH}" "${RECORDING_PATH}" 2>/dev/null || true
-if command -v s6-setuidgid >/dev/null 2>&1 && id abc >/dev/null 2>&1; then
-  RUNAS="s6-setuidgid abc"
-elif command -v gosu >/dev/null 2>&1 && id abc >/dev/null 2>&1; then
-  RUNAS="gosu abc"
+# 只更新配置目录与录像根本身，不递归改动用户挂载的 NAS 内容。
+chown abc:abc "${CONF_DIR}" "${CONF_DIR}/config.yaml" "${CONF_DIR}/go2rtc.yaml"
+chmod 700 "${CONF_DIR}"
+chmod 600 "${CONF_DIR}/config.yaml" "${CONF_DIR}/go2rtc.yaml"
+for folder in "${RECORD_PATH}" "${RECORDING_PATH}"; do
+  case "$folder" in
+    /data/*) chown abc:abc "$folder" || true ;;
+  esac
+done
+if command -v s6-setuidgid >/dev/null 2>&1; then
+  RUNAS=(s6-setuidgid abc)
+elif command -v su-exec >/dev/null 2>&1; then
+  RUNAS=(su-exec abc)
+elif command -v gosu >/dev/null 2>&1; then
+  RUNAS=(gosu abc)
 else
-  bashio::log.warning "No working privilege-drop tool/user; running as root (fallback)"
-  RUNAS=""
+  bashio::exit.nok "Missing privilege-drop utility"
 fi
 
 # 按架构选择二进制
@@ -118,16 +128,28 @@ GO2RTC_BIN="/opt/camera-hub/bin/go2rtc-${SUFFIX}"
 
 [ -x "${CORE_BIN}" ] || bashio::exit.nok "Missing binary: ${CORE_BIN}"
 
-# go2rtc 按需后台启动
+# 中继不需要国标、MQTT 或 Supervisor 的凭据。等本机 API 就绪再登记流。
 if bashio::config.true 'go2rtc_enabled'; then
-  if [ -x "${GO2RTC_BIN}" ]; then
-    bashio::log.info "Starting go2rtc (${SUFFIX})"
-    ${RUNAS} "${GO2RTC_BIN}" -c "${CONF_DIR}/go2rtc.yaml" &
-  else
-    bashio::log.warning "go2rtc binary not found; streaming relay disabled"
+  [ -x "${GO2RTC_BIN}" ] || bashio::exit.nok "Missing go2rtc"
+  if wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
+    bashio::exit.nok "Port 1984 already has a media service"
   fi
+  bashio::log.info "Starting local go2rtc (${SUFFIX})"
+  "${RUNAS[@]}" env -i PATH="$PATH" HOME="${CONF_DIR}" TZ="${TZ:-UTC}" \
+    "${GO2RTC_BIN}" -c "${CONF_DIR}/go2rtc.yaml" -c /opt/camera-hub/relay-local.yaml &
+  relay_pid=$!
+  ready=false
+  for attempt in {1..30}; do
+    kill -0 "$relay_pid" 2>/dev/null || break
+    if wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
+      ready=true
+      break
+    fi
+    sleep 0.3
+  done
+  [ "$ready" = true ] || bashio::exit.nok "Local go2rtc did not become ready. Check port 1984 and local API configuration."
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
-# shellcheck disable=SC2086
-exec ${RUNAS} "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web ${PERSIST_ARGS}
+unset SUPERVISOR_TOKEN HASSIO_TOKEN FFREPORT
+exec "${RUNAS[@]}" "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web "${PERSIST_ARGS[@]}"

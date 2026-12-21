@@ -15,16 +15,21 @@ import (
 
 // PTZController 是云台控制的唯一入口。
 type PTZController struct {
-	adapters map[string]protocol.Adapter
-	safety   *SafetyState
-	config   model.SafetyConfig
-	control  *ControlLock
+	lookup  func(string) protocol.Adapter
+	op      sync.Mutex
+	safety  *SafetyState
+	config  model.SafetyConfig
+	control *ControlLock
 
-	mu            sync.Mutex
-	owner         string
-	lastDirection model.PTZDirection
-	lastAt        time.Time
-	timers        map[string]*time.Timer
+	active *activePTZ
+	lastAt time.Time
+}
+
+type activePTZ struct {
+	id      string
+	adapter protocol.Adapter
+	timer   *time.Timer
+	owner   string
 }
 
 // NewPTZController 构造云台控制器。
@@ -33,11 +38,10 @@ func NewPTZController(adapters map[string]protocol.Adapter, safety *SafetyState,
 		control = &ControlLock{}
 	}
 	return &PTZController{
-		adapters: adapters,
-		safety:   safety,
-		config:   config,
-		control:  control,
-		timers:   make(map[string]*time.Timer),
+		lookup:  func(id string) protocol.Adapter { return adapters[id] },
+		safety:  safety,
+		config:  config,
+		control: control,
 	}
 }
 
@@ -48,166 +52,124 @@ func (c *PTZController) Move(ctx context.Context, deviceID string, cmd model.PTZ
 	if err != nil {
 		return err
 	}
+	if cmd.Direction == model.PTZStop {
+		return c.Stop(ctx, deviceID)
+	}
+	if !c.op.TryLock() {
+		return model.ErrConflict
+	}
+	defer c.op.Unlock()
 	if !c.safety.PTZEnabled() {
 		return model.ErrDisabled
 	}
-	adapter, ok := c.adapters[deviceID]
-	if !ok || adapter == nil {
+	a := c.lookup(deviceID)
+	if a == nil {
 		return model.ErrNotFound
 	}
-	if !adapter.Device().Capabilities.PTZ {
+	if !a.Device().Capabilities.PTZ || !cmd.Direction.Valid() {
 		return model.ErrUnsupported
 	}
-	if !cmd.Direction.Valid() {
-		return model.ErrUnsupported
-	}
-
-	c.mu.Lock()
-	// 已有其他会话正在控制时直接拒绝，避免多源抖动。
-	if c.owner != "" && c.owner != session.SessionID {
-		c.mu.Unlock()
-		return model.ErrConflict
-	}
-	c.mu.Unlock()
-
 	if !c.control.TryAcquire() {
 		return model.ErrConflict
 	}
-	defer c.control.Release()
-
-	now := time.Now()
-	if cmd.Direction != model.PTZStop {
-		c.mu.Lock()
-		if !c.lastAt.IsZero() && now.Sub(c.lastAt) < c.config.PTZCooldown() {
-			c.mu.Unlock()
-			return model.ErrRateLimited
-		}
-		c.mu.Unlock()
-
-		// 单次动作时长硬上限：不接受无限/持续转动，超过上限一律截断。
-		duration := time.Duration(cmd.DurationMS) * time.Millisecond
-		if duration <= 0 {
-			duration = c.config.PTZMaxDuration()
-		}
-		if duration > c.config.PTZMaxDuration() {
-			duration = c.config.PTZMaxDuration()
-		}
-		// 遵循设备物理限位：速度按配置上限裁剪，禁止越界速度。
-		maxSpeed := c.config.PTZMaxX
-		if maxSpeed <= 0 {
-			maxSpeed = 1
-		}
-		speed := cmd.Speed
-		if speed <= 0 {
-			speed = 0.5
-		}
-		if speed > maxSpeed {
-			speed = maxSpeed
-		}
-		cmd.Speed = speed
-
-		if err := adapter.PTZ(ctx, cmd); err != nil {
+	if !c.lastAt.IsZero() && time.Since(c.lastAt) < c.config.PTZCooldown() {
+		c.control.Release()
+		return model.ErrRateLimited
+	}
+	duration := time.Duration(cmd.DurationMS) * time.Millisecond
+	if duration <= 0 || duration > c.config.PTZMaxDuration() {
+		duration = c.config.PTZMaxDuration()
+	}
+	limit := c.config.PTZMaxX
+	if cmd.Direction == model.PTZUp || cmd.Direction == model.PTZDown {
+		limit = c.config.PTZMaxY
+	}
+	if limit <= 0 || limit > 1 {
+		limit = 1
+	}
+	if cmd.Speed <= 0 {
+		cmd.Speed = 0.5
+	}
+	cmd.Speed = min(cmd.Speed, limit)
+	cmd.DurationMS = int(duration.Milliseconds())
+	// 控制权保持到实际停止。删除或替换设备后仍对原适配器发停止命令。
+	st := &activePTZ{id: deviceID, adapter: a, owner: session.SessionID}
+	c.active = st
+	c.lastAt = time.Now()
+	startCtx, cancel := context.WithTimeout(ctx, duration)
+	err = a.PTZ(startCtx, cmd)
+	cancel()
+	if err != nil || !c.safety.PTZEnabled() || c.lookup(deviceID) != a || ctx.Err() != nil {
+		_ = c.stopLocked()
+		if err != nil {
 			return err
 		}
-		c.mu.Lock()
-		c.owner = session.SessionID
-		c.lastDirection = cmd.Direction
-		c.lastAt = now
-		if old := c.timers[deviceID]; old != nil {
-			old.Stop()
+		return model.ErrDisabled
+	}
+	st.timer = time.AfterFunc(duration-time.Since(c.lastAt), func() {
+		c.op.Lock()
+		defer c.op.Unlock()
+		if c.active == st {
+			_ = c.stopLocked()
 		}
-		c.timers[deviceID] = time.AfterFunc(duration, func() {
-			c.stopInternal(deviceID, session.SessionID)
-		})
-		c.mu.Unlock()
-		return nil
-	}
-
-	// 显式停止：属于安全动作，不启动新定时器。
-	if err := adapter.PTZ(ctx, cmd); err != nil {
-		return err
-	}
-	c.clearOwner(deviceID, session.SessionID)
+	})
 	return nil
 }
 
-// Stop 由人工会话显式停止当前转动。
-func (c *PTZController) Stop(ctx context.Context, deviceID string) error {
+// 停止请求排在已发出的移动后，防止快速松手被当成控制冲突。
+func (c *PTZController) Stop(ctx context.Context, id string) error {
 	if _, err := RequireHumanSession(ctx); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	sessionID := c.owner
-	c.mu.Unlock()
-	c.stopInternal(deviceID, sessionID)
-	return nil
+	c.op.Lock()
+	defer c.op.Unlock()
+	if c.active == nil || c.active.id != id {
+		return nil
+	}
+	return c.stopLocked()
 }
 
-// StopAll 由人工会话停止所有正在进行的云台动作（供前端全局停止按钮使用）。
 func (c *PTZController) StopAll(ctx context.Context) error {
 	if _, err := RequireHumanSession(ctx); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	sessionID := c.owner
-	ids := make([]string, 0, len(c.timers))
-	for id := range c.timers {
-		ids = append(ids, id)
-	}
-	c.mu.Unlock()
-	for _, id := range ids {
-		c.stopInternal(id, sessionID)
-	}
-	return nil
+	c.op.Lock()
+	defer c.op.Unlock()
+	return c.stopLocked()
 }
 
-// stopInternal 是安全内部停止路径，不要求会话（仅用于超时与安全停）。
-func (c *PTZController) stopInternal(deviceID, sessionID string) {
-	c.mu.Lock()
-	if c.owner != "" && c.owner != sessionID {
-		c.mu.Unlock()
-		return
+func (c *PTZController) stopLocked() error {
+	st := c.active
+	if st == nil {
+		return nil
 	}
-	adapter, ok := c.adapters[deviceID]
-	c.mu.Unlock()
-	if !ok || adapter == nil {
-		return
+	c.active = nil
+	if st.timer != nil {
+		st.timer.Stop()
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer c.control.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = adapter.PTZ(stopCtx, model.PTZCommand{Direction: model.PTZStop})
-	c.clearOwner(deviceID, sessionID)
+	return st.adapter.PTZ(ctx, model.PTZCommand{Direction: model.PTZStop})
 }
 
-// clearOwner 清理定时器与控制权归属。
-func (c *PTZController) clearOwner(deviceID, sessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if timer := c.timers[deviceID]; timer != nil {
-		timer.Stop()
-		delete(c.timers, deviceID)
-	}
-	if c.owner == sessionID || sessionID == "" {
-		c.owner = ""
-	}
-}
-
-// ForceStopAll 供一键安全停调用：无条件停止所有正在进行的云台动作。
 func (c *PTZController) ForceStopAll() {
-	c.mu.Lock()
-	for deviceID, timer := range c.timers {
-		timer.Stop()
-		delete(c.timers, deviceID)
+	c.op.Lock()
+	defer c.op.Unlock()
+	_ = c.stopLocked()
+}
+func (c *PTZController) SetLookup(f func(string) protocol.Adapter) { c.lookup = f }
+func (c *PTZController) CancelDevice(id string) {
+	c.op.Lock()
+	defer c.op.Unlock()
+	if c.active != nil && c.active.id == id {
+		_ = c.stopLocked()
 	}
-	c.owner = ""
-	adapters := make(map[string]protocol.Adapter, len(c.adapters))
-	for id, adapter := range c.adapters {
-		adapters[id] = adapter
-	}
-	c.mu.Unlock()
-	for _, adapter := range adapters {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = adapter.PTZ(ctx, model.PTZCommand{Direction: model.PTZStop})
-		cancel()
+}
+func (c *PTZController) CancelSession(owner string) {
+	c.op.Lock()
+	defer c.op.Unlock()
+	if c.active != nil && c.active.owner == owner {
+		_ = c.stopLocked()
 	}
 }

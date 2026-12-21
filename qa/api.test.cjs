@@ -1,0 +1,79 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+
+function client() {
+  const storage = new Map();
+  const calls = [];
+  let expired = 0;
+  let reply = () => new Response('{}');
+  const window = {
+    CH: {auth: {handleUnauthorized() { expired++; }}},
+    localStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/js/api.js'), 'utf8'), {
+    window, fetch: async (url,opts) => { calls.push({url,opts}); return reply(); },
+    setTimeout, clearTimeout, AbortController
+  });
+  const api = window.CH.api;
+  api.setToken('test-only');
+  return { api, calls, respond: fn => {reply = fn;}, expired: () => expired };
+}
+
+test('all authenticated requests stay on the local API, including playback and talk',async()=>{
+  const { api, calls } = client();
+  for (const base of ['https://elsewhere.invalid', '//elsewhere.invalid', '/\\elsewhere.invalid', '/../escape', '/?foo', '/a%0a/']) {
+    api.setBase(base);
+    await api.loadDevices();
+    assert.equal(calls.at(-1).url, '/api/v1/devices');
+  }
+  const n = calls.length;
+  for (const path of ['https://elsewhere.invalid','//x','/api/v1/../x','/api/v1/%2E./x']) await assert.rejects(api.request('GET',path));
+  await assert.rejects(api.mediaRequest('../x',true));
+  assert.equal(calls.length,n);
+  api.setBase('/proxy/hub/');
+  await api.mediaRequest('test/a b.mp4',true);
+  assert.equal(calls.at(-1).url, '/proxy/hub/api/v1/recordings/test/a%20b.mp4?download=1');
+  await api.sendAudio('test',new Uint8Array(4));
+  await api.webrtcSignal('test','sdp');
+  for(const {url,opts} of calls){
+    assert.equal(opts.headers.Authorization,'Bearer test-only');
+    assert.equal(opts.mode,'same-origin');
+    assert.equal(opts.redirect,'error');
+    assert.equal(opts.cache,'no-store');
+    assert.ok(!url.includes('test-only'));
+  }
+});
+
+test('stale media or logout response cannot end a newer session',async()=>{
+  const {api,respond,expired} = client();
+  const delays = [];
+  respond(()=> new Promise(resolve=>delays.push(resolve)));
+  const pending = [api.mediaRequest('test/a.mp4'), api.logout(), api.session(), api.loadEvents(), api.sendAudio('test',new Uint8Array(8))];
+  api.setToken('new-session');
+  delays.forEach(resolve=>resolve(new Response('{}',{status:401})));
+  await Promise.allSettled(pending);
+  assert.equal(expired(),0);
+  assert.equal(api.getToken(),'new-session');
+  respond(()=>new Response('{}',{status:401}));
+  await assert.rejects(api.mediaRequest('test/a.mp4'));
+  assert.equal(expired(),1);
+});
+
+test('login returns the session to the active dialog without storing it',async()=>{
+  const {api,respond} = client();
+  respond(()=>new Response(JSON.stringify({token:'new-session'})));
+  assert.equal((await api.login('example','example')).token,'new-session');
+  assert.equal(api.getToken(),'test-only');
+});
+
+test('recording changes use one partial update and preserve unrelated settings',async()=>{
+  const {api,calls}=client();
+  await api.saveSettings({recordingPath:'/share/test'});
+  assert.deepEqual(JSON.parse(calls[0].opts.body),{recording_path:'/share/test'});
+  await api.saveSettings({storageQuotaGB:24,retentionDays:6,recordingPath:'/share/archive'});
+  assert.equal(calls.length,2);
+  assert.deepEqual(JSON.parse(calls[1].opts.body),{recording_path:'/share/archive',record:{days:6,max_gb:24}});
+});

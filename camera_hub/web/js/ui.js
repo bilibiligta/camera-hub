@@ -44,18 +44,22 @@
     }, 3600);
   }
 
+  var modalSerial = 0;
   function openModal(options) {
     var root = document.getElementById('modal-root');
     if (!root) return function () {};
     var opts = options || {};
     var tone = opts.tone || 'danger';
+    var titleId = 'modal-title-' + (++modalSerial);
+    var lastFocus = document.activeElement;
+    var closed = false;
     var backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop';
     backdrop.innerHTML =
-      '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">' +
+      '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="' + titleId + '">' +
         '<div class="modal-head">' +
           '<div class="modal-icon' + (tone === 'danger' ? '' : ' is-' + tone) + '">' + CH.icon(opts.icon || 'alert') + '</div>' +
-          '<div><h2 id="modal-title">' + esc(opts.title || '请确认') + '</h2>' +
+          '<div><h2 id="' + titleId + '">' + esc(opts.title || '请确认') + '</h2>' +
           (opts.subtitle ? '<p>' + esc(opts.subtitle) + '</p>' : '') + '</div>' +
         '</div>' +
         '<div class="modal-body">' + (opts.body || '') + '</div>' +
@@ -66,33 +70,62 @@
         '</div>' +
       '</div>';
 
+    var ok = backdrop.querySelector('[data-modal-ok]');
+    function isTop() { return !closed && root.lastElementChild === backdrop; }
     function close() {
+      if (closed) return;
+      var restore = isTop();
+      closed = true;
       document.removeEventListener('keydown', onKey);
+      backdrop.querySelectorAll('input[type="password"]').forEach(function (field) { field.value = ''; });
       backdrop.remove();
-      if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
+      if (typeof opts.onClose === 'function') opts.onClose();
+      if (!restore) return;
+      if (root.lastElementChild) root.lastElementChild.inert = false;
+      if (lastFocus && lastFocus.isConnected && typeof lastFocus.focus === 'function') lastFocus.focus();
     }
-    function onKey(e) { if (e.key === 'Escape') close(); }
-    var lastFocus = document.activeElement;
+    function onKey(e) {
+      if (e.key !== 'Escape' || e.defaultPrevented || !isTop()) return;
+      e.preventDefault();
+      close();
+    }
+    function failed() {
+      if (closed) return;
+      // 接口异常可能包含请求地址或凭据，不在弹窗和控制台透传。
+      ok.disabled = false;
+      toast('操作未完成，请检查连接后重试', 'error');
+    }
 
     backdrop.querySelector('[data-modal-cancel]').addEventListener('click', close);
-    backdrop.querySelector('[data-modal-ok]').addEventListener('click', function () {
-      var result = typeof opts.onConfirm === 'function' ? opts.onConfirm(backdrop) : false;
+    ok.addEventListener('click', function () {
+      if (!isTop() || ok.disabled) return;
+      var result;
+      try {
+        result = typeof opts.onConfirm === 'function' ? opts.onConfirm(backdrop) : false;
+      } catch (_) {
+        failed();
+        return;
+      }
       if (result && typeof result.then === 'function') {
-        result.then(function (keep) { if (keep !== true) close(); })
-              .catch(function (err) {
-                console.error('[modal]', err);
-                CH.toast('操作失败：' + (err && err.message ? err.message : '未知错误'), 'error');
-              });
+        ok.disabled = true;
+        result.then(function (keep) {
+          if (closed) return;
+          if (keep !== true) close();
+          else ok.disabled = false;
+        }, failed);
         return;
       }
       if (result !== true) close();
     });
-    backdrop.addEventListener('mousedown', function (e) { if (e.target === backdrop) close(); });
+    backdrop.addEventListener('mousedown', function (e) { if (e.target === backdrop && isTop()) close(); });
     document.addEventListener('keydown', onKey);
+    if (root.lastElementChild) root.lastElementChild.inert = true;
     root.appendChild(backdrop);
+    if (typeof opts.onOpen === 'function') opts.onOpen(backdrop);
     setTimeout(function () {
-      var first = backdrop.querySelector('[data-modal-ok]');
-      if (first) first.focus();
+      if (!isTop()) return;
+      var first = backdrop.querySelector('input:not([disabled]):not([type="hidden"])');
+      (first || ok).focus();
     }, 0);
     return close;
   }
@@ -167,14 +200,11 @@
   }
 
   function statusBadge(device) {
-    if (!device.Online || !device.Enabled) {
-      // 离线时把流注册失败原因挂到信息按钮 hover 显示，避免用户只看到笼统的"离线"。
-      var reason = device.StreamError
-        ? '流未就绪：' + esc(device.StreamError) + '。请检查设备地址与 go2rtc 连接。'
-        : '流尚未注册成功或设备已停用。';
-      return '<span class="badge badge-danger badge-dot">离线</span>' + infoHint(reason, 'warn', '离线原因');
-    }
-    return '<span class="badge badge-ok badge-dot">在线</span>';
+    if (!device.Enabled) return '<span class="badge">已停用</span>';
+    if (device.StreamError) return '<span class="badge badge-danger">注册失败</span>' +
+      infoHint(esc(device.StreamError), 'warn', '流注册失败');
+    if (device.StreamReady) return '<span class="badge badge-info">流已注册</span>';
+    return '<span class="badge">待连接</span>';
   }
 
   CH.ui = {

@@ -20,6 +20,9 @@ type TalkStatus struct {
 }
 
 type talkState struct {
+	adapter   protocol.Adapter
+	pending   bool
+	cancel    context.CancelFunc
 	sessionID string
 	expiresAt time.Time
 	timer     *time.Timer
@@ -27,10 +30,10 @@ type talkState struct {
 
 // TalkController 是对讲的唯一入口。默认关闭，且只能人工实时发起。
 type TalkController struct {
-	adapters map[string]protocol.Adapter
-	safety   *SafetyState
-	config   model.SafetyConfig
-	control  *ControlLock
+	lookup  func(string) protocol.Adapter
+	safety  *SafetyState
+	config  model.SafetyConfig
+	control *ControlLock
 
 	mu     sync.Mutex
 	active map[string]*talkState
@@ -42,11 +45,11 @@ func NewTalkController(adapters map[string]protocol.Adapter, safety *SafetyState
 		control = &ControlLock{}
 	}
 	return &TalkController{
-		adapters: adapters,
-		safety:   safety,
-		config:   config,
-		control:  control,
-		active:   make(map[string]*talkState),
+		lookup:  func(id string) protocol.Adapter { return adapters[id] },
+		safety:  safety,
+		config:  config,
+		control: control,
+		active:  make(map[string]*talkState),
 	}
 }
 
@@ -60,8 +63,8 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	if !c.safety.TalkEnabled() {
 		return model.ErrDisabled
 	}
-	adapter, ok := c.adapters[deviceID]
-	if !ok || adapter == nil {
+	adapter := c.lookup(deviceID)
+	if adapter == nil {
 		return model.ErrNotFound
 	}
 	if !adapter.Device().Capabilities.Talk {
@@ -72,85 +75,145 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	if !c.control.TryAcquire() {
 		return model.ErrConflict
 	}
+	openCtx, cancel := context.WithTimeout(ctx, min(12*time.Second, c.config.TalkMaxDuration()))
+	state := &talkState{adapter: adapter, sessionID: session.SessionID, pending: true, cancel: cancel}
 	c.mu.Lock()
-	if _, exists := c.active[deviceID]; exists {
+	if !c.safety.TalkEnabled() || c.lookup(deviceID) != adapter {
 		c.mu.Unlock()
+		cancel()
 		c.control.Release()
-		return model.ErrConflict
+		return model.ErrDisabled
 	}
+	c.active[deviceID] = state
 	c.mu.Unlock()
-
-	if err := adapter.Talk(ctx, true); err != nil {
+	err = adapter.Talk(openCtx, true)
+	if err == nil {
+		err = openCtx.Err()
+	}
+	cancel()
+	c.mu.Lock()
+	state.pending = false
+	if err != nil || !c.safety.TalkEnabled() || state.cancel == nil || ctx.Err() != nil {
+		delete(c.active, deviceID)
+		c.mu.Unlock()
+		endTalk(adapter)
 		c.control.Release()
-		return err
+		if err != nil {
+			return err
+		}
+		return model.ErrDisabled
 	}
 	duration := c.config.TalkMaxDuration()
-	expiresAt := time.Now().Add(duration)
-	timer := time.AfterFunc(duration, func() {
-		c.stopInternal(deviceID)
-	})
-	c.mu.Lock()
-	c.active[deviceID] = &talkState{
-		sessionID: session.SessionID,
-		expiresAt: expiresAt,
-		timer:     timer,
-	}
+	state.expiresAt = time.Now().Add(duration)
+	state.timer = time.AfterFunc(duration, func() { c.stopInternal(deviceID, state) })
 	c.mu.Unlock()
 	return nil
 }
 
-// Stop 由人工会话显式结束对讲。
-func (c *TalkController) Stop(ctx context.Context, deviceID string) error {
-	if _, err := RequireHumanSession(ctx); err != nil {
+func (c *TalkController) SetLookup(f func(string) protocol.Adapter) { c.lookup = f }
+
+func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte) error {
+	session, err := RequireHumanSession(ctx)
+	if err != nil {
 		return err
 	}
-	c.stopInternal(deviceID)
+	if len(alaw) == 0 || len(alaw) > 1600 || len(alaw)%160 != 0 {
+		return model.ErrUnsupported
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.active[id]
+	if st == nil || st.pending || time.Now().After(st.expiresAt) || !c.safety.TalkEnabled() {
+		return model.ErrDisabled
+	}
+	if session.SessionID != st.sessionID {
+		return model.ErrUnauthorized
+	}
+	sink, ok := st.adapter.(protocol.TalkAudioWriter)
+	if !ok {
+		return model.ErrUnsupported
+	}
+	return sink.WriteTalkAudio(ctx, alaw)
+}
+
+func (c *TalkController) Stop(ctx context.Context, id string) error {
+	session, err := RequireHumanSession(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	st := c.active[id]
+	c.mu.Unlock()
+	if st == nil {
+		return nil
+	}
+	if session.SessionID != st.sessionID {
+		return model.ErrConflict
+	}
+	c.stopInternal(id, st)
 	return nil
 }
 
-// Status 返回对讲当前状态。
-func (c *TalkController) Status(deviceID string) TalkStatus {
+func (c *TalkController) Status(id string) TalkStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state, ok := c.active[deviceID]
-	if !ok {
-		return TalkStatus{}
+	if st := c.active[id]; st != nil && !st.pending {
+		return TalkStatus{Active: true, ExpiresAt: st.expiresAt}
 	}
-	return TalkStatus{Active: true, ExpiresAt: state.expiresAt}
+	return TalkStatus{}
 }
 
-// stopInternal 是安全内部结束路径，不要求会话（超时与安全停都会走这里）。
-func (c *TalkController) stopInternal(deviceID string) {
+func endTalk(adapter protocol.Adapter) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = adapter.Talk(ctx, false)
+}
+
+func (c *TalkController) stopInternal(id string, expected *talkState) {
 	c.mu.Lock()
-	state, ok := c.active[deviceID]
-	if ok {
-		delete(c.active, deviceID)
-	}
-	c.mu.Unlock()
-	if !ok {
+	st := c.active[id]
+	if st == nil || (expected != nil && st != expected) {
+		c.mu.Unlock()
 		return
 	}
-	if state.timer != nil {
-		state.timer.Stop()
+	if st.pending {
+		if st.cancel != nil {
+			st.cancel()
+			st.cancel = nil
+		}
+		c.mu.Unlock()
+		return
 	}
-	adapter, ok := c.adapters[deviceID]
-	if ok && adapter != nil {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = adapter.Talk(releaseCtx, false) // 显式释放音频链路，避免残留拾音
-		cancel()
-	}
+	delete(c.active, id)
+	st.timer.Stop()
+	c.mu.Unlock()
+	endTalk(st.adapter)
 	c.control.Release()
 }
 
-// ForceStopAll 供一键安全停调用：无条件结束所有对讲会话。
+func (c *TalkController) CancelDevice(id string) { c.stopInternal(id, nil) }
+
 func (c *TalkController) ForceStopAll() {
 	c.mu.Lock()
-	ids := make([]string, 0, len(c.active))
-	for id := range c.active {
-		ids = append(ids, id)
+	states := make(map[string]*talkState, len(c.active))
+	for id, st := range c.active {
+		states[id] = st
 	}
 	c.mu.Unlock()
-	for _, id := range ids {
-		c.stopInternal(id)
+	for id, st := range states {
+		c.stopInternal(id, st)
 	}
+}
+
+// CancelSession 在登出时只结束该登录发起的对讲，包括仍在建立中的连接。
+func (c *TalkController) CancelSession(owner string) {
+	c.mu.Lock()
+	for id, st := range c.active {
+		if st.sessionID == owner {
+			c.mu.Unlock()
+			c.stopInternal(id, st)
+			return
+		}
+	}
+	c.mu.Unlock()
 }

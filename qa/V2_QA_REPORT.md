@@ -5,7 +5,7 @@
 | 审查角色 | 质量与代码审查师（柯明察） |
 | 审查对象 | camera-hub V2 前后端改造 |
 | 权威目录 | 后端 `core/`（仓库根）、前端 `web/`（仓库根） |
-| 构建工具 | `D:/Agent-data/workbuddy/HA/.tools/go/bin/go.exe`（go1.23.4 windows/amd64） |
+| 构建工具 | `../.tools/go/bin/go.exe`（go1.23.4 windows/amd64） |
 | 审查方式 | 真实构建/测试/静态检查 + 逐文件核对，不采纳口头"已完成" |
 | 结论 | **通过（非阻断）**：阻断 0 / 高 0 / 中 2 / 低 3 |
 

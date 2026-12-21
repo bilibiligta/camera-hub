@@ -23,13 +23,13 @@ import (
 // 登录失败锁定与哑哈希防枚举。零第三方依赖，仅用 Go 标准库 crypto 系列。
 
 const (
-	defaultPBKDF2Iterations = 100000          // 密码派生迭代次数（安全下限）
-	minPasswordLength       = 12              // 密码最小长度（安全评审 AUTH-01）
-	minUsernameLength       = 3               // 用户名最小长度
+	defaultPBKDF2Iterations = 100000           // 密码派生迭代次数（安全下限）
+	minPasswordLength       = 12               // 密码最小长度（安全评审 AUTH-01）
+	minUsernameLength       = 3                // 用户名最小长度
 	sessionIdleTimeout      = 30 * time.Minute // 会话空闲超时
-	sessionAbsoluteTTL      = 24 * time.Hour  // 会话绝对超时
-	maxFailedAttempts       = 5               // 连续失败次数上限
-	lockDuration            = 5 * time.Minute // 超限锁定时长
+	sessionAbsoluteTTL      = 24 * time.Hour   // 会话绝对超时
+	maxFailedAttempts       = 5                // 连续失败次数上限
+	lockDuration            = 5 * time.Minute  // 超限锁定时长
 	hashPrefix              = "pbkdf2-sha256"
 )
 
@@ -41,7 +41,7 @@ type userRecord struct {
 	Hash     string `json:"hash"`
 }
 
-// sessionRecord 是服务端会话。Token 本身作为 map key，不在记录体内重复保存。
+// sessionRecord 是服务端会话。只以会话摘要为键。
 // IssuedAt/LastUsedAt/ExpiresAt 分别用于绝对超时与空闲超时判定。
 type sessionRecord struct {
 	UserID     string    `json:"user_id"`
@@ -76,7 +76,7 @@ var weakPasswords = map[string]struct{}{
 type Authenticator struct {
 	mu         sync.RWMutex
 	users      map[string]userRecord    // key: 小写用户名
-	sessions   map[string]sessionRecord // key: 会话 token
+	sessions   map[string]sessionRecord // key: 会话摘要
 	attempts   map[string]*loginAttempt // key: 小写用户名
 	dummyUser  userRecord               // 不存在用户时的等价哑哈希，防枚举
 	userFile   string
@@ -246,7 +246,12 @@ func (a *Authenticator) loadFile() error {
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return fmt.Errorf("解析账号文件失败: %w", err)
 	}
+	migrate := false
 	for _, user := range stored.Users {
+		if ephemeralUser(user) {
+			migrate = true
+			continue
+		}
 		if !model.Role(user.Role).Valid() || user.Hash == "" || user.Username == "" {
 			continue
 		}
@@ -254,6 +259,9 @@ func (a *Authenticator) loadFile() error {
 	}
 	now := time.Now()
 	for token, session := range stored.Sessions {
+		if !strings.HasPrefix(token, "sha256:") {
+			migrate = true
+		}
 		role := model.Role(session.Role)
 		if !role.Valid() || session.ExpiresAt.IsZero() || now.After(session.ExpiresAt) {
 			continue
@@ -261,9 +269,32 @@ func (a *Authenticator) loadFile() error {
 		if now.Sub(session.LastUsedAt) > sessionIdleTimeout {
 			continue
 		}
+		user, exists := a.users[strings.ToLower(session.UserID)]
+		if !exists || user.Role != session.Role || ephemeralUser(user) {
+			migrate = true
+			continue
+		}
+		if !strings.HasPrefix(token, "sha256:") {
+			// 旧版把会话原文用作键。只保留其摘要，原会话在有效期内仍可使用。
+			token = sessionKey(token)
+			migrate = true
+		}
 		a.sessions[token] = session
 	}
+	if migrate {
+		return a.saveFileLocked()
+	}
 	return nil
+}
+
+func ephemeralUser(user userRecord) bool {
+	return (user.Username == "viewer" && user.Role == string(model.RoleView)) ||
+		(user.Username == "event" && user.Role == string(model.RoleEvent))
+}
+
+func sessionKey(token string) string {
+	digest := sha256.Sum256([]byte(token))
+	return "sha256:" + hex.EncodeToString(digest[:])
 }
 
 func (a *Authenticator) saveFile() error {
@@ -279,9 +310,15 @@ func (a *Authenticator) saveFileLocked() error {
 		Sessions: make(map[string]sessionRecord, len(a.sessions)),
 	}
 	for _, user := range a.users {
+		if ephemeralUser(user) {
+			continue
+		}
 		stored.Users = append(stored.Users, user)
 	}
 	for token, session := range a.sessions {
+		if ephemeralUser(a.users[strings.ToLower(session.UserID)]) {
+			continue
+		}
 		stored.Sessions[token] = session
 	}
 	data, err := json.MarshalIndent(stored, "", "  ")
@@ -293,7 +330,22 @@ func (a *Authenticator) saveFileLocked() error {
 			return err
 		}
 	}
-	return os.WriteFile(a.userFile, data, 0600)
+	// 同目录原子替换，避免停电或空间不足时截断现有管理员文件。
+	tmp, err := os.CreateTemp(filepath.Dir(a.userFile), ".auth-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), a.userFile)
 }
 
 // firstRunLocked 在持锁状态下判断尚未设置管理员账号。
@@ -335,8 +387,21 @@ func (a *Authenticator) Setup(username, password string) error {
 	if err != nil {
 		return err
 	}
-	a.users[strings.ToLower(username)] = user
-	return a.saveFileLocked()
+	// 必须先落盘成功再写入内存：否则落盘失败（如路径不可写）时内存里已有 admin，
+	// FirstRun 会误判为 false，后续重试全部被 handleSetup 以 403 拒绝，形成"无法设置成功"的死锁。
+	key := strings.ToLower(username)
+	previous, existed := a.users[key]
+	a.users[key] = user
+	if err := a.saveFileLocked(); err != nil {
+		// 回滚内存写入，保留落盘前的状态，使重试仍可进入首启设置流程。
+		if existed {
+			a.users[key] = previous
+		} else {
+			delete(a.users, key)
+		}
+		return fmt.Errorf("保存账号文件失败，请检查账号文件目录是否存在且可写: %w", err)
+	}
+	return nil
 }
 
 // bearerToken 从 Authorization 头提取 opaque 会话标识。
@@ -394,7 +459,8 @@ func (a *Authenticator) Login(username, password string) (string, string, model.
 		return "", "", "", model.ErrUnauthorized
 	}
 	now := time.Now()
-	a.sessions[token] = sessionRecord{
+	digest := sessionKey(token)
+	a.sessions[digest] = sessionRecord{
 		UserID:     user.Username,
 		Role:       user.Role,
 		IssuedAt:   now,
@@ -402,8 +468,8 @@ func (a *Authenticator) Login(username, password string) (string, string, model.
 		ExpiresAt:  now.Add(sessionAbsoluteTTL),
 	}
 	if err := a.saveFileLocked(); err != nil {
-		delete(a.sessions, token)
-		return "", "", "", err
+		delete(a.sessions, digest)
+		return "", "", "", fmt.Errorf("无法保存登录会话")
 	}
 	return token, user.Username, role, nil
 }
@@ -415,6 +481,7 @@ func (a *Authenticator) Authenticate(header string) (string, model.Role, error) 
 	if token == "" {
 		return "", "", model.ErrUnauthorized
 	}
+	token = sessionKey(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	session, ok := a.sessions[token]
@@ -435,12 +502,21 @@ func (a *Authenticator) Authenticate(header string) (string, model.Role, error) 
 	return session.UserID, role, nil
 }
 
+// SSE 保活不延长登录时间，登出或过期后停止推送。
+func (a *Authenticator) sessionActive(header string) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	record, ok := a.sessions[sessionKey(bearerToken(header))]
+	return ok && time.Now().Before(record.ExpiresAt) && time.Since(record.LastUsedAt) < sessionIdleTimeout
+}
+
 // Logout 立即使会话失效（登出/改密调用）。
 func (a *Authenticator) Logout(header string) error {
 	token := bearerToken(header)
 	if token == "" {
 		return model.ErrUnauthorized
 	}
+	token = sessionKey(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, exists := a.sessions[token]; !exists {

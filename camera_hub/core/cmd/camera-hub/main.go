@@ -12,11 +12,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"camera-hub/internal/api"
 	"camera-hub/internal/control"
+	"camera-hub/internal/gb28181"
 	"camera-hub/internal/model"
 )
 
@@ -49,12 +51,32 @@ func main() {
 	// 默认留空并自动探测：仓库静态资源在根目录 web/（无 dist 子目录），
 	// 且从仓库根或 core/cmd/camera-hub 启动时的相对路径不同，自动探测保证开箱可用。
 	staticDir := flag.String("web", "", "Web UI 静态资源目录（留空则自动探测仓库 web/ 目录）")
+	// 持久化文件绝对路径：命令行优先于配置文件，供 HAOS 加载项强制把状态写入 /data，
+	// 避免相对路径在非 root 用户的工作目录下不可写（会导致首启设置失败）。
+	userFile := flag.String("user-file", "", "账号文件路径（覆盖配置 auth.user_file）")
+	devicesFile := flag.String("devices-file", "", "设备文件路径（覆盖配置 devices_file）")
+	settingsFile := flag.String("settings-file", "", "设置文件路径（覆盖配置 settings_file）")
+	// 嵌入令牌文件路径：命令行优先于配置，默认 /data/camera-hub/embed_tokens.json。
+	// 令牌只存摘要、0600 落盘，绝不回显明文；HA 集成配置页填写的令牌由 HA 后端保管。
+	embedTokenFile := flag.String("embed-token-file", "", "嵌入令牌文件路径（覆盖配置 embed_token_file）")
 	flag.Parse()
 	webDir := resolveStaticDir(*staticDir)
 
 	cfg, err := model.LoadConfig(*configPath)
 	if err != nil {
 		log.Fatalf("加载配置失败: %v", err)
+	}
+	if strings.TrimSpace(*userFile) != "" {
+		cfg.Auth.UserFile = strings.TrimSpace(*userFile)
+	}
+	if strings.TrimSpace(*devicesFile) != "" {
+		cfg.DevicesFile = strings.TrimSpace(*devicesFile)
+	}
+	if strings.TrimSpace(*settingsFile) != "" {
+		cfg.SettingsFile = strings.TrimSpace(*settingsFile)
+	}
+	if strings.TrimSpace(*embedTokenFile) != "" {
+		cfg.EmbedTokenFile = strings.TrimSpace(*embedTokenFile)
 	}
 	// MQTT 与 HTTP 出站共用同一套白名单 dialer，杜绝任何绕过。
 	egressDialer, err := control.NewEgressDialer(cfg.Safety.EgressAllowlist)
@@ -76,17 +98,45 @@ func main() {
 	if auth.FirstRun() {
 		log.Printf("首次启动：请通过 POST /api/v1/setup 设置管理员账号（用户名+密码，密码至少 12 位）后再使用业务接口")
 	}
+	// 嵌入令牌管理器：只加载摘要，不输出任何令牌内容到日志。
+	// 初始化失败直接退出，避免"令牌功能静默不可用"或降级为无鉴权放行。
+	embedTokens, err := api.NewEmbedTokenManager(cfg.EmbedTokenFile)
+	if err != nil {
+		log.Fatalf("初始化嵌入令牌管理器失败: %v", err)
+	}
+	log.Printf("嵌入令牌文件: %s（仅存摘要，权限 0600）", cfg.EmbedTokenFile)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hub.Start(ctx)
 
+	// 国标平台端（SIP UAS）默认关闭；启动失败只影响国标能力，不影响 RTSP/ONVIF 等主流程。
+	// 安全约束：国标服务只做视频接入与点流，告警只转提醒，不驱动任何执行器。
+	var gbService *gb28181.Service
+	if cfg.GB28181.Enabled {
+		gbService, err = gb28181.NewService(cfg.GB28181, hub.Go2RTC(), hub)
+		if err != nil {
+			log.Printf("初始化 GB28181 服务失败: %v", err)
+			gbService = nil
+		} else if err := gbService.Start(ctx); err != nil {
+			log.Printf("启动 GB28181 服务失败: %v", err)
+			gbService = nil
+		} else {
+			log.Printf("GB28181 平台端已启动，SIP %s，本地视频源 %s", cfg.GB28181.SIPListen, cfg.GB28181.StreamSourceListen)
+		}
+	}
+	apiServer := api.NewServer(hub, auth, webDir)
+	apiServer.SetEmbedTokens(embedTokens)
+	if gbService != nil {
+		apiServer.SetGB28181(gbService)
+	}
+
+	hub.Start(ctx)
 	server := &http.Server{
 		Addr:              cfg.Server.Listen,
-		Handler:           api.NewServer(hub, auth, webDir).Handler(),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Duration(cfg.Server.ReadTimeoutMS) * time.Millisecond,
-		WriteTimeout:      time.Duration(cfg.Server.WriteTimeoutMS) * time.Millisecond,
+		WriteTimeout:      max(25*time.Second, time.Duration(cfg.Server.WriteTimeoutMS)*time.Millisecond),
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -108,8 +158,13 @@ func main() {
 	}
 
 	// 退出时先取消后台任务并一键安全停，确保不残留转动或拾音。
-	cancel()
 	hub.SafetyStop()
+	cancel()
+	if gbService != nil {
+		if err := gbService.Stop(); err != nil {
+			log.Printf("关闭 GB28181 服务失败: %v", err)
+		}
+	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {

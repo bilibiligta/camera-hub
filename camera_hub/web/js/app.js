@@ -6,25 +6,33 @@
 
   CH.toggleDeviceAudio = toggleDeviceAudio;
   CH.normalizeDevice = normalizeDevice;
+  CH.normalizeRecording = normalizeRecording;
+  CH.normalizeRecordPolicy = normalizeRecordPolicy;
+  CH.normalizeStorage = normalizeStorage;
+  CH.refreshRecordData = refreshRecordData;
+  CH.applyAlgorithm = applyAlgorithm;
 
   function normalizeDevice(d) {
+    var protocol = d.Protocol || d.protocol || 'rtsp';
+    var talkProtocol = (d.TalkProtocol || d.talk_protocol) === 'multitrans' ? 'multitrans' : 'rtsp';
+    var ready = d.StreamReady !== undefined ? d.StreamReady :
+      (d.stream_ready !== undefined ? d.stream_ready : !!(d.StreamURL || d.stream_url));
     return {
       ID: d.ID || d.id || 'device-PLACEHOLDER',
       Name: d.Name || d.name || '未命名设备',
-      Protocol: d.Protocol || d.protocol || 'rtsp',
+      Protocol: protocol,
+      TalkProtocol: protocol === 'rtsp' || protocol === 'onvif' ? talkProtocol : '',
+      ONVIFLowPreview: protocol === 'onvif' && !!(d.ONVIFLowPreview || d.onvif_low_preview),
+      TranscodeH264: !!(d.TranscodeH264 || d.transcode_h264),
       StreamURL: d.StreamURL || d.stream_url || '',
       SubStreamURL: d.SubStreamURL || d.sub_stream_url || '',
-      Enabled: d.Enabled !== false,
-      // 在线状态以真实流注册结果为准：后端新增 stream_ready 字段。
-      // 老版本后端无此字段时，回退用 stream_url 是否非空判断，不再无条件默认 true（假的"在线"）。
-      StreamReady: d.StreamReady !== undefined ? !!d.StreamReady : !!(d.stream_ready || (d.StreamURL || d.stream_url || '')),
+      Enabled: d.Enabled !== false && d.enabled !== false,
+      StreamReady: !!ready,
       StreamError: d.StreamError || d.stream_error || '',
-      Online: d.StreamReady !== undefined ? !!d.StreamReady
-        : (d.Online !== false && !!(d.StreamURL || d.stream_url || '')),
+      Online: false,
       Capabilities: Object.assign({ PTZ: false, Audio: false, Talk: false, Record: false, Events: false },
-        normalizeCaps(d.Capabilities || d.capabilities)),
-      // 静音状态从后端回读，默认静音；不依赖 localStorage 乐观更新
-      AudioEnabled: !!(d.AudioEnabled || d.audio_enabled)
+        normalizeCaps(d.Capabilities || d.capabilities || {})),
+      AudioEnabled: CH.WebRTCPlayer.isAudioEnabled(d.ID || d.id)
     };
   }
 
@@ -39,46 +47,13 @@
     };
   }
 
-  /* 静音切换：必须落后端 /api/v1/audio，并从 GET /devices 回读状态；不做 localStorage 乐观更新。
-   * 喇叭=设备输出/对讲静音；静音是安全动作，任何已鉴权用户可操作；取消静音需管理员。
-   * 取消静音不会自动开麦或自动发声，对讲仍需人工按压 PTT。 */
+  // 本机按设备保存播放偏好，不向摄像机发送音频控制命令。
   function toggleDeviceAudio(id) {
     var d = CH.store.state.devices.find(function (x) { return x.ID === id; });
-    if (!d) return Promise.resolve();
-    var next = !d.AudioEnabled;
-    if (next && !CH.auth.requireAdmin('取消静音')) return Promise.resolve();
-    // 仅在此显式静音切换动作发生时按需开启音频闸门；冷启动/恢复默认后保持关闭，不自动开启。
-    return CH.api.enableActuatorGates(['audio']).then(function (gateRes) {
-      if (!gateRes.ok) {
-        CH.ui.toast('音频控制启用失败：' + (gateRes.error || '未知错误'), 'error');
-        return;
-      }
-      return CH.api.audio(id, next).then(function (res) {
-        if (!res.ok) {
-          CH.ui.toast('静音设置失败：' + (res.error || '未知错误'), 'error');
-          return;
-        }
-        if (res.demo) {
-          d.AudioEnabled = next;
-          CH.store.emit('device');
-          CH.ui.toast('演示模式：' + (next ? '已取消静音' : '已静音该设备'), next ? 'warn' : 'ok');
-          CH.router.render();
-          return;
-        }
-        return CH.api.loadDevices().then(function (list) {
-          if (Array.isArray(list)) CH.store.state.devices = list.map(normalizeDevice);
-          var after = CH.store.state.devices.find(function (x) { return x.ID === id; });
-          var raw = Array.isArray(list) ? list.find(function (x) { return (x.ID || x.id) === id; }) : null;
-          if (after) {
-            if (raw && raw.audio_enabled !== undefined) after.AudioEnabled = !!raw.audio_enabled;
-            else after.AudioEnabled = next; // 后端暂未返回该字段时按提交结果反馈，仍以接口成功为准
-          }
-          CH.store.emit('device');
-          CH.ui.toast(next ? '已取消静音 · 对讲仍需人工按压' : '已静音该设备', next ? 'warn' : 'ok');
-          CH.router.render();
-        });
-      });
-    });
+    if (!d) return;
+    d.AudioEnabled = !CH.WebRTCPlayer.isAudioEnabled(id);
+    CH.WebRTCPlayer.setAudioEnabled(id, d.AudioEnabled);
+    CH.router.render();
   }
 
   /* 后端 record.RecordingInfo: {device_id, name, size, modified_at}
@@ -86,24 +61,81 @@
   function normalizeRecording(r) {
     var deviceId = r.DeviceID || r.device_id || 'device-PLACEHOLDER';
     var name = r.Name || r.name || '录像文件';
-    var timestamp = r.Start || r.ModifiedAt || r.modified_at || new Date().toISOString();
+    var timestamp = r.Start || r.ModifiedAt || r.modified_at || '';
     return {
       ID: r.ID || deviceId + '/' + name,
       DeviceID: deviceId,
       Source: r.Source || name,
       Start: timestamp,
       End: r.End || timestamp,
-      SizeMB: r.SizeMB !== undefined ? r.SizeMB : (Number(r.size || 0) / 1024 / 1024)
+      SizeMB: r.SizeMB !== undefined ? r.SizeMB : (Number(r.size || r.Size || 0) / 1048576)
     };
+  }
+
+  function normalizeRecordPolicy(p) {
+    return {
+      deviceId: p.device_id || p.deviceId || p.DeviceID,
+      enabled: !!p.enabled, schedule: p.schedule, recording: !!p.recording, starting: !!p.starting,
+      kind: p.kind, error: p.error, audio: !!p.audio,
+      retentionDays: Number(p.retention_days || p.retentionDays) || CH.store.state.settings.retentionDays,
+      quotaMB: p.max_bytes !== undefined ? Number(p.max_bytes) / 1048576 : Number(p.quotaMB || 0),
+      usedMB: p.used_bytes !== undefined ? Number(p.used_bytes) / 1048576 : Number(p.usedMB || 0)
+    };
+  }
+
+  // 目录统计包含所有分片。quota_bytes 是默认策略额度，并非整个磁盘容量。
+  function normalizeStorage(raw) {
+    if (!raw || !Number.isFinite(raw.used_bytes) || raw.used_bytes < 0) return {available: false};
+    return {
+      available: true, usedGB: raw.used_bytes / 1073741824,
+      quotaGB: Number(raw.quota_bytes || 0) / 1073741824, fileCount: Number(raw.file_count || 0),
+      path: CH.store.state.settings.recordingPath
+    };
+  }
+
+  var recordRevision = 0;
+  function loadRecordData() {
+    var api = CH.api;
+    return Promise.allSettled([api.loadRecordings(), api.loadRecordPolicies(), api.loadStorage()]);
+  }
+
+  function applyRecordData(data) {
+    var s = CH.store.state;
+    if (Array.isArray(data[0].value)) s.recordings = data[0].value.map(normalizeRecording);
+    if (Array.isArray(data[1].value)) s.recordPolicies = data[1].value.map(normalizeRecordPolicy);
+    var storage = normalizeStorage(data[2].value);
+    storage.listUnavailable = !Array.isArray(data[0].value);
+    storage.policiesUnavailable = !Array.isArray(data[1].value);
+    CH.store.set({storage: storage}, 'storage');
+    return storage.available && !storage.listUnavailable && !storage.policiesUnavailable;
+  }
+
+  async function refreshRecordData() {
+    var api = CH.api, token = api.getToken(), path = CH.store.state.settings.recordingPath;
+    if (!token || api.isDemo() || !CH.auth.state.unlocked || CH.auth.state.role === 'event') return false;
+    var revision = ++recordRevision;
+    var data = await loadRecordData();
+    if (revision !== recordRevision || token !== api.getToken() || path !== CH.store.state.settings.recordingPath) return false;
+    return applyRecordData(data);
+  }
+
+  function applyAlgorithm(config) {
+    if (!config) { CH.store.updateSettings({algorithmUnavailable: true}); return; }
+    var patch = {algorithmUnavailable: false, algorithmAction: 'notify'};
+    if (typeof config.enabled === 'boolean') patch.algorithmEnabled = config.enabled;
+    if (typeof config.model === 'string' && config.model) patch.algorithmModel = config.model;
+    if (Number.isFinite(config.confidence)) patch.algorithmConfidence = config.confidence;
+    patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
+    CH.store.updateSettings(patch);
   }
 
   /* 后端 Event 使用 snake_case（device_id/type/timestamp/data），前端统一为驼峰。 */
   function normalizeEvent(e) {
-    var ts = e.Timestamp || e.timestamp || new Date().toISOString();
+    var ts = e.Timestamp || e.timestamp || '';
     return {
       ID: e.ID || e.id || ('event-' + ts),
       DeviceID: e.DeviceID || e.device_id || '',
-      Type: e.Type || e.type || 'motion',
+      Type: e.Type || e.type || '设备事件',
       Timestamp: ts,
       Data: e.Data || e.data || {}
     };
@@ -113,9 +145,8 @@
    * 这不是"连接失败"，应引导用户完成首次管理员账号设置。 */
   function isFirstRunError(err) {
     if (!err) return false;
-    if (Number(err.status) === 503) return true;
     var msg = String(err.message || '').toLowerCase();
-    return msg.indexOf('first run') >= 0 || msg.indexOf('admin credential not configured') >= 0;
+    return Number(err.status) === 503 && /first run|admin (account|credential) not configured/.test(msg);
   }
 
   function loadFromBackend() {
@@ -125,76 +156,70 @@
       CH.router.render();
       return Promise.resolve();
     }
+    var token = api.getToken();
+    if (!token) return Promise.resolve();
+    if (CH.auth.state.role === 'event') {
+      return api.loadEvents().then(function (events) {
+        if (token !== api.getToken()) return;
+        CH.store.set({events: events.map(normalizeEvent).reverse()}, 'events');
+        if (CH.router.currentView() !== 'events') CH.router.go('events');
+        else CH.router.render();
+      }).catch(function () { CH.ui.toast('事件列表刷新失败', 'warn'); });
+    }
     // 每个接口独立容错：任一慢接口（如 NAS 录像统计）超时都不拖垮整批、不误报"后端连接失败"。
     // 记录每个失败项供诊断，但只有核心设备列表失败才视为真正的连接故障。
     var softFail = function (fn, fallback, label) {
-      return fn().catch(function (err) {
-        console.warn('[camera-hub] 数据加载降级：' + label + ' →', err && err.message ? err.message : err);
+      return fn().catch(function () {
+        console.warn('[camera-hub] 数据加载失败，保留后备值', label);
         return fallback;
       });
     };
     // GB28181 状态单独容错：老版本后端无此接口时忽略，不影响主流程。
     api.loadGbStatus().then(function (gb) {
+      if (token !== api.getToken()) return;
       if (gb && typeof gb === 'object') {
         CH.store.set({ gb28181: Object.assign({ enabled: false, devices: [] }, gb) }, 'change');
         // GB 卡片在设备页渲染，状态可能晚于主批次返回，需在此补一次重渲染。
-        if (typeof CH.router.currentView === 'function' && CH.router.currentView() === 'devices') CH.router.render();
+        if (CH.router.currentView() === 'devices' && !editing()) CH.router.render();
       }
     }).catch(function () { /* 后端未启用国标或老版本无此接口，忽略 */ });
-    // 设备列表是核心：失败要冒泡到 catch 显示连接故障；其余接口降级为空值。
+    // NAS 遍历可能耗时十几秒。先并行发请求，设备和设置就绪后即可使用预览。
+    var revision = ++recordRevision;
+    var records = loadRecordData();
     return Promise.all([
       api.loadDevices(),
       softFail(api.loadEvents, [], '事件列表'),
       softFail(api.loadSettings, null, '设置'),
-      softFail(api.loadRecordings, [], '录像列表'),
-      softFail(api.loadStorage, null, '存储占用'),
-      softFail(api.loadRecordPolicies, [], '录像策略'),
       softFail(api.loadSafetyStatus, null, '执行器状态'),
       softFail(api.loadEventRules, null, '事件规则'),
       softFail(api.loadAlgorithms, null, '算法配置')
     ]).then(function (res) {
-      var devices = res[0], events = res[1], settings = res[2], recordings = res[3],
-          storage = res[4], policies = res[5], safety = res[6], rulesResp = res[7], algoResp = res[8];
-      if (Array.isArray(devices) && devices.length) {
+      if (token !== api.getToken()) return;
+      var devices = res[0], events = res[1], settings = res[2],
+          safety = res[3], rulesResp = res[4], algoResp = res[5];
+      if (Array.isArray(devices)) {
         CH.store.state.devices = devices.map(normalizeDevice);
+        var selected = CH.store.selectedDevice();
+        CH.store.state.selectedDeviceId = selected ? selected.ID : null;
       }
       if (Array.isArray(events)) {
-        CH.store.state.events = events.length ? events.map(normalizeEvent) : [];
+        CH.store.state.events = events.length ? events.map(normalizeEvent).reverse() : [];
       }
       if (settings && typeof settings === 'object') {
-        CH.store.state.settings = Object.assign({}, CH.store.defaultSettings(), settings);
+        CH.store.state.settings = CH.store.defaultSettings();
         // 后端字段 recording_path -> 前端 recordingPath
         if (settings.recording_path) CH.store.state.settings.recordingPath = settings.recording_path;
         if (settings.record && settings.record.days) CH.store.state.settings.retentionDays = settings.record.days;
         if (settings.record && settings.record.max_gb) CH.store.state.settings.storageQuotaGB = settings.record.max_gb;
         api.setBase(CH.store.state.settings.apiBase || '');
       }
-      if (Array.isArray(recordings) && recordings.length) {
-        CH.store.state.recordings = recordings.map(normalizeRecording);
-      }
-      if (storage && typeof storage === 'object') {
-        var mergedStorage = Object.assign({}, CH.store.state.storage, storage);
-        // 后端 StorageInfo 返回字节 {used_bytes, quota_bytes, file_count}；
-        // 前端映射为 GiB（保留 1 位小数）供 recording.js 展示真实占用，不再使用演示假值。
-        if (storage.used_bytes !== undefined) {
-          mergedStorage.usedGB = Math.round(Number(storage.used_bytes) / (1024 * 1024 * 1024) * 10) / 10;
-        }
-        if (storage.quota_bytes !== undefined) {
-          mergedStorage.quotaGB = Math.round(Number(storage.quota_bytes) / (1024 * 1024 * 1024) * 10) / 10;
-        }
-        CH.store.state.storage = mergedStorage;
-      }
-      if (Array.isArray(policies) && policies.length) {
-        CH.store.state.recordPolicies = policies.map(function (p) {
-          return {
-            deviceId: p.deviceId || p.DeviceID || 'device-PLACEHOLDER',
-            enabled: p.enabled !== false,
-            retentionDays: Number(p.retention_days || p.retentionDays) || 14,
-            quotaMB: Math.round(Number(p.max_bytes || p.quotaMB) / (1024 * 1024)) || 51200,
-            usedMB: Math.round(Number(p.used_bytes || p.usedMB) / (1024 * 1024)) || 0
-          };
+      if (revision === recordRevision) {
+        CH.store.state.storage = {available: false, loading: true};
+        records.then(function (data) {
+          if (token === api.getToken() && revision === recordRevision) applyRecordData(data);
         });
       }
+      if (!safety && settings) safety = settings.safety;
       if (safety && typeof safety === 'object') {
         CH.store.updateSettings({
           ptzEnabled: !!safety.ptz_enabled,
@@ -205,34 +230,25 @@
           safetyStopped: !!safety.safety_stopped
         });
       }
-      if (rulesResp && rulesResp.rules) {
+      CH.store.state.rulesUnavailable = !(rulesResp && rulesResp.rules);
+      if (!CH.store.state.rulesUnavailable) {
         var merged = {};
         CH.store.EVENT_TYPES.forEach(function (t) {
-          merged[t.key] = {
-            enabled: !!rulesResp.rules[t.key],
-            notify: !!(CH.store.state.eventRules[t.key] || {}).notify
-          };
+          merged[t.key] = {enabled: rulesResp.rules[t.key] !== false};
         });
         CH.store.state.eventRules = merged;
         if (typeof rulesResp.automation === 'boolean') {
           CH.store.updateSettings({ automationEnabled: rulesResp.automation });
         }
       }
-      if (algoResp && typeof algoResp === 'object') {
-        var algoPatch = {};
-        if (typeof algoResp.enabled === 'boolean') algoPatch.algorithmEnabled = algoResp.enabled;
-        if (typeof algoResp.model === 'string' && algoResp.model) algoPatch.algorithmModel = algoResp.model;
-        if (typeof algoResp.confidence === 'number') algoPatch.algorithmConfidence = algoResp.confidence;
-        // 事件动作恒为仅提醒：即使后端返回其他值也不采纳，前端不接受执行器动作
-        algoPatch.algorithmAction = 'notify';
-        CH.store.updateSettings(algoPatch);
-      }
+      applyAlgorithm(algoResp || (settings && settings.algorithms));
       CH.store.set({ demoMode: false, backendError: null }, 'change');
       // 执行器闸门（云台/声音采集）不在启动时自动开启：保持冷启动与"恢复安全默认"后的全关承诺。
       // 需要时由管理员显式启用（POST /api/v1/safety {key,enabled:true}），物理动作仍依赖人工按压与硬上限。
       CH.safety.renderChrome();
       CH.router.render();
     }).catch(function (err) {
+      if (token !== api.getToken()) return;
       if (isFirstRunError(err)) {
         // 首启状态：不要显示成"后端连接失败"，直接弹出管理员账号设置向导
         CH.auth.markFirstRun();
@@ -243,11 +259,8 @@
         CH.auth.openModal('setup');
         return;
       }
-      var message = (err && err.message) || '未知错误';
-      // 设备列表是核心接口，只有它失败才到这里；带上提示便于区分超时/鉴权/连接失败。
-      if (String(message).indexOf('超时') >= 0) {
-        message = '设备列表请求超时（后端 5 秒内未响应）：' + message;
-      }
+      var message = String(err && err.message).indexOf('超时') >= 0 ?
+        '设备列表请求超时，请检查后端连接' : '无法读取设备列表，请检查连接和登录状态';
       CH.store.set({ demoMode: false, backendError: message }, 'change');
       CH.ui.toast('后端连接或鉴权失败：' + message, 'error');
       CH.safety.renderChrome();
@@ -295,19 +308,70 @@
     CH.store.subscribe('change', render);
   }
 
+  function editing() {
+    return !!document.querySelector('dialog[open], #modal-root > *, input:focus, select:focus, textarea:focus');
+  }
+
+  // 轮询只更新相应列表，不重绘输入控件或播放器。不同接口相互独立。
+  var updating = false;
+  async function poll() {
+    var api = CH.api, token = api.getToken();
+    if (updating || document.hidden || api.isDemo() || !token || !CH.auth.state.unlocked) return;
+    updating = true;
+    var page = CH.router.currentView();
+    function current() { return token === api.getToken() && !api.isDemo(); }
+    var tasks = [api.loadEvents().then(function (events) {
+      if (!current() || !Array.isArray(events)) return;
+      var next = events.map(normalizeEvent).reverse();
+      if (JSON.stringify(next) !== JSON.stringify(CH.store.state.events)) {
+        CH.store.set({events: next}, 'events');
+      }
+    })];
+    if (CH.auth.state.role !== 'event' && page === 'devices' && CH.store.state.gb28181.enabled && !editing()) {
+      tasks.push(api.loadGbStatus().then(function (gb) {
+        if (!current() || !gb || CH.router.currentView() !== page || editing()) return;
+        if (JSON.stringify(gb) !== JSON.stringify(CH.store.state.gb28181)) {
+          CH.store.state.gb28181 = gb;
+          CH.router.render();
+        }
+      }));
+    }
+    if (CH.auth.state.role !== 'event' && page === 'baby') {
+      var settings = CH.store.state.settings;
+      tasks.push(Promise.all([api.loadAlgorithms(), api.loadSafetyStatus()]).then(function (data) {
+        if (!current() || CH.router.currentView() !== page || CH.store.state.settings !== settings) return;
+        var algorithm = data[0], safety = data[1];
+        if (!algorithm || !safety) return;
+        var patch = {};
+        if (safety.safety_stopped !== settings.safetyStopped) patch.safetyStopped = !!safety.safety_stopped;
+        if (safety.automation_enabled !== settings.automationEnabled) patch.automationEnabled = !!safety.automation_enabled;
+        if (algorithm.scheduled !== settings.algorithmScheduled) patch.algorithmScheduled = algorithm.scheduled;
+        if (Object.keys(patch).length) CH.store.updateSettings(patch);
+      }));
+    }
+    try { await Promise.allSettled(tasks); }
+    finally { updating = false; }
+  }
+
   function boot() {
     CH.api.restoreDemoPreference();
     if (/[?&]demo=1(?:&|$)/.test(global.location.search || '')) CH.api.setDemo(true);
     CH.api.setBase(CH.store.state.settings.apiBase || '');
+    if (!CH.api.isDemo()) {
+      CH.store.set({devices: [], events: [], recordings: [], recordPolicies: [], recordPlans: [],
+        selectedDeviceId: null, demoMode: false, storage: {available: false}, rulesUnavailable: true}, 'change');
+      CH.store.updateSettings({algorithmUnavailable: true});
+    }
     CH.auth.bindHeaderButton();
-    // 首次设置管理员账号成功后，自动重新加载后端真实数据
+    // 首次设置与后续登录成功后均刷新后端数据
     CH.auth.onSetupSuccess(function () { return loadFromBackend(); });
     CH.safety.bindHeader();
     initTheme();
     initBadge();
     CH.router.bind();
     CH.router.render();
-    CH.auth.restore().then(function () { return loadFromBackend(); });
+    CH.auth.restore().then(function (ok) { if (ok || CH.api.isDemo()) return loadFromBackend(); });
+    global.setInterval(poll, 5000);
   }
 
   if (document.readyState === 'loading') {

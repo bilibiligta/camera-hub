@@ -26,8 +26,8 @@ func newTestEmbedServer(t *testing.T) (*Server, *EmbedTokenManager) {
 	}
 	hub := &Hub{
 		devices: map[string]*model.Device{
-			"cam-1": {ID: "cam-1", Name: "前门", Protocol: model.ProtocolRTSP, StreamURL: "http://127.0.0.1:1984/webrtc/cam-1"},
-			"cam-2": {ID: "cam-2", Name: "后院", Protocol: model.ProtocolRTSP, StreamURL: "http://127.0.0.1:1984/webrtc/cam-2"},
+			"cam-1": {ID: "cam-1", Name: "前门", Protocol: model.ProtocolRTSP, Enabled: true, StreamReady: true, StreamURL: "http://127.0.0.1:1984/webrtc/cam-1"},
+			"cam-2": {ID: "cam-2", Name: "后院", Protocol: model.ProtocolRTSP, Enabled: true, StreamReady: true, StreamURL: "http://127.0.0.1:1984/webrtc/cam-2"},
 		},
 		audio:  control.NewAudioController(nil, control.NewSafetyState()),
 		config: &model.Config{},
@@ -55,11 +55,11 @@ func TestEmbedAPIAuthFailures(t *testing.T) {
 		[]string{EmbedFeatureLive}, []string{"10.0.0.0/8"}, nil, 0)
 
 	cases := []struct {
-		label  string
-		path   string
-		token  string
-		ip     string
-		want   int
+		label string
+		path  string
+		token string
+		ip    string
+		want  int
 	}{
 		{"无令牌", "/api/v1/embed/devices", "", "10.0.0.5", http.StatusUnauthorized},
 		{"错误令牌", "/api/v1/embed/devices", "deadbeef", "10.0.0.5", http.StatusUnauthorized},

@@ -12,35 +12,45 @@ const (
 	ProtocolONVIF   Protocol = "onvif"
 	ProtocolGB28181 Protocol = "gb28181"
 	ProtocolXiaomi  Protocol = "xiaomi"
+	ProtocolXM      Protocol = "xm"
 )
 
 // Valid 判断协议值是否受支持。
 func (p Protocol) Valid() bool {
 	switch p {
-	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi:
+	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi, ProtocolXM:
 		return true
 	default:
 		return false
 	}
 }
 
+// RTSP 和 ONVIF 设备可为对讲单独选择回传协议。
+const (
+	TalkProtocolRTSP       = "rtsp"
+	TalkProtocolMultitrans = "multitrans"
+)
+
 // EventType 表示算法/设备事件类型。
 // 注意：baby_cry 仅用于提醒，禁止驱动任何执行器（见 algorithm/reminder.go）。
 type EventType string
 
 const (
-	EventMotion       EventType = "motion"
-	EventHuman        EventType = "human"
-	EventSound        EventType = "sound"
+	EventMotion        EventType = "motion"
+	EventHuman         EventType = "human"
+	EventSound         EventType = "sound"
 	EventAreaIntrusion EventType = "area_intrusion"
-	EventLineCross    EventType = "line_cross"
-	EventLoiter       EventType = "loiter"
-	EventBabyCry      EventType = "baby_cry"
+	EventLineCross     EventType = "line_cross"
+	EventLoiter        EventType = "loiter"
+	EventBabyCry       EventType = "baby_cry"
+	// EventGB28181Alarm 是国标设备上报的告警。安全约束：只生成提醒，
+	// 绝不驱动云台/对讲/门锁等执行器，也不自动点流。
+	EventGB28181Alarm EventType = "gb28181_alarm"
 )
 
 // IsReminderOnly 判断事件是否只允许生成提醒，不得触发任何物理动作。
 func (t EventType) IsReminderOnly() bool {
-	return t == EventBabyCry
+	return t == EventBabyCry || t == EventGB28181Alarm
 }
 
 // Capabilities 描述设备被平台承认的能力。
@@ -56,13 +66,22 @@ type Capabilities struct {
 // Device 是统一设备模型。
 // StreamURL 是平台侧流地址（通常由 go2rtc 生成）；原始源地址由协议适配器持有。
 type Device struct {
-	ID             string       `json:"id"`
-	Name           string       `json:"name"`
-	Protocol       Protocol     `json:"protocol"`
-	StreamURL      string       `json:"stream_url"`
-	SubStreamURL   string       `json:"sub_stream_url,omitempty"`
-	Enabled        bool         `json:"enabled"`
-	Capabilities   Capabilities `json:"capabilities"`
+	TalkProtocol    string       `json:"talk_protocol,omitempty"`
+	ONVIFLowPreview bool         `json:"onvif_low_preview,omitempty"`
+	TranscodeH264   bool         `json:"transcode_h264"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	Protocol        Protocol     `json:"protocol"`
+	StreamURL       string       `json:"stream_url"`
+	SubStreamURL    string       `json:"sub_stream_url,omitempty"`
+	Enabled         bool         `json:"enabled"`
+	Capabilities    Capabilities `json:"capabilities"`
+	// StreamReady 表示流是否已在 go2rtc 成功注册并可尝试播放。
+	// 它取代前端"无 Online 字段就默认在线"的假象：只有真正注册成功才为 true。
+	StreamReady bool `json:"stream_ready"`
+	// StreamError 是最近一次流注册失败的脱敏原因（不含账号/口令/完整源地址）。
+	// 仅在 StreamReady=false 时有意义，供界面显示明确错误而非笼统占位。
+	StreamError string `json:"stream_error,omitempty"`
 	// AudioEnabled 是每设备声音采集（喇叭/静音）状态，冷启动默认 false（静音）。
 	// 由后端维护并按设备回读，前端不得用 localStorage 乐观更新替代。
 	AudioEnabled bool `json:"audio_enabled"`
@@ -112,7 +131,7 @@ func (d PTZDirection) Valid() bool {
 // PTZCommand 是一次云台动作。
 // DurationMS 为 0 表示使用安全默认值；上限由 SafetyConfig 强制截断，不接受无限/持续指令。
 type PTZCommand struct {
-	Direction PTZDirection `json:"direction"`
+	Direction  PTZDirection `json:"direction"`
 	DurationMS int          `json:"duration_ms,omitempty"`
 	// Speed 是归一化速度（0~1），由 control 层按设备物理限位裁剪；0 表示使用 0.5。
 	Speed float64 `json:"speed,omitempty"`

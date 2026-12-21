@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,7 +13,6 @@ import (
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/model"
-	"camera-hub/internal/record"
 )
 
 // Server 提供 REST API 与 Web UI 静态资源。
@@ -36,7 +36,7 @@ func NewServer(hub *Hub, auth *Authenticator, staticDir string) *Server {
 		hub:       hub,
 		auth:      auth,
 		staticDir: staticDir,
-		xiaomiPTZ: NewXiaomiPTZProxy(hub.go2rtc, hub.Safety(), hub.config.Safety),
+		xiaomiPTZ: hub.xiaomiPTZ,
 	}
 }
 
@@ -106,7 +106,11 @@ func (s *Server) authRequired(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, err)
 			return
 		}
-		ctx := control.WithHumanSession(r.Context(), userID, role)
+		if role == model.RoleEvent && (r.Method != http.MethodGet || (r.URL.Path != "/api/v1/events/list" && r.URL.Path != "/api/v1/events")) {
+			writeError(w, http.StatusForbidden, model.ErrUnauthorized)
+			return
+		}
+		ctx := control.WithAuthenticatedSession(r.Context(), userID, role, bearerToken(r.Header.Get("Authorization")))
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -215,7 +219,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(payload.ID) == "" {
 			payload.ID = fmt.Sprintf("dev-%d", time.Now().UnixNano())
 		}
-		if err := s.hub.AddDevice(r.Context(), payload.toConfig()); err != nil {
+		if err := s.hub.AddDevice(r.Context(), payload.toConfig(true)); err != nil {
 			handleError(w, err)
 			return
 		}
@@ -256,6 +260,10 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if len(parts) != 1 {
+		handleError(w, model.ErrNotFound)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		device, err := s.hub.Device(id)
@@ -276,7 +284,7 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		// 路径 id 为权威；凭据字段留空表示保留原值（由 Hub.UpdateDevice 合并）。
 		payload.ID = id
-		if err := s.hub.UpdateDevice(r.Context(), id, payload.toConfig()); err != nil {
+		if err := s.hub.updateDevice(r.Context(), id, payload.toConfig(false), payload.ONVIFLowPreview.present); err != nil {
 			handleError(w, err)
 			return
 		}
@@ -298,28 +306,20 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 
 // handleStream 提供前端约定的 GET /api/v1/devices/{id}/stream?profile=main|sub。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, id string) {
-	device, err := s.hub.Device(id)
+	profile := r.URL.Query().Get("profile")
+	if profile == "" {
+		profile = "main"
+	}
+	if profile == "main" {
+		if d, err := s.hub.Device(id); err == nil && d.Enabled && d.Protocol != model.ProtocolGB28181 && !d.TranscodeH264 && !d.ONVIFLowPreview && d.StreamReady && d.StreamURL != "" {
+			writeJSON(w, http.StatusOK, map[string]string{"url": d.StreamURL, "profile": profile})
+			return
+		}
+	}
+	_, streamURL, err := s.hub.previewStream(r.Context(), id, profile)
 	if err != nil {
 		handleError(w, err)
 		return
-	}
-	profile := r.URL.Query().Get("profile")
-	streamURL := device.StreamURL
-	if profile == "sub" && device.SubStreamURL != "" {
-		streamURL = device.SubStreamURL
-	}
-	if streamURL == "" {
-		streamURL, err = s.hub.RefreshStream(r.Context(), id)
-		if err != nil {
-			handleError(w, err)
-			return
-		}
-		if profile == "sub" {
-			device, _ = s.hub.Device(id)
-			if device != nil && device.SubStreamURL != "" {
-				streamURL = device.SubStreamURL
-			}
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"url": streamURL, "profile": profile})
 }
@@ -572,6 +572,23 @@ func (s *Server) handleTalk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deviceID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/talk/"), "/")
+	if id, ok := strings.CutSuffix(deviceID, "/audio"); ok {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, model.ErrUnsupported)
+			return
+		}
+		audio, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1600))
+		if err != nil || len(audio) == 0 || len(audio)%160 != 0 {
+			writeError(w, http.StatusBadRequest, model.ErrUnsupported)
+			return
+		}
+		if err := s.hub.Talk().WriteAudio(r.Context(), id, audio); err != nil {
+			handleError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	switch r.Method {
 	case http.MethodPost:
 		if err := s.hub.Talk().Start(r.Context(), deviceID); err != nil {
@@ -588,220 +605,6 @@ func (s *Server) handleTalk(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST/DELETE"))
 	}
-}
-
-// recordPolicyView 是前端 /api/v1/record/policies 约定的字段结构。
-type recordPolicyView struct {
-	DeviceID      string `json:"deviceId"`
-	Enabled       bool   `json:"enabled"`
-	RetentionDays int    `json:"retention_days"`
-	MaxBytes      int64  `json:"max_bytes"`
-	UsedBytes     int64  `json:"used_bytes"`
-}
-
-func (s *Server) policyView(plan model.RecordingPlan) recordPolicyView {
-	used := record.StorageUsage(filepath.Join(s.hub.RecordDir(), plan.DeviceID), 0).UsedBytes
-	return recordPolicyView{
-		DeviceID:      plan.DeviceID,
-		Enabled:       plan.Enabled,
-		RetentionDays: plan.RetentionDays,
-		MaxBytes:      plan.MaxBytes,
-		UsedBytes:     used,
-	}
-}
-
-func defaultPlan(deviceID string, maxGB int) model.RecordingPlan {
-	return model.RecordingPlan{
-		DeviceID:      deviceID,
-		Enabled:       true,
-		RetentionDays: 7,
-		MaxBytes:      int64(maxGB) * 1024 * 1024 * 1024,
-	}
-}
-
-// handleRecordPolicies 返回所有设备的独立录像策略。
-func (s *Server) handleRecordPolicies(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
-		return
-	}
-	views := make([]recordPolicyView, 0)
-	for _, device := range s.hub.Devices() {
-		plan, ok := s.hub.Recorder().Plan(device.ID)
-		if !ok {
-			plan = defaultPlan(device.ID, s.hub.RecordMaxGB())
-		}
-		views = append(views, s.policyView(plan))
-	}
-	writeJSON(w, http.StatusOK, views)
-}
-
-// saveRecordPolicy 更新单台设备的录像策略。安全停生效时拒绝写入。
-func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, deviceID string) {
-	if s.hub.Safety().Snapshot().SafetyStopped {
-		handleError(w, model.ErrDisabled)
-		return
-	}
-	if _, err := s.hub.Device(deviceID); err != nil {
-		handleError(w, err)
-		return
-	}
-	var body struct {
-		Enabled       *bool `json:"enabled"`
-		RetentionDays int   `json:"retention_days"`
-		MaxBytes      int64 `json:"max_bytes"`
-		Audio         *bool `json:"audio"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		handleError(w, err)
-		return
-	}
-	plan, exists := s.hub.Recorder().Plan(deviceID)
-	if !exists {
-		plan = defaultPlan(deviceID, s.hub.RecordMaxGB())
-	}
-	if body.Enabled != nil {
-		plan.Enabled = *body.Enabled
-	}
-	if body.RetentionDays > 0 {
-		plan.RetentionDays = body.RetentionDays
-	}
-	if body.MaxBytes > 0 {
-		plan.MaxBytes = body.MaxBytes
-	}
-	if body.Audio != nil {
-		plan.Audio = *body.Audio
-	}
-	s.hub.Recorder().SetPlan(plan)
-	writeJSON(w, http.StatusOK, s.policyView(plan))
-}
-
-// handleRecordPlan 兼容前端早期的 POST /api/v1/record/plans/{id}，语义与 PUT policies 相同。
-func (s *Server) handleRecordPlan(w http.ResponseWriter, r *http.Request, deviceID string) {
-	switch r.Method {
-	case http.MethodGet:
-		plan, ok := s.hub.Recorder().Plan(deviceID)
-		if !ok {
-			handleError(w, model.ErrNotFound)
-			return
-		}
-		writeJSON(w, http.StatusOK, s.policyView(plan))
-	case http.MethodPost, http.MethodPut:
-		s.saveRecordPolicy(w, r, deviceID)
-	default:
-		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET/POST/PUT"))
-	}
-}
-
-func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
-	if err := requireAdmin(r); err != nil {
-		handleError(w, err)
-		return
-	}
-	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/record/"), "/")
-	parts := strings.Split(rest, "/")
-	if len(parts) >= 1 {
-		switch parts[0] {
-		case "storage":
-			if r.Method != http.MethodGet {
-				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
-				return
-			}
-			writeJSON(w, http.StatusOK, record.StorageUsage(s.hub.RecordDir(), s.hub.RecordMaxGB()))
-			return
-		case "policies":
-			if len(parts) == 1 {
-				s.handleRecordPolicies(w, r)
-				return
-			}
-			if len(parts) == 2 && r.Method == http.MethodPut {
-				s.saveRecordPolicy(w, r, parts[1])
-				return
-			}
-		case "plans":
-			if len(parts) == 2 {
-				s.handleRecordPlan(w, r, parts[1])
-				return
-			}
-		}
-	}
-	deviceID := rest
-	switch r.Method {
-	case http.MethodPost:
-		var body struct {
-			Audio      bool `json:"audio"`
-			DurationMS int  `json:"duration_ms"`
-		}
-		if err := decodeJSON(r, &body); err != nil {
-			handleError(w, err)
-			return
-		}
-		options := record.RecordOptions{
-			Audio:    body.Audio,
-			Duration: time.Duration(body.DurationMS) * time.Millisecond,
-		}
-		if err := s.hub.Recorder().Start(r.Context(), deviceID, options); err != nil {
-			handleError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "recording"})
-	case http.MethodDelete:
-		if err := s.hub.Recorder().Stop(r.Context(), deviceID); err != nil {
-			handleError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
-	default:
-		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST/DELETE"))
-	}
-}
-
-// handleRecordings 返回本地录像文件列表（查看历史不受安全停影响）。
-func (s *Server) handleRecordings(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
-		return
-	}
-	items, err := record.ListRecordings(s.hub.RecordDir())
-	if err != nil {
-		handleError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, items)
-}
-
-// handleRecordingDelete 删除单条录像文件（仅管理员）。
-// 严格限制目标必须位于录像根目录内，防止 ../ 路径穿越删除任意文件。
-func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 DELETE"))
-		return
-	}
-	if err := requireAdmin(r); err != nil {
-		handleError(w, err)
-		return
-	}
-	root := filepath.Clean(s.hub.RecordDir())
-	relative := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/recordings/"), "/")
-	if relative == "" {
-		handleError(w, model.ErrNotFound)
-		return
-	}
-	target := filepath.Clean(filepath.Join(root, relative))
-	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("非法的录像路径"))
-		return
-	}
-	info, err := os.Stat(target)
-	if err != nil || info.IsDir() {
-		handleError(w, model.ErrNotFound)
-		return
-	}
-	if err := os.Remove(target); err != nil {
-		handleError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
 // handleEventRules 管理事件规则。规则只能影响提醒/录像，永不驱动执行器。
@@ -832,13 +635,10 @@ func (s *Server) handleEventRules(w http.ResponseWriter, r *http.Request) {
 		if requested == nil {
 			requested = body.Automation
 		}
-		if requested != nil {
-			if err := s.hub.Safety().SetAutomation(r.Context(), *requested); err != nil {
-				handleError(w, err)
-				return
-			}
+		if err := s.hub.updateEventRules(r.Context(), body.Rules, requested); err != nil {
+			handleError(w, err)
+			return
 		}
-		s.hub.SetEventRules(body.Rules)
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"rules":      s.hub.EventRules(),
@@ -879,8 +679,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 // handleAuthSession 提供登录与会话查询：POST 校验用户名密码并签发会话 token，
 // GET 返回当前会话角色。本接口没有 authRequired 包装，否则前端无法用它登录。
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	switch r.Method {
 	case http.MethodGet:
+		if s.auth.FirstRun() {
+			handleError(w, model.ErrFirstRun)
+			return
+		}
 		userID, role, err := s.auth.Authenticate(r.Header.Get("Authorization"))
 		if err != nil {
 			handleError(w, err)
@@ -922,10 +727,15 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST"))
 		return
 	}
-	if err := s.auth.Logout(r.Header.Get("Authorization")); err != nil {
+	authorization := r.Header.Get("Authorization")
+	if err := s.auth.Logout(authorization); err != nil {
 		handleError(w, err)
 		return
 	}
+	owner := control.SessionID(bearerToken(authorization))
+	s.hub.talk.CancelSession(owner)
+	s.hub.ptz.CancelSession(owner)
+	s.xiaomiPTZ.cancelSession(owner)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -944,6 +754,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
 		return
 	}
+	// 普通请求有写入期限。SSE 每次写事件或保活时单独限时，空闲时允许保持连接。
+	controller := http.NewResponseController(w)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("不支持事件推送"))
@@ -951,22 +763,36 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	channel := s.hub.Subscribe(r.Context())
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
-	channel := s.hub.Subscribe(r.Context())
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-tick.C:
+			if !s.auth.sessionActive(r.Header.Get("Authorization")) {
+				return
+			}
+			_ = controller.SetWriteDeadline(time.Now().Add(20 * time.Second))
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case event, alive := <-channel:
-			if !alive {
+			if !alive || !s.auth.sessionActive(r.Header.Get("Authorization")) {
 				return
 			}
 			payload, err := json.Marshal(event)
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			_ = controller.SetWriteDeadline(time.Now().Add(20 * time.Second))
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -989,6 +815,7 @@ func (s *Server) handleSafetyStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.SafetyStop()
+	s.xiaomiPTZ.ForceStopAll()
 	writeJSON(w, http.StatusOK, s.hub.Safety().Snapshot())
 }
 
@@ -1007,6 +834,7 @@ func (s *Server) handleSafetyRestore(w http.ResponseWriter, r *http.Request) {
 		handleError(w, err)
 		return
 	}
+	s.afterSafetyChange()
 	writeJSON(w, http.StatusOK, s.hub.Safety().Snapshot())
 }
 
@@ -1048,7 +876,23 @@ func (s *Server) handleSafety(w http.ResponseWriter, r *http.Request) {
 		handleError(w, err)
 		return
 	}
+	s.afterSafetyChange()
 	writeJSON(w, http.StatusOK, s.hub.Safety().Snapshot())
+}
+
+func (s *Server) afterSafetyChange() {
+	state := s.hub.Safety().Snapshot()
+	if !state.TalkEnabled {
+		s.hub.talk.ForceStopAll()
+	}
+	if !state.PTZEnabled {
+		s.xiaomiPTZ.ForceStopAll()
+		s.hub.ptz.ForceStopAll()
+	}
+	s.hub.syncAlgorithms()
+	if !state.RecordEnabled {
+		s.hub.recorder.ForceStopAll()
+	}
 }
 
 func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {

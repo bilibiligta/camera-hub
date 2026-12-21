@@ -1,314 +1,405 @@
-/* 录像管理：总开关、每设备独立策略、录像计划、回放列表、存储占用 */
+/* 本地录像管理。录像开关和预览播放器的静音状态相互独立。 */
 (function (global) {
   'use strict';
 
   var CH = global.CH = global.CH || {};
   var u = CH.ui;
-  var DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
+  var weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+  var page = 0;
+  var pageSize = 30;
+  var pollTimer;
+  var unsubscribe;
+  var missingPolicies = '';
+  var currentPlayback;
+  var activeDownloads = new Set();
+  CH.store.subscribe('auth', function () {
+    if (currentPlayback) currentPlayback.close();
+    activeDownloads.forEach(function (controller) { controller.abort(); });
+    activeDownloads.clear();
+  });
 
   function policyFor(id) {
-    var s = CH.store.state;
-    var p = s.recordPolicies.find(function (x) { return x.deviceId === id; });
-    if (!p) {
-      p = { deviceId: id, enabled: false, retentionDays: 14, quotaMB: 51200, usedMB: 0 };
-      s.recordPolicies.push(p);
+    return CH.store.state.recordPolicies.find(function (p) { return p.deviceId === id; });
+  }
+
+  function fmtSize(mb) {
+    return mb > 0 && mb < 1 ? Math.max(1, Math.round(mb * 1024)) + ' KB' : u.fmtSize(mb);
+  }
+
+  function scheduleFor(p) {
+    var s = p.schedule || {};
+    return {
+      enabled: !!s.enabled, days: Array.isArray(s.days) ? s.days.slice() : [1, 2, 3, 4, 5, 6, 0],
+      start: s.start || '00:00', end: s.end || '00:00'
+    };
+  }
+
+  function scheduleLabel(s) {
+    if (!s.enabled) return '未开启定时录像';
+    var days = s.days.length === 7 ? '每天' : '周' + s.days.map(function (n) { return weekdays[n]; }).join('、');
+    return days + ' ' + s.start + ' – ' + (s.end <= s.start ? '次日 ' : '') + s.end;
+  }
+
+  function button(key, value, label, disabled, style) {
+    return '<button type="button" class="button button-sm ' + (style || '') + '" data-' + key + '="' +
+      u.esc(value) + '"' + (disabled ? ' disabled' : '') + '>' + label + '</button>';
+  }
+
+  function stateCell(device, p, locked) {
+    var active = p.recording || p.starting;
+    var enabled = CH.store.state.settings.recordEnabled && p.enabled && device.Enabled && device.Capabilities.Record;
+    var detail = !device.Enabled ? '设备已停用' : !device.Capabilities.Record ? '设备未启用录像能力'
+      : !p.enabled ? '策略已停用' : !CH.store.state.settings.recordEnabled ? '录像总开关已关闭'
+      : p.error || '待机';
+    if (active) {
+      var kind = ({ manual: '手动', motion: '事件', schedule: '定时' })[p.kind] || '';
+      detail = p.starting ? '正在等待首帧' : kind + '录像中';
     }
-    return p;
+    return button('capture', device.ID, active ? '停止录像' : '开始录像', locked || (!active && !enabled),
+      active ? 'button-danger' : 'button-primary') +
+      '<div class="field-hint" role="status">' + u.esc(detail) + '</div>';
   }
 
-  function quotaInputValue(mb) {
-    return mb >= 1024 && mb % 1024 === 0 ? { value: mb / 1024, unit: 'GB' } : { value: mb, unit: 'MB' };
+  function renderDevice(device, locked) {
+    var p = policyFor(device.ID);
+    var title = '<td><strong>' + u.esc(device.Name) + '</strong><div class="field-hint">' +
+      u.esc(device.ID) + '</div></td>';
+    if (!p) return '<tr>' + title + '<td colspan="3">暂未加载录像策略，请刷新</td></tr>';
+    var pct = p.quotaMB > 0 ? Math.round(100 * p.usedMB / p.quotaMB) : 0;
+    return '<tr>' + title + '<td data-status="' + u.esc(device.ID) + '">' + stateCell(device, p, locked) + '</td>' +
+      '<td><div class="small nowrap">' + fmtSize(p.usedMB) + ' / ' + (p.quotaMB ? fmtSize(p.quotaMB) : '未设置') + '</div>' +
+        '<div class="progress' + (pct >= 90 ? ' is-danger' : pct >= 75 ? ' is-warn' : '') + '" style="margin-top:6px">' +
+        '<span style="width:' + Math.min(100, pct) + '%"></span></div>' +
+        '<div class="field-hint">' + p.retentionDays + ' 天 · ' + (p.audio ? '含音频' : '仅视频') + '</div>' +
+        button('policy', device.ID, '录像策略', locked) + '</td>' +
+      '<td><div class="small">' + u.esc(scheduleLabel(scheduleFor(p))) + '</div>' +
+        button('schedule', device.ID, '设置时段', locked) + '</td></tr>';
   }
 
-  function unitMultiplier(unit) { return unit === 'GB' ? 1024 : 1; }
+  function archiveHTML() {
+    var s = CH.store.state;
+    if (s.storage.loading) return '<div class="card-pad" role="status">正在读取录像目录…</div>';
+    if (s.storage.listUnavailable) return '<div class="card-pad" role="status">未能读取录像列表，请检查目录并刷新。</div>';
+    var pages = Math.max(1, Math.ceil(s.recordings.length / pageSize));
+    page = Math.max(0, Math.min(page, pages - 1));
+    var rows = s.recordings.slice(page * pageSize, (page + 1) * pageSize).map(function (r) {
+      var device = s.devices.find(function (d) { return d.ID === r.DeviceID; });
+      return '<div class="event-item"><div class="event-main">' +
+        '<div class="event-title">' + u.esc(device ? device.Name : r.DeviceID) + ' · ' +
+          u.esc(u.fmtDateTime(r.End || r.Start)) + ' · ' + fmtSize(r.SizeMB) + '</div>' +
+        '<div class="event-desc" style="overflow-wrap:anywhere">' + u.esc(r.Source) + '</div>' +
+        '<div class="row mt-2">' + button('replay', r.ID, CH.icon('play') + '回放', CH.api.isDemo()) +
+          button('download', r.ID, CH.icon('download') + '导出', CH.api.isDemo()) +
+          button('delete', r.ID, CH.icon('trash') + '删除', !CH.auth.isAdmin()) +
+        '</div></div></div>';
+    }).join('');
+    return '<div class="card-head"><h2>已完成的录像</h2><span class="sub">' + s.recordings.length + ' 个分片</span></div>' +
+      '<div class="event-feed">' + (rows || u.emptyState('暂无录像', '停止录制或完成一个分片后，刷新即可查看。', 'play')) + '</div>' +
+      (pages > 1 ? '<div class="card-foot row-between">' + button('page', page - 1, '上一页', !page) +
+        (page + 1) + ' / ' + pages + button('page', page + 1, '下一页', page + 1 === pages) + '</div>' : '');
+  }
 
-  function usageClass(pct) { return pct >= 90 ? ' is-danger' : pct >= 75 ? ' is-warn' : ''; }
+  function deviceTableHTML() {
+    var s = CH.store.state;
+    if (s.storage.loading) return '<div class="card-pad" role="status">正在读取录像策略…</div>';
+    if (s.storage.policiesUnavailable) return '<div class="card-pad" role="status">未能读取录像策略，请检查连接并刷新。</div>';
+    var locked = CH.safety.stopped() || !CH.auth.isAdmin();
+    var rows = s.devices.map(function (d) { return renderDevice(d, locked); }).join('');
+    return rows ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>设备</th><th>手动录像</th>' +
+      '<th>占用 / 上限</th><th>定时录像</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : u.emptyState('暂无设备', '请先添加支持录像的摄像头。', 'camera');
+  }
+
+  function storageHTML() {
+    var s = CH.store.state;
+    var used = s.storage.loading ? '统计中' : s.storage.available || s.demoMode ? fmtSize(s.storage.usedGB * 1024) : '暂无统计';
+    var hasAudio = s.recordPolicies.some(function (p) { return p.enabled && p.audio; });
+    var audio = s.storage.loading || s.storage.policiesUnavailable ? '' :
+      hasAudio ? '部分录像策略已允许录音。' : '当前设备策略默认只保存视频。';
+    return '<h2 style="margin:0;font-size:15px">录像目录总占用</h2>' +
+      '<div class="storage-value">' + used + '</div>' +
+      '<div class="small mono" style="overflow-wrap:anywhere">' + u.esc(s.settings.recordingPath) + '</div>' +
+      '<div class="field-hint">' + audio + '录像目录可在设置中修改。</div>';
+  }
 
   function render() {
     var s = CH.store.state;
-    var isAdmin = CH.auth.isAdmin();
     var stopped = CH.safety.stopped();
-    var locked = stopped || !isAdmin;
-    s.devices.forEach(function (d) { policyFor(d.ID); });
-
-    var totalQuotaMB = s.recordPolicies.reduce(function (sum, p) { return sum + p.quotaMB; }, 0);
-    var totalUsedMB = s.recordPolicies.reduce(function (sum, p) { return sum + p.usedMB; }, 0);
-    var totalPct = Math.round(totalUsedMB / (totalQuotaMB || 1) * 100);
-
-    var policyRows = s.devices.map(function (d) {
-      var p = policyFor(d.ID);
-      var q = quotaInputValue(p.quotaMB);
-      var pct = Math.round(p.usedMB / (p.quotaMB || 1) * 100);
-      var id = u.esc(d.ID);
-      return '<tr>' +
-        '<td><strong>' + u.esc(d.Name) + '</strong><div class="field-hint">' + id + '</div></td>' +
-        '<td>' + u.switchHTML('policy-enabled-' + id, '启用', p.enabled && !stopped, '', locked) + '</td>' +
-        '<td><div class="field-inline"><input class="policy-input" type="number" min="1" max="365" step="1" ' +
-          'value="' + p.retentionDays + '" data-policy-days="' + id + '" aria-label="' + u.esc(d.Name) + ' 保留天数"' +
-          (locked ? ' disabled' : '') + '><span class="small muted">天</span></div></td>' +
-        '<td><div class="field-inline">' +
-          '<input class="policy-input" type="number" min="1" max="10240" step="1" value="' + q.value + '" ' +
-            'data-policy-quota="' + id + '" aria-label="' + u.esc(d.Name) + ' 容量上限"' + (locked ? ' disabled' : '') + '>' +
-          '<select class="policy-unit" data-policy-unit="' + id + '" aria-label="' + u.esc(d.Name) + ' 容量单位"' +
-            (locked ? ' disabled' : '') + '>' +
-            '<option value="MB"' + (q.unit === 'MB' ? ' selected' : '') + '>MB</option>' +
-            '<option value="GB"' + (q.unit === 'GB' ? ' selected' : '') + '>GB</option>' +
-          '</select></div></td>' +
-        '<td>' +
-          '<div class="small mono nowrap">' + u.fmtSize(p.usedMB) + ' / ' + u.fmtSize(p.quotaMB) + '</div>' +
-          '<div class="progress' + usageClass(pct) + '" style="margin-top:6px"><span style="width:' + Math.min(pct, 100) + '%"></span></div>' +
-          '<div class="field-hint">' + pct + '% · ' + (p.enabled ? '策略启用' : '策略停用') + '</div>' +
-        '</td>' +
-      '</tr>';
-    }).join('');
-
-    var policyCard =
-      '<section class="card">' +
-        '<div class="card-head"><h2>每台设备录像策略</h2>' +
-          '<span class="sub">保留天数 / 容量上限 / 启用状态独立配置</span></div>' +
-        '<div class="table-wrap"><table class="data-table">' +
-          '<thead><tr><th>设备</th><th>启用</th><th>保留天数</th><th>容量上限</th><th>当前占用</th></tr></thead>' +
-          '<tbody>' + policyRows + '</tbody>' +
-        '</table></div>' +
-        '<div class="card-foot">' +
-          (stopped ? '执行器已停用：所有设备录像策略暂停，配置仍可查看。'
-            : isAdmin ? '修改后自动保存；超限按设备独立上限循环覆盖，不会挤占其他设备配额。'
-            : '仅查看：策略修改需管理员解锁。') +
-        '</div>' +
-      '</section>';
-
-    var statusCard =
-      '<section class="card card-pad">' +
-        '<div class="row-between"><h2 style="margin:0;font-size:15px">录像总开关</h2>' +
-          (stopped || !s.settings.recordEnabled ? '<span class="badge badge-warn">已关闭</span>' : '<span class="badge badge-ok">运行中</span>') +
-        '</div>' +
-        '<div class="mt-3">' + u.switchHTML('record-master', '允许录像',
-          s.settings.recordEnabled && !stopped, '管理员操作 · 停用优先', stopped || !isAdmin) + '</div>' +
-        '<div class="mt-3">' + CH.ui.infoHint(
-          '默认不录制音频。对讲音频与画面分开管理，开启音频录制需单独授权与显著提示；当前状态：<strong>不录制音频</strong>。',
-          'warn', '音频录制说明') +
-          '<span class="small muted"> 音频录制说明</span></div>' +
-      '</section>';
-
-    var storageCard =
-      '<section class="card card-pad storage-card">' +
-        '<h2 style="margin:0;font-size:15px">存储空间占用</h2>' +
-        '<div class="storage-value">' + u.fmtSize(totalUsedMB) +
-          ' <small class="muted" style="font-size:13px">/ 策略合计 ' + u.fmtSize(totalQuotaMB) + '</small></div>' +
-        '<div class="progress' + usageClass(totalPct) + '"><span style="width:' + Math.min(totalPct, 100) + '%"></span></div>' +
-        '<div class="storage-bar-labels"><span>合计已用 ' + totalPct + '%</span><span>' + s.recordPolicies.length + ' 台设备独立配额</span></div>' +
-        '<dl class="key-value mt-3">' +
-          '<dt>存储路径</dt><dd class="mono">' + u.esc(s.settings.recordingPath) + '</dd>' +
-          '<dt>挂载方式</dt><dd>部署层挂载本地目录</dd>' +
-          '<dt>后端汇总</dt><dd>' + s.storage.usedGB + ' GB / ' + s.storage.quotaGB + ' GB</dd>' +
-          '<dt>音频留存</dt><dd>默认关闭</dd>' +
-        '</dl>' +
-        '<div class="mt-3">' + CH.ui.infoHint(
-          '存储路径可在设置页修改；由部署层把局域网 NAS 挂载为本地目录后填写本地路径，界面不保存 NAS 地址、账号或口令，录像数据不上传云端。', '', '存储说明') +
-          '<span class="small muted"> 存储说明</span></div>' +
-        '<div class="mt-3">' + CH.ui.infoHint(
-          '每台设备按自己的保留天数与容量上限循环覆盖；删除需显式确认。', 'warn', '保留策略说明') +
-          '<span class="small muted"> 保留策略说明</span></div>' +
-      '</section>';
-
-    var plans = s.recordPlans.map(function (p) {
-      var d = s.devices.find(function (x) { return x.ID === p.deviceId; });
-      var pills = DAY_LABELS.map(function (label, idx) {
-        return '<button class="day-pill" type="button" data-plan="' + u.esc(p.deviceId) + '" data-day="' + idx + '" ' +
-          'aria-pressed="' + (p.days.indexOf(idx) >= 0) + '"' + (isAdmin ? '' : ' disabled') + '>' + label + '</button>';
-      }).join('');
-      return '<div class="plan-row">' +
-        '<div><strong>' + u.esc(d ? d.Name : '占位设备') + '</strong>' +
-          '<div class="field-hint">' + u.esc(p.start) + ' – ' + u.esc(p.end) + '</div></div>' +
-        '<div class="day-pills">' + pills + '</div>' +
-        u.switchHTML('plan-' + u.esc(p.deviceId), '启用', p.enabled, '', !isAdmin) +
-      '</div>';
-    }).join('');
-
-    var planCard =
-      '<section class="card">' +
-        '<div class="card-head"><h2>录像计划</h2><span class="sub">按设备设置星期与时段</span></div>' +
-        '<div class="card-pad" style="padding-top:4px">' + plans + '</div>' +
-      '</section>';
-
-    var rows = s.recordings.map(function (r) {
-      var d = s.devices.find(function (x) { return x.ID === r.DeviceID; });
-      return '<div class="event-item">' +
-        '<span class="replay-thumb">' + CH.icon('play') + '</span>' +
-        '<div class="event-main">' +
-          '<div class="event-title">' + u.esc(d ? d.Name : '占位设备') + ' · ' + u.esc(r.Source) + '</div>' +
-          '<div class="event-desc">' + u.fmtDateTime(r.Start) + ' – ' + u.fmtTime(r.End) + ' · ' + u.fmtSize(r.SizeMB) + '</div>' +
-          '<div class="row mt-2">' +
-            '<button class="button button-sm" type="button" data-replay="' + u.esc(r.ID) + '">' + CH.icon('play') + '回放</button>' +
-            '<button class="button button-sm" type="button" data-download="' + u.esc(r.ID) + '">' + CH.icon('download') + '导出</button>' +
-            '<button class="button button-sm" type="button" data-delete="' + u.esc(r.ID) + '"' + (isAdmin ? '' : ' disabled') + '>' +
-              CH.icon('trash') + '删除</button>' +
-          '</div>' +
-        '</div>' +
-      '</div>';
-    }).join('');
-
-    return u.pageHead('录像管理',
-      '每台设备独立策略；存储路径为本地挂载目录，数据不上传云端。') +
-      '<div class="grid" style="grid-template-columns:minmax(0,1fr) 300px;align-items:start" id="record-grid">' +
-        '<div>' + policyCard +
-          '<div class="section-title">录像计划</div>' + planCard +
-          '<div class="section-title">回放列表</div>' +
-          '<section class="card"><div class="event-feed">' + rows + '</div></section>' +
-        '</div>' +
-        '<div>' + statusCard + '<div class="mt-4">' + storageCard + '</div></div>' +
-      '</div>';
+    var locked = stopped || !CH.auth.isAdmin();
+    return u.pageHead('录像管理', '录像保存在本地。预览的声音开关只改变当前播放器的音量。', button('refresh', '', '刷新')) +
+      '<div class="event-layout" id="record-grid">' +
+        '<div><section class="card"><div class="card-head"><h2>设备录像</h2></div>' +
+          '<div id="record-devices">' + deviceTableHTML() + '</div>' +
+          '<div class="card-foot">达到保留天数或容量上限后，系统将按设备清理最早的分片。正在写入的分片会保留。</div>' +
+        '</section><section class="card mt-4" id="record-archive">' + archiveHTML() + '</section></div>' +
+        '<aside><section class="card card-pad">' +
+          u.switchHTML('record-master', '允许录像', s.settings.recordEnabled && !stopped, '关闭后立即结束所有录像', locked) +
+          '<div class="mt-3">' + u.switchHTML('record-auto', '自动化联动', s.settings.automationEnabled && !stopped,
+            '全局开关，影响提醒、定时和事件录像', locked) + '</div>' +
+          '<div class="field-hint mt-3">' + (stopped ? '已安全停用。' : '定时录像按服务器当地时间运行，需同时开启录像和自动化。') + '</div>' +
+        '</section><section class="card card-pad storage-card mt-4" id="record-storage">' +
+          storageHTML() + '</section></aside></div>';
   }
 
-  function savePolicy(id, patch, message) {
-    if (!CH.auth.requireAdmin('修改录像策略')) { CH.router.render(); return; }
-    var p = policyFor(id);
-    CH.api.saveRecordPolicy(id, Object.assign({}, p, patch)).then(function (res) {
-      if (!res.ok) {
-        CH.ui.toast('录像策略保存失败：' + (res.error || '未知错误'), 'error');
-        return;
+  function refresh() {
+    if (CH.api.isDemo()) { CH.router.render(); return Promise.resolve(); }
+    var token = CH.api.getToken();
+    if (!token || CH.auth.state.role === 'event') return Promise.resolve();
+    var path = CH.store.state.settings.recordingPath;
+    return Promise.allSettled([CH.refreshRecordData(), CH.api.loadSafetyStatus()]).then(function (data) {
+      if (token !== CH.api.getToken() || path !== CH.store.state.settings.recordingPath ||
+          CH.router.currentView() !== 'recording') return;
+      var safety = data[1].value;
+      if (safety) {
+        CH.store.updateSettings({ recordEnabled: !!safety.record_enabled, automationEnabled: !!safety.automation_enabled,
+          safetyStopped: !!safety.safety_stopped });
       }
-      Object.assign(p, patch);
-      CH.store.emit('records');
-      CH.ui.toast((res.demo ? '演示模式：' : '') + message, 'ok');
+      if (!data[0].value || !safety) {
+        u.toast('部分录像信息未能刷新，请检查后端连接和存储目录', 'error');
+      }
       CH.router.render();
+    });
+  }
+
+  function editPolicy(d, p) {
+    if (!CH.auth.requireAdmin('修改录像策略')) return;
+    var gb = p.quotaMB >= 1024 && p.quotaMB % 1024 === 0;
+    u.openModal({
+      title: '录像策略', subtitle: d.Name, tone: 'info', icon: 'camera', danger: false, confirmText: '保存',
+      body: u.switchHTML('policy-enabled', '启用该设备录像', p.enabled, '关闭后停止该设备的所有录像') +
+        '<label class="field mt-3">保留天数<input type="number" min="1" max="365" required id="policy-days" value="' +
+          Number(p.retentionDays) + '"></label>' +
+        '<div class="field-inline mt-3"><label>容量上限 <input type="number" min="1" required id="policy-quota" value="' +
+          (gb ? p.quotaMB / 1024 : p.quotaMB) + '"></label>' +
+          '<select id="policy-unit" aria-label="容量单位"><option' + (!gb ? ' selected' : '') + '>MB</option>' +
+          '<option' + (gb ? ' selected' : '') + '>GB</option></select></div>' +
+        '<p class="field-hint">缩短保留时间或调低配额后，超出的旧录像会在下一次清理时删除。</p>',
+      onConfirm: function (modal) {
+        var days = modal.querySelector('#policy-days');
+        var quota = modal.querySelector('#policy-quota');
+        var mb = Number(quota.value) * (modal.querySelector('#policy-unit').value === 'GB' ? 1024 : 1);
+        if (!days.reportValidity() || !quota.reportValidity()) return true;
+        if (!Number.isSafeInteger(mb * 1048576)) { u.toast('容量超出支持范围', 'error'); return true; }
+        var patch = { enabled: modal.querySelector('#policy-enabled').checked, retentionDays: Number(days.value), quotaMB: mb };
+        return CH.api.saveRecordPolicy(d.ID, patch).then(function (res) {
+          if (!res.ok) { u.toast('保存失败，' + res.error, 'error'); return true; }
+          Object.assign(p, res.demo ? patch : CH.normalizeRecordPolicy(res.data));
+          CH.router.render();
+        });
+      }
+    });
+  }
+
+  function editSchedule(d, p) {
+    if (!CH.auth.requireAdmin('修改录像时段')) return;
+    var plan = scheduleFor(p);
+    var days = weekdays.map(function (label, i) {
+      return '<label class="nowrap"><input type="checkbox" name="weekday" value="' + i + '"' +
+        (plan.days.indexOf(i) !== -1 ? ' checked' : '') + '>周' + label + '</label>';
+    }).join('');
+    u.openModal({
+      title: '定时录像', subtitle: d.Name, tone: 'info', icon: 'camera', danger: false, confirmText: '保存时段',
+      body: u.switchHTML('schedule-enabled', '启用定时录像', plan.enabled) +
+        '<div class="day-pills mt-3">' + days + '</div>' +
+        '<div class="row mt-3"><label>开始 <input type="time" required id="schedule-start" value="' + u.esc(plan.start) + '"></label>' +
+        '<label>结束 <input type="time" required id="schedule-end" value="' + u.esc(plan.end) + '"></label></div>' +
+        '<p class="field-hint">按录像服务器当地时间。结束早于开始会跨到次日，两个时间相同表示连续录制 24 小时。</p>',
+      onConfirm: function (modal) {
+        var start = modal.querySelector('#schedule-start'), end = modal.querySelector('#schedule-end');
+        if (!start.reportValidity() || !end.reportValidity()) return true;
+        plan.enabled = modal.querySelector('#schedule-enabled').checked;
+        plan.days = Array.from(modal.querySelectorAll('[name=weekday]:checked'), function (input) { return Number(input.value); });
+        plan.start = start.value; plan.end = end.value;
+        if (plan.enabled && !plan.days.length) { u.toast('请选择至少一天', 'warn'); return true; }
+        return CH.api.saveRecordPlan(d.ID, plan).then(function (res) {
+          if (!res.ok) { u.toast('保存时段失败，' + res.error, 'error'); return true; }
+          p.schedule = plan;
+          CH.router.render();
+        });
+      }
+    });
+  }
+
+  function capture(btn, d, p) {
+    if (!CH.auth.requireAdmin('控制录像')) return;
+    if (CH.api.isDemo()) { u.toast('演示模式无法录制视频', 'warn'); return; }
+    var stopping = p.recording || p.starting;
+    btn.disabled = true;
+    btn.dataset.busy = 'true';
+    btn.textContent = stopping ? '正在停止…' : '等待首帧…';
+    var call = stopping ? CH.api.stopRecording : CH.api.startRecording;
+    call(d.ID).then(function (res) {
+      if (!res.ok) u.toast('录像操作失败，' + res.error, 'error');
+      else u.toast(stopping ? '已结束录像' : '已收到首帧，开始保存录像', 'ok');
+      return refresh();
+    }).finally(function () { delete btn.dataset.busy; btn.disabled = false; });
+  }
+
+  // 媒体只通过带认证头的请求读取，地址和下载文件名中都不含会话信息。
+  function mediaRequest(id, download, signal) {
+    return CH.api.mediaRequest(id, download, signal);
+  }
+
+  function replay(id) {
+    if (currentPlayback) currentPlayback.close();
+    var dialog = document.createElement('dialog');
+    dialog.className = 'card card-pad';
+    dialog.setAttribute('aria-label', '本地录像回放');
+    dialog.style.cssText = 'width:min(820px,94vw);max-height:90vh;color:inherit;margin:auto;overflow:auto';
+    dialog.innerHTML = '<div class="row-between"><strong>本地录像回放</strong>' +
+      '<button class="button" type="button">关闭</button></div>' +
+      '<p role="status">正在加载录像…</p><video hidden controls playsinline muted style="width:100%;max-height:68vh"></video>';
+    var video = dialog.querySelector('video'), text = dialog.querySelector('p');
+    var controller = new AbortController();
+    var objectURL;
+    var close = function () { dialog.close(); };
+    dialog.querySelector('button').onclick = close;
+    global.addEventListener('hashchange', close);
+    dialog.addEventListener('close', function () {
+      global.removeEventListener('hashchange', close);
+      controller.abort();
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      dialog.remove();
+      if (currentPlayback === dialog) currentPlayback = null;
+    }, { once: true });
+    document.body.appendChild(dialog);
+    currentPlayback = dialog;
+    dialog.showModal();
+    mediaRequest(id, false, controller.signal).then(function (res) { return res.blob(); }).then(function (blob) {
+      if (!dialog.open) return;
+      text.textContent = '';
+      video.hidden = false;
+      objectURL = URL.createObjectURL(blob);
+      video.onerror = function () { text.textContent = '此浏览器无法解码该分片，请导出后使用本地播放器打开。'; };
+      video.src = objectURL;
+      video.play().catch(function () { /* 浏览器可能要求用户点击播放。 */ });
+    }).catch(function (err) {
+      if (err.name !== 'AbortError') text.textContent = err.message || '录像加载失败';
+    });
+  }
+
+  async function download(btn, id) {
+    btn.disabled = true;
+    var name = id.split('/').pop();
+    var controller = new AbortController();
+    activeDownloads.add(controller);
+    try {
+      var handle = global.showSaveFilePicker ? await global.showSaveFilePicker({ suggestedName: name }) : null;
+      if (controller.signal.aborted) return;
+      var res = await mediaRequest(id, true, controller.signal);
+      if (handle && res.body) {
+        await res.body.pipeTo(await handle.createWritable(), { signal: controller.signal });
+      } else {
+        var url = URL.createObjectURL(await res.blob());
+        var link = document.createElement('a');
+        link.href = url; link.download = name;
+        document.body.appendChild(link); link.click(); link.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+      }
+    } catch (err) {
+      if (err.name !== 'AbortError') u.toast('导出失败，请检查录像和本地存储权限', 'error');
+    } finally { activeDownloads.delete(controller); btn.disabled = false; }
+  }
+
+  function removeRecording(id) {
+    if (!CH.auth.requireAdmin('删除录像')) return;
+    u.confirm({ title: '删除这段录像？', message: '删除后无法恢复，请确认不再需要这段本地录像。',
+      confirmText: '确认删除', onConfirm: function () {
+        return CH.api.deleteRecording(id).then(function (res) {
+          if (!res.ok) { u.toast('删除失败，' + res.error, 'error'); return; }
+          CH.store.state.recordings = CH.store.state.recordings.filter(function (r) { return r.ID !== id; });
+          return refresh();
+        });
+      }
+    });
+  }
+
+  // 轮询仅读取状态，不在每次刷新时遍历 NAS 或打断编辑。
+  function poll(grid) {
+    if (!grid.isConnected || CH.api.isDemo()) return;
+    CH.api.request('GET', '/api/v1/record/status').then(function (statuses) {
+      if (!grid.isConnected) return;
+      grid.querySelectorAll('[data-status]').forEach(function (cell) {
+        var id = cell.dataset.status;
+        var p = policyFor(id), status = statuses[id];
+        var device = CH.store.state.devices.find(function (d) { return d.ID === id; });
+        if (!p || !status || !device || cell.querySelector('[data-busy]')) return;
+        if (p.recording === status.recording && p.starting === status.starting && p.error === status.error && p.kind === status.kind) return;
+        Object.assign(p, { recording: status.recording, starting: status.starting, kind: status.kind, error: status.error });
+        cell.innerHTML = stateCell(device, p, CH.safety.stopped() || !CH.auth.isAdmin());
+      });
+    }).catch(function () { /* 刷新按钮可重试加载。 */ }).finally(function () {
+      if (grid.isConnected) pollTimer = setTimeout(function () { poll(grid); }, 5000);
+    });
+  }
+
+  function bindSwitch(id, key) {
+    var el = document.getElementById(id);
+    el.addEventListener('change', function () {
+      if (!CH.auth.requireAdmin('修改录像开关')) { el.checked = !el.checked; return; }
+      var patch = {}; patch[key] = el.checked;
+      el.disabled = true;
+      CH.api.saveSettings(patch).then(function (res) {
+        if (!res.ok) { u.toast('开关保存失败，' + res.error, 'error'); CH.router.render(); return; }
+        CH.store.updateSettings(patch);
+        return refresh();
+      }).finally(function () { el.disabled = false; });
     });
   }
 
   function mount() {
     var grid = document.getElementById('record-grid');
-    if (grid && window.innerWidth < 1100) grid.style.gridTemplateColumns = '1fr';
-
-    var master = document.getElementById('record-master');
-    if (master) master.addEventListener('change', function () {
-      var next = master.checked;
-      if (!CH.auth.requireAdmin('修改录像开关')) { master.checked = !next; return; }
-      CH.api.saveSettings({ recordEnabled: next }).then(function (res) {
-        if (!res.ok) {
-          CH.ui.toast('录像总开关保存失败：' + (res.error || '未知错误'), 'error');
-          CH.router.render();
-          return;
-        }
-        CH.store.updateSettings({ recordEnabled: next });
-        CH.ui.toast((res.demo ? '演示模式：' : '') + (next ? '录像已启用' : '录像已停用'), next ? 'ok' : 'warn');
-        CH.router.render();
+    document.querySelector('[data-refresh]').onclick = refresh;
+    bindSwitch('record-master', 'recordEnabled');
+    bindSwitch('record-auto', 'automationEnabled');
+    clearTimeout(pollTimer);
+    if (CH.store.state.storage.loading) {
+      unsubscribe = CH.store.subscribe('storage', function () {
+        if (!grid.isConnected || CH.store.state.storage.loading) return;
+        unsubscribe();
+        unsubscribe = null;
+        document.getElementById('record-devices').innerHTML = deviceTableHTML();
+        document.getElementById('record-archive').innerHTML = archiveHTML();
+        document.getElementById('record-storage').innerHTML = storageHTML();
       });
-    });
-
-    document.querySelectorAll('[data-policy-days]').forEach(function (input) {
-      input.addEventListener('change', function () {
-        var id = input.getAttribute('data-policy-days');
-        var days = Math.max(1, Math.min(365, Number(input.value) || 14));
-        savePolicy(id, { retentionDays: days }, '保留天数设为 ' + days + ' 天');
-      });
-    });
-
-    document.querySelectorAll('[data-policy-quota]').forEach(function (input) {
-      input.addEventListener('change', function () {
-        var id = input.getAttribute('data-policy-quota');
-        var unit = document.querySelector('[data-policy-unit="' + id + '"]');
-        var mult = unitMultiplier(unit ? unit.value : 'MB');
-        var quotaMB = Math.max(1, Math.round((Number(input.value) || 1) * mult));
-        savePolicy(id, { quotaMB: quotaMB }, '容量上限设为 ' + u.fmtSize(quotaMB));
-      });
-    });
-
-    document.querySelectorAll('[data-policy-unit]').forEach(function (select) {
-      select.addEventListener('change', function () {
-        var id = select.getAttribute('data-policy-unit');
-        var input = document.querySelector('[data-policy-quota="' + id + '"]');
+    }
+    if (!CH.api.isDemo() && CH.api.getToken() && CH.auth.state.unlocked && CH.auth.state.role !== 'event') {
+      pollTimer = setTimeout(function () { poll(grid); }, 2500);
+      var missing = CH.store.state.storage.loading ? '' : CH.store.state.devices.filter(function (d) { return !policyFor(d.ID); })
+        .map(function (d) { return d.ID; }).sort().join(',');
+      if (missing && missing !== missingPolicies) refresh();
+      missingPolicies = missing;
+    }
+    grid.addEventListener('click', function (event) {
+      var btn = event.target.closest('button');
+      if (!btn || btn.disabled) return;
+      var data = btn.dataset;
+      if (data.page !== undefined) {
+        page = Number(data.page);
+        document.getElementById('record-archive').innerHTML = archiveHTML();
+      } else if (data.replay) replay(data.replay);
+      else if (data.download) download(btn, data.download);
+      else if (data.delete) removeRecording(data.delete);
+      else {
+        var id = data.capture || data.schedule || data.policy;
+        var device = CH.store.state.devices.find(function (d) { return d.ID === id; });
         var p = policyFor(id);
-        var newMult = unitMultiplier(select.value);
-        if (input) input.value = Math.max(1, Math.round(p.quotaMB / newMult));
-        savePolicy(id, { quotaMB: p.quotaMB }, '容量单位切换为 ' + select.value);
-      });
-    });
-
-    document.querySelectorAll('[id^="policy-enabled-"]').forEach(function (sw) {
-      sw.addEventListener('change', function () {
-        var id = sw.id.replace(/^policy-enabled-/, '');
-        if (!CH.auth.requireAdmin('修改设备录像策略')) { sw.checked = !sw.checked; return; }
-        savePolicy(id, { enabled: sw.checked }, sw.checked ? '该设备录像策略已启用' : '该设备录像策略已停用');
-      });
-    });
-
-    document.querySelectorAll('[data-plan]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        if (!CH.auth.requireAdmin('修改录像计划')) return;
-        var id = btn.getAttribute('data-plan');
-        var day = Number(btn.getAttribute('data-day'));
-        var plan = CH.store.state.recordPlans.find(function (p) { return p.deviceId === id; });
-        var days = plan.days.slice();
-        var idx = days.indexOf(day);
-        if (idx >= 0) days.splice(idx, 1); else days.push(day);
-        CH.api.saveRecordPlan(id, Object.assign({}, plan, { days: days })).then(function (res) {
-          if (!res.ok) {
-            CH.ui.toast('录像计划保存失败：' + (res.error || '未知错误'), 'error');
-            return;
-          }
-          plan.days = days;
-          CH.store.emit('records');
-          CH.ui.toast((res.demo ? '演示模式：' : '') +
-            '设备策略已更新；星期时段仅为本机界面偏好，后端暂不保存', 'ok');
-          CH.router.render();
-        });
-      });
-    });
-
-    document.querySelectorAll('[id^="plan-"]').forEach(function (sw) {
-      if (!sw.id.startsWith('plan-')) return;
-      sw.addEventListener('change', function () {
-        if (!CH.auth.requireAdmin('修改录像计划')) { sw.checked = !sw.checked; return; }
-        var id = sw.id.replace(/^plan-/, '');
-        var plan = CH.store.state.recordPlans.find(function (p) { return p.deviceId === id; });
-        CH.api.saveRecordPlan(id, Object.assign({}, plan, { enabled: sw.checked })).then(function (res) {
-          if (!res.ok) {
-            CH.ui.toast('录像计划保存失败：' + (res.error || '未知错误'), 'error');
-            CH.router.render();
-            return;
-          }
-          plan.enabled = sw.checked;
-          CH.store.emit('records');
-          CH.ui.toast((res.demo ? '演示模式：' : '') + (sw.checked ? '计划已启用' : '计划已停用'), 'warn');
-          CH.router.render();
-        });
-      });
-    });
-
-    document.querySelectorAll('[data-replay]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        CH.ui.toast('回放播放器占位：后端提供本地录像地址后在此处加载，不访问外部服务', 'warn');
-      });
-    });
-    document.querySelectorAll('[data-download]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        CH.ui.toast('导出占位：仅从本机录像目录导出，不上传任何数据', 'warn');
-      });
-    });
-    document.querySelectorAll('[data-delete]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        if (!CH.auth.requireAdmin('删除录像')) return;
-        var id = btn.getAttribute('data-delete');
-        CH.ui.confirm({
-          title: '删除这段录像？',
-          message: '删除后无法恢复，请确认不再需要这段本地录像。',
-          confirmText: '确认删除',
-          onConfirm: function () {
-            return CH.api.deleteRecording(id).then(function (res) {
-              if (!res.ok) {
-                CH.ui.toast('删除失败：' + (res.error || '未知错误'), 'error');
-                return;
-              }
-              CH.store.state.recordings = CH.store.state.recordings.filter(function (r) { return r.ID !== id; });
-              CH.store.emit('records');
-              CH.ui.toast(res.demo ? '演示模式：界面已移除该条记录' : '录像已删除', 'warn');
-              CH.router.render();
-            });
-          }
-        });
-      });
+        if (!device || !p) return;
+        if (data.capture) capture(btn, device, p);
+        if (data.policy) editPolicy(device, p);
+        if (data.schedule) editSchedule(device, p);
+      }
     });
   }
 
-  CH.router.register('recording', { title: '录像管理', render: render, mount: mount });
+  function unmount() {
+    clearTimeout(pollTimer);
+    if (unsubscribe) unsubscribe();
+    unsubscribe = null;
+  }
+
+  CH.router.register('recording', { title: '录像管理', render: render, mount: mount, unmount: unmount });
 })(window);

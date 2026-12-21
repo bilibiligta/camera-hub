@@ -1,10 +1,14 @@
-// Package record 负责本地分片录像与保留策略。
-// 默认不录制音频；录像目录最小权限；容量与天数双重配额。
+// Package record 管理本地录像、定时计划和保留策略。
 package record
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,229 +22,475 @@ import (
 	"camera-hub/internal/protocol"
 )
 
-// RecordOptions 是一次录像请求的选项。
+const (
+	// 覆盖源注册、RTSP 握手、探测和等待首个关键帧。前端请求上限 20 秒，
+	// 另留 3 秒让 FFmpeg 在取消时封装当前分片。
+	recordStartupTimeout = 16 * time.Second
+	recordVideoTimeout   = 20 * time.Second
+)
+
+var (
+	errFirstFrameTimeout = errors.New("等待录像首帧超时")
+	errNoVideoFrame      = errors.New("未收到视频帧，请检查录像源和 FFmpeg")
+	errVideoStalled      = errors.New("录像画面已中断，请检查视频源")
+)
+
 type RecordOptions struct {
-	// Audio 为 true 时必须同时满足 config.Audio 显式开启（默认关闭）。
-	Audio bool `json:"audio"`
-	// Duration 为 0 表示持续录像直到显式停止；>0 时到期自动停止。
+	Audio    bool          `json:"audio"`
 	Duration time.Duration `json:"duration_ms,omitempty"`
 }
 
 type recording struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	kind   string
+	prefix string
+	ready  bool
 }
 
-// Recorder 管理本地 ffmpeg 录像进程。
 type Recorder struct {
-	adapters map[string]protocol.Adapter
-	safety   *control.SafetyState
-	config   model.RecordConfig
-
-	mu     sync.Mutex
-	active map[string]*recording
-	plans  map[string]model.RecordingPlan
+	safety      *control.SafetyState
+	mu          sync.Mutex
+	lookup      func(string) protocol.Adapter
+	relay       *protocol.Go2RTCClient
+	config      model.RecordConfig
+	active      map[string]*recording
+	failures    map[string]string
+	plans       map[string]model.RecordingPlan
+	schedules   map[string]Schedule
+	pausedUntil map[string]time.Time
+	plansFile   string
 }
 
-// NewRecorder 构造录像管理器。
 func NewRecorder(adapters map[string]protocol.Adapter, safety *control.SafetyState, config model.RecordConfig) *Recorder {
 	return &Recorder{
-		adapters: adapters,
-		safety:   safety,
-		config:   config,
-		active:   make(map[string]*recording),
-		plans:    make(map[string]model.RecordingPlan),
+		lookup:      func(id string) protocol.Adapter { return adapters[id] },
+		safety:      safety,
+		config:      config,
+		active:      make(map[string]*recording),
+		failures:    make(map[string]string),
+		plans:       make(map[string]model.RecordingPlan),
+		schedules:   make(map[string]Schedule),
+		pausedUntil: make(map[string]time.Time),
 	}
 }
 
-// SetPlan 设置某设备的独立录像保留计划。
-func (r *Recorder) SetPlan(plan model.RecordingPlan) {
+// SetLookup 由 Hub 注入带读锁的查找函数，避免直接读取变化中的设备表。
+func (r *Recorder) SetLookup(lookup func(string) protocol.Adapter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	plan.DeviceID = strings.TrimSpace(plan.DeviceID)
-	if plan.DeviceID != "" {
-		r.plans[plan.DeviceID] = plan
+	r.lookup = lookup
+}
+
+// SetRelay 注入本地 go2rtc。带认证的源只通过内存注册，避免凭据进入 FFmpeg 进程参数。
+func (r *Recorder) SetRelay(relay *protocol.Go2RTCClient) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.relay = relay
+}
+
+func (r *Recorder) UpdateSettings(dir string, days, maxGB int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if strings.TrimSpace(dir) != "" {
+		r.config.Dir = dir
+	}
+	if days > 0 {
+		r.config.Days = days
+	}
+	if maxGB > 0 {
+		r.config.MaxGB = maxGB
 	}
 }
 
-// Plan 返回某设备的录像计划。
-func (r *Recorder) Plan(deviceID string) (model.RecordingPlan, bool) {
+func (r *Recorder) SetDir(dir string) { r.UpdateSettings(dir, 0, 0) }
+
+func (r *Recorder) Config() model.RecordConfig {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	plan, ok := r.plans[deviceID]
-	return plan, ok
+	return r.config
 }
 
-// DeletePlan 移除某设备的录像策略（设备删除时清理，避免残留僵尸策略）。
-func (r *Recorder) DeletePlan(deviceID string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.plans, deviceID)
-}
-
-// SetDir 更新录像根路径（recording_path 变化时调用，后续录像写入新目录）。
-func (r *Recorder) SetDir(dir string) {
-	if strings.TrimSpace(dir) == "" {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.config.Dir = dir
-}
-
-// Plans 返回所有录像计划快照。
-func (r *Recorder) Plans() []model.RecordingPlan {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]model.RecordingPlan, 0, len(r.plans))
-	for _, plan := range r.plans {
-		out = append(out, plan)
-	}
-	return out
-}
-
-// Start 由人工管理员会话启动录像。
-func (r *Recorder) Start(ctx context.Context, deviceID string, opts RecordOptions) error {
+func (r *Recorder) Start(ctx context.Context, id string, opts RecordOptions) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
-	return r.StartInternal(ctx, deviceID, opts)
+	return r.start(ctx, id, opts, "manual")
 }
 
-// StartInternal 是无人工会话的内部启动路径，仅供 MotionRecordSupervisor 在自动化显式启用时调用。
-// 它不是执行器，不产生物理动作；但同样受一键安全停与录像开关约束。
-func (r *Recorder) StartInternal(ctx context.Context, deviceID string, opts RecordOptions) error {
+// StartInternal 仅供移动侦测联动。定时录像与它共用自动化和录像开关。
+func (r *Recorder) StartInternal(ctx context.Context, id string, opts RecordOptions) error {
+	return r.start(ctx, id, opts, "motion")
+}
+
+func (r *Recorder) allowedLocked(id, kind string, now time.Time) bool {
 	if !r.safety.RecordEnabled() {
-		return model.ErrDisabled
+		return false
 	}
-	adapter, ok := r.adapters[deviceID]
-	if !ok || adapter == nil {
+	if plan, ok := r.plans[id]; ok && !plan.Enabled {
+		return false
+	}
+	if kind == "manual" {
+		return true
+	}
+	if !r.safety.AutomationEnabled() {
+		return false
+	}
+	return kind != "schedule" || (r.schedules[id].active(now) && !now.Before(r.pausedUntil[id]))
+}
+
+// 在解析源之前就登记任务，这样关闭开关、移除设备及取消请求都能撤销启动中的录像。
+func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kind string) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !validDeviceID(id) {
 		return model.ErrNotFound
+	}
+	if opts.Duration < 0 {
+		return fmt.Errorf("%w: 录像时长不能为负数", model.ErrUnsupported)
+	}
+	r.mu.Lock()
+	lookup, relay := r.lookup, r.relay
+	r.mu.Unlock()
+	adapter := lookup(id)
+	if adapter == nil || adapter.Device() == nil {
+		return model.ErrNotFound
+	}
+	if !adapter.Device().Enabled {
+		return model.ErrDisabled
 	}
 	if !adapter.Device().Capabilities.Record {
 		return model.ErrUnsupported
 	}
-	// 默认不录音；只有显式配置开关打开后才允许携带音频（请求或录像计划均可请求）。
-	effectiveAudio := opts.Audio
-	if plan, exists := r.Plan(deviceID); exists && plan.Audio {
-		effectiveAudio = true
-	}
-	if effectiveAudio && !r.config.Audio {
-		return fmt.Errorf("%w: 录制音频需显式开启配置开关", model.ErrUnauthorized)
-	}
-
 	provider, ok := adapter.(protocol.SourceProvider)
 	if !ok {
 		return model.ErrUnsupported
 	}
-	source, err := provider.SourceURL(ctx)
-	if err != nil {
-		return err
-	}
 
 	r.mu.Lock()
-	if _, exists := r.active[deviceID]; exists {
+	if !r.allowedLocked(id, kind, time.Now()) {
+		r.mu.Unlock()
+		return model.ErrDisabled
+	}
+	if r.active[id] != nil {
 		r.mu.Unlock()
 		return model.ErrConflict
 	}
+	cfg := r.config
+	audio := opts.Audio || r.plans[id].Audio
+	if audio && !cfg.Audio {
+		r.mu.Unlock()
+		return fmt.Errorf("%w: 录制音频需在配置中单独开启", model.ErrDisabled)
+	}
+	runCtx, stop := context.WithCancelCause(context.Background())
+	cancel := func() { stop(nil) }
+	item := &recording{cancel: cancel, done: make(chan struct{}), kind: kind,
+		prefix: time.Now().Format("20060102_150405") + "_" + rand.Text()[:12] + "_"}
+	r.active[id] = item
+	delete(r.failures, id)
 	r.mu.Unlock()
 
-	dir := filepath.Join(r.config.Dir, deviceID)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("创建录像目录失败: %w", err)
+	// 有首帧后录像生命周期独立于 HTTP 请求。启动失败或等待中断时始终收回子进程。
+	release := context.AfterFunc(ctx, cancel)
+	defer release()
+	startup, stopStartup := context.WithTimeout(runCtx, recordStartupTimeout)
+	defer stopStartup()
+	started := false
+	defer func() {
+		if !started {
+			r.finish(id, item, result)
+		}
+	}()
+	if lookup(id) != adapter {
+		return model.ErrNotFound
 	}
-	// umask 可能放宽权限，显式收紧到仅所有者可访问。
-	_ = os.Chmod(dir, 0700)
+	source, err := provider.SourceURL(startup)
+	if startup.Err() != nil {
+		return startupFailure(startup)
+	}
+	if err != nil {
+		return errors.New("无法获取录像源，请检查设备和媒体服务")
+	}
+	source, err = recordSource(startup, relay, id, source)
+	if startup.Err() != nil {
+		return startupFailure(startup)
+	}
+	if err != nil {
+		return err
+	}
+	args, err := recordArgs(source, item.prefix, cfg.SegmentSeconds, audio)
+	if err != nil {
+		return err
+	}
+	dir, err := prepareDirectory(cfg.Dir, id)
+	if startup.Err() != nil {
+		return startupFailure(startup)
+	}
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(runCtx, "ffmpeg", args...)
+	// 以设备目录为工作目录，避免路径中的 % 被分片器解析为格式串。
+	cmd.Dir = dir
+	cmd.Env = recordEnv()
+	// stderr 可能包含源地址和认证信息，禁止输出到日志或接口。
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return errors.New("无法创建录像控制管道")
+	}
+	progress, err := cmd.StdoutPipe()
+	if err != nil {
+		stdin.Close()
+		return errors.New("无法获取录像进度")
+	}
+	cmd.Cancel = func() error { _, err := stdin.Write([]byte("q\n")); return err }
+	cmd.WaitDelay = 3 * time.Second
+	if err := cmd.Start(); err != nil {
+		stdin.Close()
+		progress.Close()
+		return errors.New("录像进程无法启动，请检查 FFmpeg 安装和权限")
+	}
+	started = true
+	firstFrame := make(chan struct{})
+	go func() {
+		watchVideoProgress(progress, func() {
+			r.mu.Lock()
+			item.ready = true
+			r.mu.Unlock()
+			close(firstFrame)
+		}, func() { stop(errVideoStalled) })
+		_ = cmd.Wait()
+		err := context.Cause(runCtx)
+		if err == nil {
+			err = errNoVideoFrame
+			if item.ready {
+				err = errors.New("录像中断，请检查视频源、编码和存储空间")
+			}
+			// finish 也会取消启动上下文。先保留真实原因，避免进程提前退出
+			// 与 item.done 同时唤醒调用方时误报总开关被关闭。
+			stop(err)
+		} else if errors.Is(err, context.Canceled) {
+			err = nil
+		}
+		InvalidateStorageUsage(cfg.Dir, dir)
+		r.finish(id, item, err)
+	}()
+	select {
+	case <-firstFrame:
+		if !release() || runCtx.Err() != nil || ctx.Err() != nil {
+			cancel()
+			<-item.done
+			return startupFailure(runCtx)
+		}
+		if opts.Duration > 0 {
+			go func() {
+				timer := time.NewTimer(opts.Duration)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					cancel()
+				case <-item.done:
+				}
+			}()
+		}
+		return nil
+	case <-item.done:
+		return startupFailure(runCtx)
+	case <-startup.Done():
+		err := startupFailure(startup)
+		stop(err)
+		<-item.done
+		return err
+	}
+}
 
-	segment := r.config.SegmentSeconds
+func recordEnv() []string {
+	env := []string{}
+	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+func startupFailure(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errFirstFrameTimeout
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return model.ErrDisabled
+}
+
+// 音频、RTCP 或重复的进度报告仍可能在视频断流后持续到达。
+// 仅递增的输出视频帧能延长等待期限。超时后结束本次录像，不额外发起录制。
+func watchVideoProgress(progress io.Reader, ready, stalled func()) {
+	scanner := bufio.NewScanner(progress)
+	var last int64
+	var timer *time.Timer
+	for scanner.Scan() {
+		value, ok := strings.CutPrefix(scanner.Text(), "frame=")
+		if !ok {
+			continue
+		}
+		frames, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || frames <= last {
+			continue
+		}
+		last = frames
+		if timer == nil {
+			timer = time.AfterFunc(recordVideoTimeout, stalled)
+			defer timer.Stop()
+			ready()
+		} else if !timer.Reset(recordVideoTimeout) {
+			// 已超时，接下来只排空 FFmpeg 退出时写入的进度。
+			timer.Stop()
+			_, _ = io.Copy(io.Discard, progress)
+			return
+		}
+	}
+}
+
+func recordSource(ctx context.Context, relay *protocol.Go2RTCClient, id, source string) (string, error) {
+	u, err := url.Parse(source)
+	if err != nil || u.Hostname() == "" {
+		return "", errors.New("录像源地址无效")
+	}
+	switch u.Scheme {
+	case "rtsp", "rtsps", "http", "https", "rtmp", "rtmps":
+	default:
+		return "", errors.New("不支持的录像源协议")
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return source, nil
+	}
+	if relay == nil || !relay.MemoryOnly || relay.EnsureStream(ctx, id, source) != nil {
+		return "", errors.New("带认证的录像源需要本地媒体服务")
+	}
+	return relay.RelayURL(id)
+}
+
+func recordArgs(source, prefix string, segment int, audio bool) ([]string, error) {
+	u, err := url.Parse(source)
+	if err != nil || u.Hostname() == "" {
+		return nil, errors.New("录像源地址无效")
+	}
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"}
+	switch u.Scheme {
+	case "rtsp", "rtsps":
+		tracks := "video"
+		if audio {
+			tracks = "video+audio"
+		}
+		args = append(args, "-rtsp_transport", "tcp", "-timeout", "15000000", "-allowed_media_types", tracks)
+	case "http", "https", "rtmp", "rtmps":
+		args = append(args, "-rw_timeout", "15000000")
+	default:
+		return nil, errors.New("不支持的录像源协议")
+	}
 	if segment <= 0 {
 		segment = 300
 	}
-	pattern := filepath.Join(dir, "%Y%m%d_%H%M%S.mp4")
-	args := []string{
-		"-hide_banner", "-loglevel", "error", "-nostdin",
-		"-i", source,
-		"-c", "copy",
-		"-f", "segment",
-		"-segment_time", strconv.Itoa(segment),
-		"-reset_timestamps", "1",
-		"-strftime", "1",
+	args = append(args, "-fflags", "+discardcorrupt+genpts", "-i", source, "-map", "0:v:0", "-c:v", "copy")
+	if audio {
+		// G.711 等摄像头音频需转为 MP4 兼容的 AAC，未开启时不映射任何音频。
+		args = append(args, "-map", "0:a:0?", "-c:a", "aac", "-max_interleave_delta", "1500000")
+	} else {
+		args = append(args, "-an")
 	}
-	if !effectiveAudio {
-		args = append(args, "-an") // 默认不录制音频
-	}
-	args = append(args, pattern)
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, "ffmpeg", args...)
-	// 不把 stdout/stderr 写入平台日志，避免媒体信息或源地址中的凭据泄漏。
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-
-	item := &recording{cancel: cancel, done: make(chan struct{})}
-	r.mu.Lock()
-	r.active[deviceID] = item
-	r.mu.Unlock()
-
-	go func() {
-		defer close(item.done)
-		_ = cmd.Run()
-		r.mu.Lock()
-		if r.active[deviceID] == item {
-			delete(r.active, deviceID)
-		}
-		r.mu.Unlock()
-	}()
-
-	if opts.Duration > 0 {
-		time.AfterFunc(opts.Duration, func() {
-			r.StopInternal(deviceID)
-		})
-	}
-	return nil
+	args = append(args, "-f", "segment", "-segment_format", "mp4",
+		"-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
+		"-segment_time", strconv.Itoa(segment), "-reset_timestamps", "1", prefix+"%06d.mp4")
+	return args, nil
 }
 
-// Stop 由人工会话停止录像。
-func (r *Recorder) Stop(ctx context.Context, deviceID string) error {
+func (r *Recorder) finish(id string, item *recording, err error) {
+	item.cancel()
+	r.mu.Lock()
+	if r.active[id] == item {
+		delete(r.active, id)
+		if err != nil && !errors.Is(err, model.ErrDisabled) {
+			r.failures[id] = err.Error()
+		}
+	}
+	r.mu.Unlock()
+	close(item.done)
+}
+
+func (r *Recorder) Stop(ctx context.Context, id string) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
-	r.StopInternal(deviceID)
+	r.mu.Lock()
+	item := r.active[id]
+	// 手动停止定时录像后，本次时段内不再被定时任务立即拉起。
+	if item != nil && item.kind == "schedule" {
+		r.pausedUntil[id] = r.schedules[id].endOfWindow(time.Now())
+	}
+	r.mu.Unlock()
+	if item != nil {
+		item.cancel()
+		<-item.done
+	}
 	return nil
 }
 
-// StopInternal 是无会话的内部停止路径（超时、移动侦测结束、一键安全停）。
-func (r *Recorder) StopInternal(deviceID string) {
+func (r *Recorder) StopInternal(id string) {
 	r.mu.Lock()
-	item, ok := r.active[deviceID]
-	if ok {
-		delete(r.active, deviceID)
-	}
+	item := r.active[id]
 	r.mu.Unlock()
-	if !ok {
-		return
+	if item != nil {
+		item.cancel()
+		<-item.done
 	}
-	item.cancel()
-	<-item.done
 }
 
-// ForceStopAll 供一键安全停调用：停止所有录像。
 func (r *Recorder) ForceStopAll() {
 	r.mu.Lock()
-	ids := make([]string, 0, len(r.active))
-	for id := range r.active {
-		ids = append(ids, id)
+	items := make([]*recording, 0, len(r.active))
+	for _, item := range r.active {
+		items = append(items, item)
+		item.cancel()
 	}
 	r.mu.Unlock()
-	for _, id := range ids {
-		r.StopInternal(id)
+	for _, item := range items {
+		<-item.done
 	}
 }
 
-// IsRecording 返回设备是否正在录像。
-func (r *Recorder) IsRecording(deviceID string) bool {
+type Status struct {
+	Active   bool   `json:"recording"`
+	Starting bool   `json:"starting"`
+	Kind     string `json:"kind,omitempty"`
+	Failure  string `json:"error,omitempty"`
+}
+
+func (r *Recorder) Status(id string) Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, ok := r.active[deviceID]
-	return ok
+	if item := r.active[id]; item != nil {
+		return Status{Active: item.ready, Starting: !item.ready, Kind: item.kind}
+	}
+	return Status{Failure: r.failures[id]}
+}
+
+func (r *Recorder) IsRecording(id string) bool { return r.Status(id).Active }
+
+// IsWriting 仅保护当前分片。在下一个文件出现后，上一个分片可回放或按策略清理。
+func (r *Recorder) IsWriting(dir, id, name string) bool {
+	r.mu.Lock()
+	item := r.active[id]
+	r.mu.Unlock()
+	if item == nil || !strings.HasPrefix(name, item.prefix) {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, item.prefix), ".mp4"))
+	if err != nil {
+		return true
+	}
+	_, err = os.Lstat(filepath.Join(dir, id, fmt.Sprintf("%s%06d.mp4", item.prefix, n+1)))
+	return err != nil
 }

@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
@@ -62,4 +63,13 @@ func RequireHumanSession(ctx context.Context) (HumanSession, error) {
 func IsHumanSession(ctx context.Context) bool {
 	_, ok := ctx.Value(humanSessionKey{}).(HumanSession)
 	return ok
+}
+
+// WithAuthenticatedSession 将同一登录的多次请求关联到同一个控制会话，不保存凭据本身。
+func WithAuthenticatedSession(ctx context.Context, userID string, role model.Role, authorization string) context.Context {
+	return WithHumanSessionValue(ctx, HumanSession{UserID: userID, Role: role, SessionID: SessionID(authorization)})
+}
+
+func SessionID(authorization string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(authorization)))
 }

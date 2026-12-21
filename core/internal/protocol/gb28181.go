@@ -8,15 +8,22 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"camera-hub/internal/model"
 )
 
-// GB28181Adapter 是可配置的外部媒体服务器适配器。
-// 平台不实现 SIP/GB28181 信令栈：SIP 注册、INVITE、点流由外部媒体服务器（如 ZLMediaKit）完成，
-// 本适配器只调用其 REST 播放接口取得输出流地址，并把该地址注册进本地 go2rtc。
-// 播放路径与地址全部来自配置，不硬编码任何厂商地址。
+// GBPlatform 由主程序注入。未填写外部媒体服务器时，通道由内置 SIP 平台管理。
+type GBPlatform interface {
+	SourceURL(context.Context, string) (string, error)
+	PTZ(context.Context, string, model.PTZCommand) error
+	Talk(context.Context, string, bool) error
+	WriteTalkAudio(context.Context, string, []byte) error
+}
+
 type GB28181Adapter struct {
+	mu       sync.RWMutex
+	platform GBPlatform
 	device   *model.Device
 	channel  string
 	deviceID string
@@ -56,10 +63,21 @@ type playResponse struct {
 	Message   string `json:"message"`
 }
 
-// SourceURL 请求外部媒体服务器点流，返回其输出流地址。
-func (a *GB28181Adapter) SourceURL(ctx context.Context) (string, error) {
+func (a *GB28181Adapter) SetPlatform(p GBPlatform) { a.mu.Lock(); a.platform = p; a.mu.Unlock() }
+func (a *GB28181Adapter) local() GBPlatform {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.baseURL != "" {
+		return nil
+	}
+	return a.platform
+}
+func (a *GB28181Adapter) source(ctx context.Context) (string, error) {
 	if a.baseURL == "" {
-		return "", fmt.Errorf("外部媒体服务器地址未配置")
+		if p := a.local(); p != nil {
+			return p.SourceURL(ctx, a.channel)
+		}
+		return "", fmt.Errorf("国标平台未启用或未就绪")
 	}
 	if strings.TrimSpace(a.channel) == "" {
 		return "", fmt.Errorf("GB28181 通道标识未配置")
@@ -104,36 +122,43 @@ func (a *GB28181Adapter) SourceURL(ctx context.Context) (string, error) {
 	return source, nil
 }
 
-// StreamURL 请求外部媒体服务器点流，并将返回的源地址注册进 go2rtc。
 func (a *GB28181Adapter) StreamURL(ctx context.Context) (string, error) {
-	source, err := a.SourceURL(ctx)
+	src, err := a.source(ctx)
 	if err != nil {
 		return "", err
 	}
-	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, source); err != nil {
+	if err = a.go2rtc.EnsureStream(ctx, a.device.ID, src); err != nil {
 		return "", err
 	}
-	a.device.StreamURL = a.go2rtc.StreamURL(a.device.ID)
-	return a.device.StreamURL, nil
+	return a.go2rtc.StreamURL(a.device.ID), nil
 }
-
-// PTZ 不支持：GB28181 云台控制经 SIP PTZ 命令下发，由外部 SIP/媒体服务器负责。
-// 平台侧不实现 SIP 栈，也不直接驱动执行器。
+func (a *GB28181Adapter) SourceURL(ctx context.Context) (string, error) {
+	if _, err := a.StreamURL(ctx); err != nil {
+		return "", err
+	}
+	return a.go2rtc.RelayURL(a.device.ID)
+}
 func (a *GB28181Adapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
+	if p := a.local(); p != nil {
+		return p.PTZ(ctx, a.channel, cmd)
+	}
 	return model.ErrUnsupported
 }
-
-// Audio 不支持：由外部媒体服务器按 GB28181 能力处理。
-func (a *GB28181Adapter) Audio(ctx context.Context, on bool) error {
-	return model.ErrUnsupported
-}
-
-// Talk 不支持：语音对讲由外部 SIP 服务器处理，平台默认关闭。
+func (a *GB28181Adapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
 func (a *GB28181Adapter) Talk(ctx context.Context, on bool) error {
+	if p := a.local(); p != nil {
+		return p.Talk(ctx, a.channel, on)
+	}
+	return model.ErrUnsupported
+}
+func (a *GB28181Adapter) WriteTalkAudio(ctx context.Context, alaw []byte) error {
+	if p := a.local(); p != nil {
+		return p.WriteTalkAudio(ctx, a.channel, alaw)
+	}
 	return model.ErrUnsupported
 }
 
-// Events 不支持：GB28181 告警订阅由外部 SIP 服务器处理。
-func (a *GB28181Adapter) Events(ctx context.Context) (<-chan model.Event, error) {
+// 国标告警由 SIP 服务直接汇入 Hub。
+func (a *GB28181Adapter) Events(context.Context) (<-chan model.Event, error) {
 	return nil, model.ErrUnsupported
 }

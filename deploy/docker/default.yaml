@@ -1,0 +1,15 @@
+# 仅在首次启动时复制。占位符由核心加载配置时从环境变量展开。
+server:
+  listen: "${CAMERA_HUB_HTTP_ADDR}"
+go2rtc:
+  enabled: true
+  api_url: "${CAMERA_HUB_GO2RTC_URL}"
+record:
+  dir: "${CAMERA_HUB_RECORD_PATH}"
+  audio: false
+mqtt:
+  enabled: "${CAMERA_HUB_MQTT_ENABLED}"
+  broker_url: "tcp://${CAMERA_HUB_MQTT_HOST}:${CAMERA_HUB_MQTT_PORT}"
+  username: "${CAMERA_HUB_MQTT_USER}"
+  password: "${CAMERA_HUB_MQTT_PASS}"
+# GB28181 默认关闭。核心按名称直接读取 CAMERA_HUB_GB28181_* 环境变量。

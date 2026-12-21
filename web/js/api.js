@@ -50,7 +50,6 @@
     gbStatus: PREFIX + '/gb28181/status',
     xiaomiLogin: PREFIX + '/xiaomi/login',
     xiaomiDevices: PREFIX + '/xiaomi/devices',
-    deviceDiagnose: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/diagnose'; },
     webrtc: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/webrtc'; }
   };
 
@@ -80,7 +79,17 @@
   function clearToken() { storageRemove(SESSION_KEY); storageRemove(LEGACY_TOKEN_KEY); }
 
   function setBase(value) {
-    base = typeof value === 'string' ? value.trim().replace(/\/$/, '') : '';
+    var prefix = typeof value === 'string' ? value.trim().replace(/\/$/, '') : '';
+    // 仅接收同源目录前缀，旧设置有误时保持默认 API。
+    base = /^\/[A-Za-z0-9_~-]+(?:\/[A-Za-z0-9_~-]+)*$/.test(prefix) ? prefix : '';
+  }
+
+  function apiURL(path) {
+    if (typeof path !== 'string' || !path.startsWith(PREFIX + '/') ||
+        /[\\#\x00-\x1f]/.test(path) || /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(path.split('?')[0])) {
+      throw apiError('无效的本地接口地址', 0);
+    }
+    return base + path;
   }
 
   function setDemo(value) {
@@ -99,7 +108,9 @@
   }
 
   function request(method, path, body, options) {
-    var opts = { method: method, headers: { 'Accept': 'application/json' }, credentials: 'same-origin' };
+    var url;
+    try { url = apiURL(path); } catch (err) { return Promise.reject(err); }
+    var opts = { method: method, mode: 'same-origin', redirect: 'error', cache: 'no-store', headers: { 'Accept': 'application/json' }, credentials: 'same-origin' };
     var token = getToken();
     if (token) opts.headers['Authorization'] = 'Bearer ' + token;
     if (body !== undefined) {
@@ -110,11 +121,17 @@
     // 默认 5 秒；存储统计类接口（NAS 目录遍历）可放宽到 15 秒，由 options.timeoutMs 指定。
     var timeoutMs = (options && options.timeoutMs) || 5000;
     var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
-    if (controller) opts.signal = controller.signal;
+    var caller = options && options.signal;
+    function cancel() { controller.abort(); }
+    if (controller) {
+      opts.signal = controller.signal;
+      if (caller && caller.aborted) cancel();
+      else if (caller) caller.addEventListener('abort', cancel, {once:true});
+    } else if (caller) opts.signal = caller;
 
-    return fetch(base + path, opts)
+    return fetch(url, opts)
       .then(function (res) {
-        if (res.status === 401 && !(options && options.skipAuthChallenge) &&
+        if (res.status === 401 && token === getToken() && !(options && options.skipAuthChallenge) &&
             global.CH && global.CH.auth && typeof global.CH.auth.handleUnauthorized === 'function') {
           global.CH.auth.handleUnauthorized();
         }
@@ -136,7 +153,10 @@
         if (err && err.name === 'AbortError') throw apiError('请求超时，请检查后端连接', 0);
         throw err;
       })
-      .finally(function () { if (timer) clearTimeout(timer); });
+      .finally(function () {
+        if (timer) clearTimeout(timer);
+        if (controller && caller) caller.removeEventListener('abort', cancel);
+      });
   }
 
   function read(path, options) {
@@ -144,11 +164,11 @@
     return request('GET', path, undefined, options);
   }
 
-  function write(method, path, body, payload) {
+  function write(method, path, body, payload, options) {
     if (demo) {
       return Promise.resolve({ ok: true, demo: true, data: payload || null });
     }
-    return request(method, path, body).then(function (data) {
+    return request(method, path, body, options).then(function (data) {
       return { ok: true, demo: false, data: data };
     }).catch(function (err) {
       return { ok: false, demo: false, error: err.message, status: err.status || 0, data: payload || null };
@@ -158,66 +178,85 @@
   /* WebRTC SDP 信令代理：发送原始 SDP offer（application/sdp），返回原始 SDP answer。
    * 不能复用 request()，因为后者强制 JSON 序列化与 JSON 解析；这里需要纯文本交换。
    * 地址始终是同源相对路径，由 camera-hub 后端转发到本机 go2rtc，浏览器无需直连服务器内网地址。 */
-  function webrtcSignal(id, sdp) {
+  async function webrtcSignal(id, sdp, gbChannel, profile, caller) {
     if (demo) {
-      return Promise.reject(apiError('演示模式不支持实时画面', 0));
+      throw apiError('演示模式不支持实时画面', 0);
     }
+    var url = apiURL(gbChannel ? PREFIX + '/gb28181/channels/' + encodeURIComponent(gbChannel) + '/webrtc'
+      : ENDPOINTS.webrtc(id) + (profile === 'sub' ? '?profile=sub' : ''));
     var opts = {
       method: 'POST',
       headers: { 'Content-Type': 'application/sdp', 'Accept': 'application/sdp' },
       credentials: 'same-origin',
+      mode: 'same-origin', redirect: 'error', cache: 'no-store',
       body: sdp
     };
     var token = getToken();
     if (token) opts.headers['Authorization'] = 'Bearer ' + token;
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 15000) : null;
-    if (controller) opts.signal = controller.signal;
-    return fetch(base + ENDPOINTS.webrtc(id), opts)
-      .then(function (res) {
-        if (res.status === 401 && global.CH && global.CH.auth && typeof global.CH.auth.handleUnauthorized === 'function') {
-          global.CH.auth.handleUnauthorized();
-        }
-        if (!res.ok) {
-          return res.text().then(function (text) {
-            throw apiError(text || ('WebRTC 信令失败 HTTP ' + res.status), res.status);
-          });
-        }
-        return res.text();
-      })
-      .catch(function (err) {
-        if (err && err.name === 'AbortError') throw apiError('WebRTC 信令超时', 0);
-        throw err;
-      })
-      .finally(function () { if (timer) clearTimeout(timer); });
+    var timedOut = false;
+    function cancel() { controller.abort(); }
+    // 冷启动时流注册和中继协商可能需要较长时间。切页或关流应立即取消请求。
+    var timer = controller ? setTimeout(function () { timedOut = true; cancel(); }, 25000) : null;
+    if (controller) {
+      opts.signal = controller.signal;
+      if (caller && caller.aborted) cancel();
+      else if (caller) caller.addEventListener('abort', cancel, {once:true});
+    } else if (caller) opts.signal = caller;
+    try {
+      var res = await fetch(url, opts);
+      if (res.status === 401 && token === getToken() && global.CH && global.CH.auth && typeof global.CH.auth.handleUnauthorized === 'function') {
+        global.CH.auth.handleUnauthorized();
+      }
+      var text = await res.text();
+      if (!res.ok) throw apiError(text || ('WebRTC 信令失败 HTTP ' + res.status), res.status);
+      return text;
+    } catch (err) {
+      if (timedOut && err && err.name === 'AbortError') {
+        var timeout = apiError('WebRTC 信令超时', 0);
+        timeout.name = 'TimeoutError';
+        throw timeout;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (controller && caller) caller.removeEventListener('abort', cancel);
+    }
   }
 
   /* 登录：用户名 + 密码；会话标识由后端返回，仅保存在本机浏览器 */
-  function login(username, password) {
-    return request('POST', ENDPOINTS.authSession, { username: username, password: password }, { skipAuthChallenge: true })
-      .then(function (data) {
-        if (data && data.token) setToken(data.token);
-        return data;
-      });
+  function login(username, password, signal) {
+    return request('POST', ENDPOINTS.authSession, { username: username, password: password }, { skipAuthChallenge: true, signal: signal });
   }
 
-  /* 首次设置管理员账号：用户名 + 密码（≥12 位） */
-  function setup(username, password) {
-    return request('POST', ENDPOINTS.setup, { username: username, password: password }, { skipAuthChallenge: true });
+  function setup(username, password, signal) {
+    return request('POST', ENDPOINTS.setup, { username: username, password: password }, { skipAuthChallenge: true, signal: signal });
   }
 
   function logout() {
-    var call = write('POST', ENDPOINTS.authLogout, {});
-    return call.then(function (res) { clearToken(); return res; });
+    return write('POST', ENDPOINTS.authLogout, {}, null, { skipAuthChallenge: true });
   }
 
   function session() {
     if (demo) return Promise.resolve({ authenticated: false, role: 'view', demo: true });
-    if (!getToken()) return Promise.resolve(null);
-    return request('GET', ENDPOINTS.authSession).catch(function (err) {
-      if (err.status === 401) clearToken();
-      throw err;
+    return request('GET', ENDPOINTS.authSession, undefined, {skipAuthChallenge:true});
+  }
+
+  async function mediaRequest(id, download, signal) {
+    var token = getToken();
+    if (!token || demo) throw apiError('请先登录', 401);
+    var path = ENDPOINTS.recordingsDelete(id) + (download ? '?download=1' : '');
+    var res = await fetch(apiURL(path), {
+      headers: { Authorization: 'Bearer ' + token }, credentials: 'same-origin', cache: 'no-store',
+      mode: 'same-origin', redirect: 'error', signal: signal
     });
+    if (token !== getToken()) {
+      if (res.body) await res.body.cancel();
+      throw apiError('登录已变更', 401);
+    }
+    if (res.status === 401) global.CH.auth.handleUnauthorized();
+    if (!res.ok) throw apiError(res.status === 404 ? '找不到录像，可能已按策略清理' : '无法读取录像', res.status);
+    return res;
   }
 
   /* 前端内部设置键映射到后端能力；其余键仅为本机界面偏好 */
@@ -232,6 +271,7 @@
   function saveSettings(patch) {
     var calls = [];
     var localOnly = [];
+    var recording = {};
     var s = global.CH && global.CH.store ? global.CH.store.state.settings : {};
 
     Object.keys(patch).forEach(function (key) {
@@ -243,38 +283,24 @@
           key: key,
           promise: write('POST', ENDPOINTS.algorithms, {
             enabled: !!value,
-            model: s.algorithmModel || 'baby-cry-basic',
+            model: s.algorithmModel || 'local-motion',
             confidence: Number(s.algorithmConfidence) || 0.7,
             action: 'notify'
           })
         });
       } else if (key === 'recordingPath') {
-        calls.push({
-          key: key,
-          promise: write('POST', ENDPOINTS.settings, {
-            record: {
-              days: s.retentionDays || 14,
-              max_gb: s.storageQuotaGB || 256
-            },
-            recording_path: String(value || '/data/recordings')
-          })
-        });
+        recording.recording_path = String(value || '/data/recordings');
       } else if (key === 'retentionDays' || key === 'storageQuotaGB') {
-        calls.push({
-          key: key,
-          promise: write('POST', ENDPOINTS.settings, {
-            record: {
-              days: key === 'retentionDays' ? Number(value) : (s.retentionDays || 14),
-              max_gb: key === 'storageQuotaGB' ? Number(value) : (s.storageQuotaGB || 256)
-            },
-            recording_path: s.recordingPath || '/data/recordings'
-          })
-        });
+        if (!recording.record) recording.record = {};
+        recording.record[key === 'retentionDays' ? 'days' : 'max_gb'] = Number(value);
       } else {
         localOnly.push(key);
       }
     });
 
+    if (Object.keys(recording).length) {
+      calls.push({ key: 'record', promise: write('POST', ENDPOINTS.settings, recording) });
+    }
     if (!calls.length) {
       return Promise.resolve({ ok: true, demo: demo, localOnly: localOnly, data: null });
     }
@@ -303,7 +329,7 @@
   function saveAlgorithm(config) {
     return write('POST', ENDPOINTS.algorithms, {
       enabled: !!config.enabled,
-      model: config.model || 'baby-cry-basic',
+      model: config.model || 'local-motion',
       confidence: Math.max(0, Math.min(1, Number(config.confidence) || 0)),
       action: 'notify'
     });
@@ -321,6 +347,7 @@
       clearToken: clearToken,
       request: request,
       webrtcSignal: webrtcSignal,
+      mediaRequest: mediaRequest,
       login: login,
       setup: setup,
       logout: logout,
@@ -339,27 +366,27 @@
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
       loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
       loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
-      diagnoseDevice: function (id) { return write('POST', ENDPOINTS.deviceDiagnose(id)); },
 
       /* 小米账号登录：直接用 request 以保留 401 携带的验证码/二次验证信息。
        * 成功 resolve；需要验证时 reject 的 err.status=401 且 err.detail 含 captcha/verify_phone 等。 */
-      xiaomiLogin: function (payload) {
+      xiaomiLogin: function (payload, signal) {
+        if (demo) return Promise.resolve({ok:false, error:'演示模式不连接小米服务'});
         // skipAuthChallenge：401 表示"需要验证码/二次验证"，不是本平台会话失效
-        return request('POST', ENDPOINTS.xiaomiLogin, payload, { skipAuthChallenge: true }).then(function (data) {
+        return request('POST', ENDPOINTS.xiaomiLogin, payload, { skipAuthChallenge: true, signal:signal, timeoutMs:25000 }).then(function (data) {
           return { ok: true, data: data };
         }).catch(function (err) {
           var detail = err && err.detail ? err.detail : null;
           return { ok: false, status: err.status || 0, needCaptcha: err.status === 401, detail: detail, error: err.message };
         });
       },
-      xiaomiDevices: function (region) {
+      xiaomiDevices: function (region, signal) {
         var q = region ? ('?region=' + encodeURIComponent(region)) : '';
-        return read(ENDPOINTS.xiaomiDevices + q);
+        return read(ENDPOINTS.xiaomiDevices + q, {signal:signal, timeoutMs:25000});
       },
 
       /* 设备 CRUD */
-      createDevice: function (config) { return write('POST', ENDPOINTS.devices, config); },
-      updateDevice: function (id, config) { return write('PUT', ENDPOINTS.device(id), config); },
+      createDevice: function (config) { return write('POST', ENDPOINTS.devices, config, null, {timeoutMs: 25000}); },
+      updateDevice: function (id, config) { return write('PUT', ENDPOINTS.device(id), config, null, {timeoutMs: 25000}); },
       deleteDevice: function (id) { return write('DELETE', ENDPOINTS.device(id)); },
 
       /* 仅在用户显式执行需要该执行器的动作时按需开启对应闸门（cold start 全关，不在启动时自动开）。
@@ -390,19 +417,30 @@
       audio: function (id, on) { return write('POST', ENDPOINTS.audio, { device_id: id, on: !!on }); },
       talk: function (id, on) {
         var start = on === true || on === 'start' || on === 'on';
-        return write('POST', ENDPOINTS.talk, { device_id: id, on: start, source: 'web_ui_manual' });
+        return write('POST', ENDPOINTS.talk, { device_id: id, on: start, source: 'web_ui_manual' }, null, {timeoutMs: 12000});
+      },
+      sendAudio: async function (id, frame, signal) {
+        var token = getToken();
+        if (demo || !token) throw apiError('请先登录', 401);
+        var response = await fetch(apiURL(ENDPOINTS.talkById(id) + '/audio'), {
+          mode: 'same-origin', redirect: 'error', cache: 'no-store',
+          method: 'POST', credentials: 'same-origin', signal: signal, body: frame,
+          headers: {'Content-Type': 'audio/PCMA', Authorization: 'Bearer ' + token}
+        });
+        if (response.status === 401 && token === getToken()) global.CH.auth.handleUnauthorized();
+        if (!response.ok) throw new Error('对讲音频传输已中断');
       },
       saveSettings: saveSettings,
       saveAlgorithm: saveAlgorithm,
       saveEventRules: function (rules) {
-        var automation = global.CH && global.CH.store ? global.CH.store.state.settings.automationEnabled : false;
-        return write('POST', ENDPOINTS.eventRules, { rules: toBoolRules(rules), automation: !!automation });
+        // 保存规则不应覆盖其他登录会话刚修改的自动化开关。
+        return write('POST', ENDPOINTS.eventRules, { rules: toBoolRules(rules) });
       },
+      startRecording: function (id) { return write('POST', ENDPOINTS.record(id), { audio: false }, null, { timeoutMs: 20000 }); },
+      stopRecording: function (id) { return write('DELETE', ENDPOINTS.record(id), undefined, null, { timeoutMs: 12000 }); },
       saveRecordPlan: function (id, plan) {
         return write('PUT', ENDPOINTS.recordPlan(id), {
-          enabled: !!plan.enabled,
-          retention_days: Number(plan.retentionDays) || 7,
-          max_bytes: (Number(plan.quotaMB) || 51200) * 1024 * 1024
+          schedule: { enabled: !!plan.enabled, days: plan.days, start: plan.start, end: plan.end }
         });
       },
       saveRecordPolicy: function (id, policy) {

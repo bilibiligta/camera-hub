@@ -1,148 +1,51 @@
-# camera-hub — 多协议摄像头统一接入平台
+# Camera Hub
 
-`camera-hub` 是一套运行在**家庭内网**的摄像头增强层：以 **Go 核心 + go2rtc + Web UI** 统一接入 GB28181 / RTSP / ONVIF / 小米四类摄像头，提供流分发、云台控制、声音开关、对讲、本地录像与算法事件接口，并同时打包为 **Docker** 与 **Home Assistant OS 加载项** 两种部署形态。
+在局域网内统一管理摄像头。浏览器通过 WebRTC 预览，服务器负责录像、本地分析和告警汇总。可安装为 [Home Assistant OS 加载项](camera_hub/DOCS.md)，也可使用 [Linux Docker Compose](deploy/docker/DEPLOY.md) 独立部署。
 
-> **平台是增强层，不是唯一访问路径。** 平台停用、故障、断电或断网时，摄像头本体仍可由厂商客户端或本地 RTSP 访问（对应安全约束 `SEC-WAF-02`）。
->
-> **隐私铁律。** 仓库与镜像内不含任何真实地址、令牌、账号、密码或设备 ID；配置一律为占位符与 `.example`；平台不向云端或第三方上传任何画面、音频或用户数据；**不修改用户现有 HA 配置，不触碰 Supervisor**。
+## 选择接入方式
 
----
-
-## 1. 功能清单
-
-| 能力 | 说明 | 主要实现位置 |
+| 协议 | 如何接入 | 设备侧能力与限制 |
 |---|---|---|
-| 四协议接入 | GB28181 / RTSP / ONVIF / 小米（MISS/cs2）统一为 `Device` 模型 | `core/internal/protocol/` |
-| 流分发 | 由 go2rtc 提供 WebRTC / RTSP 输出；核心通过 `POST /api/streams` 动态注册流 | `core/internal/protocol/go2rtc.go` |
-| 云台控制 | ONVIF PTZ；人工会话、单次动作硬上限、冷却与互斥锁 | `core/internal/control/ptz.go` |
-| 声音开关 | 尽力控制（ONVIF 音频编码配置），默认关闭 | `core/internal/control/audio.go` |
-| 双向对讲 | push-to-talk，会话超时自动结束，默认关闭 | `core/internal/control/talk.go` |
-| 本地录像 | 按设备独立保留天数与容量配额；默认不录音频 | `core/internal/record/` |
-| 算法事件接口 | ONVIF 事件适配、统一事件模型、可插拔婴儿哭声插件（默认关闭） | `core/internal/algorithm/` |
-| GB28181 平台端 | 内置 SIP UAS，国标设备填本服务器信息即可直接注册；告警只提醒 | `core/internal/gb28181/` |
-| 可嵌入卡片 | 嵌入令牌鉴权 + iframe / Web Component / HA 原生集成三种形态，功能可屏蔽 | `docs/EMBED_CARDS.md`、`custom_components/camera_hub/` |
-| REST / MQTT | `REST /api/v1`；MQTT 仅做事件/提醒出站，不订阅命令 | `core/internal/api/` |
-| 一键安全停 | 锁存式总开关，紧急情况下停用全部执行器与录像 | `core/internal/control/safety.go` |
+| GB28181 | 启用内置 SIP 服务器，让设备主动注册，收到目录后选择通道并点「加入设备列表」 | 支持国标云台指令、独立 SIP 对讲和告警上报。需要设备支持对应功能及独立的 SIP 注册密码 |
+| RTSP | 填写主码流地址，可另填账号、密码和子码流地址 | 对讲需要兼容的回传轨或支持 MULTITRANS。纯 RTSP 无云台和设备事件接口 |
+| ONVIF | 填写设备服务地址与 ONVIF 账号，可留空 Profile 自动选择 | 云台依赖 PTZ 服务，对讲可选 RTSP 回传或 MULTITRANS，设备告警依赖 PullPoint |
+| 小米 | 在设备表单登录小米账号，选择账号地区和设备，或填写已有的 `xiaomi://` 地址 | 使用配套 go2rtc。云台、对讲视机型而定，未接入厂商云端告警 |
+| XM / iCSee | 选择 XM，填写 RTSP 地址和本地账号，无需 ONVIF | RTSP 供预览、录像和分析。云台、对讲及设备告警另需固件开放本地 DVRIP-Web 服务。暂不支持读取或回放相机存储卡录像 |
 
----
+五种接入方式都能用视频流进行平台录像与本地移动侦测。声音检测还需要音轨和设备的「声音」能力。表单中的能力勾选项用于告诉平台应尝试哪些功能，实际效果取决于设备、固件、账号权限和编码。
 
-## 2. 用户实际设备清单
+## 首次使用
 
-> 仅列型号与协议，**不含任何地址、账号、密码或设备 ID**。实际凭据与标识由部署者按 `core/config.example.yaml` 的占位符本地填写。
+1. 按部署文档准备服务，只允许受信网络访问管理端。加载项默认端口为 `8020`，Docker 为 `8080`。首次打开时创建管理员，用户名至少 3 位，独立密码至少 12 位。
+2. 在「设备列表」添加一台摄像头，按实际能力勾选选项。在「实时画面」确认视频持续更新。预览默认静音，点声音按钮只切换当前浏览器的播放声音。摄像头采音、录像音轨与对讲均不受影响。
+3. 若浏览器无法解码 H.265 视频或 AAC 音频，可在设备表单勾选「主码流兼容预览（H.264 + Opus）」。此选项仅影响主码流预览，增加服务器负载。默认最多同时转码一路，额度不足时可能回退到原流。RTSP、ONVIF 和 XM 可另设子码流。ONVIF 可勾选「低清预览，录像和本地检测使用主码流」，在同一通道自动选择清晰度。
+4. 有画面后，管理员可按住云台方向键，松开即停。对讲需使用可信 HTTPS 或 `localhost`，在「设置」开启「对讲」，授权麦克风，再按住说话。请先结束同一设备上的云台操作。部分水星和 TP-Link 机型可在设备表单选择 MULTITRANS，用本地 RTSP 账号对讲。
+5. 在「录像管理」检查设备策略，打开「允许录像」，试录一段并回放已完成的分片。默认只保存视频。定时与事件录像还需开启自动化。定时按服务器当地时间运行。
+6. 在「本地分析」选一种检测方式，启用并保存。打开「设置」中的「自动化与定时录像」，到「事件中心」核对新事件和类型开关。修改规则前请了解[事件与录像联动](docs/ALGORITHM.md)。
 
-| 设备 | 协议 | 平台侧能力（默认） | 备注 |
-|---|---|---|---|
-| 小米智能摄像机云台版 Pro | 小米（MISS/cs2，经带 PTZ 补丁的 go2rtc `xiaomi://` 源） | 流接入、云台、对讲 | 原生 H.265 需转 H.264；转码路数受限（J3455 约 1–2 路，默认 1 路）；云台/对讲需 go2rtc 登录小米账号后在设备表单点「登录小米账号」获取设备（按压式，机型兼容性视固件） |
-| 水星室外球机 ×2 | ONVIF + RTSP | 流（主/子码流）、云台（ONVIF PTZ）、事件 | 云台走 ONVIF PTZ，预览走 RTSP；事件经 `PullMessages` 接入 |
-| 赛达 SD-H680 云台机（国标版） | GB28181 | 流接入、录像 | 内置 SIP 平台端：设备填本服务器信息直接注册（默认关闭，需在加载项配置启用并设密码）；也保留外部媒体服务器 REST 点流模式 |
-| 赛达 SD-H700 海螺机（国标版） | GB28181 | 流接入、录像 | 同上 |
-| 雄迈室内带屏云台机 | RTSP | 流接入、录像 | 云台能力未确认：默认只做流接入，PTZ 待能力探测后再启用 |
+**重启后需重新开启录像、对讲和自动化。** 已保存的计划和检测设置会保留。管理员可在「设置 → 安全与恢复」中停用所有执行器。选择「恢复安全默认」后，各运行开关仍关闭，云台由管理员下次按压时启用。事件无法主动转动云台或发起对讲。
 
----
+## 隐私和验证范围
 
-## 3. 快速开始（两种部署方式）
+- 设备配置、媒体配置、部署选项和备份可能含明文凭据或令牌。请限制读取权限，避免公开配置、原始日志、设备截图和完整流地址。共享浏览器用完后退出登录。
+- 小米登录和设备查询会由本机 go2rtc 连接小米云，登录令牌可能写入本机 `go2rtc.yaml`。部分机型建链也需访问小米云。要求离线运行时请跳过小米登录，对支持 RTSP 的设备可直接使用本地流。
+- 内置检测仅识别画面变化或声音强度，未内置婴儿哭声分类模型。**请人工查看确认。非安全保证，不可无人值守依赖。**
+- 自动化测试、模拟协议和合成媒体验证尚未覆盖全部真机与固件组合。部署后请逐项确认收帧、声音、云台停止、对讲、录像回放与告警，详见[排查与验收](docs/TROUBLESHOOTING.md)。
 
-> **接入 Home Assistant / 其它程序**：想把摄像头画面、云台、对讲、录像回放、算法与告警做成可嵌入卡片，见 [docs/EMBED_CARDS.md](docs/EMBED_CARDS.md)——支持 HA 原生集成（配置一次令牌即可）、iframe 页与 Web Component 三种形态，功能可按需屏蔽。
+## 开发和维护
 
-两种方式的完整前置条件、步骤、端口与备份铁律，请直接阅读对应文档：
+[架构与数据流](docs/ARCHITECTURE.md) · [本地分析与事件](docs/ALGORITHM.md) · [嵌入卡片](docs/EMBED_CARDS.md)
 
-- **Docker（推荐在通用 Linux / HA Container 上使用）**：[deploy/docker/DEPLOY.md](deploy/docker/DEPLOY.md)
-  - 编排：`deploy/docker/docker-compose.yml`；环境变量模板：`deploy/docker/.env.example`（复制为 `.env` 后本地填写）。
-  - 录像到 NAS：宿主用 `/etc/fstab` 挂载共享，compose 将其 bind mount 到容器固定路径。详见 `DEPLOY.md` 第 9 节。
-- **HAOS 加载项（Home Assistant OS / Supervisor）**：[deploy/haos-addon/DOCS.md](deploy/haos-addon/DOCS.md)
-  - 清单：`deploy/haos-addon/config.yaml`；启动脚本：`deploy/haos-addon/run.sh`；构建：`deploy/haos-addon/build.yaml`。
-  - 录像到 NAS：加载项自身不能 `mount`，需借助 Samba/NFS 类加载项挂到 `/share`，再把 `recording_path` 指向该子目录。详见 `DOCS.md` 第 9 节。
+Go 核心位于 `core/`，浏览器前端位于 `web/`。加载项从 `camera_hub/` 构建，使用其中的预编译核心、go2rtc 和前端副本。修改源码后需同步构建产物。使用 Go 1.26.6 和 Node.js 20+，从仓库根目录运行基础检查。
 
-**录像路径关键变量对照**（全部为占位符，无真实值）：
-
-| 层 | 变量 / 配置项 | 含义 |
-|---|---|---|
-| 核心 | `record.dir`（`core/config.example.yaml`） | 核心只认一个本地录像根目录，不实现 SMB/NFS 客户端 |
-| 部署（Docker/HAOS） | `CAMERA_HUB_RECORD_PATH` | 传给核心进程的录像根路径；compose 中固定为容器内 `/data/recordings` |
-| Docker 宿主 | `RECORDING_PATH` | 宿主侧 NAS 挂载目录，由 compose bind mount 到上述容器路径 |
-| HAOS 加载项 | `recording_path` | 加载项配置项，默认 `/data/recordings`，用 NAS 时改为 `/share` 下的子目录 |
-
-> 变量名相近但含义不同：`RECORDING_PATH` 是**宿主目录**，`CAMERA_HUB_RECORD_PATH` 是**进程内路径**。二者通过部署层的 bind mount 关联。
-
----
-
-## 4. 安全重要提示
-
-### 4.1 一键安全停（家人无需技术知识）
-
-Web UI 首页常驻 **「一键安全停」**，对应 `POST /api/v1/safety/stop`。执行后：云台、对讲、声音、录像、自动化**全部停用并锁存**，同时强制结束进行中的对讲、云台动作、拾音与录像会话。恢复需管理员调用 `POST /api/v1/safety/restore`，且恢复后所有执行器**仍保持关闭**，必须逐项手动启用。详见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
-
-> 安全停只停用本平台的控制能力，**不影响摄像头本体**：厂商客户端与本地 RTSP 仍可正常使用。
-
-### 4.2 执行器仅人工操作
-
-云台、对讲、声音开关**只接受鉴权后的人工管理员会话**；请求体中的 `source` 字段一律被忽略。算法事件、MQTT、自动化规则都不能驱动云台或对讲——算法包不持有任何执行器引用。相关约束见 `SEC-ACT-01`、`SEC-ACT-06`、`ACT-05`、`ACT-06`。
-
-### 4.3 婴儿监测：仅提醒，非安全保证
-
-> **仅提醒 · 非安全保证 · 不可无人值守依赖。** 哭声识别属于算法辅助提醒，不是安全保证，也不是医疗或监护设备。算法存在漏报与误报：没有提醒不代表没有情况。任何提醒都**请人工查看确认**，不要把提醒当作孩子已经得到照顾。提醒不会驱动云台转动，也不会自动发起对讲或自动发声安抚。
-
-该文案在 Web UI 婴儿监测页常驻展示，并固化在 `BabyCryReminderText()` 中。详见 [docs/ALGORITHM.md](docs/ALGORITHM.md)。
-
-### 4.4 小米协议的隐私边界
-
-- **平台侧不外传**：小米账号/令牌由用户在本地 go2rtc 配置中填入；平台不存储、不代理、不外传任何小米云凭据，也不主动发起云端访问。
-- **设备固有行为**：摄像头与厂商云之间的通信属于设备本身的行为，**平台无法完全保证**。若你要求"绝对不出本地"，应将小米协议限制为纯本地可控能力，或暂不启用小米设备接入。
-
----
-
-## 5. 目录结构
-
-```
-camera-hub/
-├── PROJECT_SNAPSHOT.md          # 项目快照：目标、隐私铁律、统一模型、设备清单
-├── README.md                    # 本文件（项目根说明）
-├── core/                        # Go 核心（仅标准库，go 1.21）
-│   ├── cmd/camera-hub/main.go   # 入口：加载配置、组装 Hub、HTTP 服务、安全退出
-│   ├── config.example.yaml      # 配置示例，全部占位符，凭据走 ${ENV_VAR}
-│   ├── go.mod
-│   └── internal/
-│       ├── model/               # 统一数据模型与配置解析
-│       ├── protocol/            # 四协议适配器 + go2rtc 客户端 + 转码额度
-│       ├── control/             # 安全状态机、云台/声音/对讲、会话与出站白名单
-│       ├── record/              # 录像、逐设备保留策略、移动侦测录像
-│       ├── algorithm/           # 算法适配器接口、ONVIF 事件、提醒路由
-│       └── api/                 # REST 路由、Hub、鉴权、MQTT 发布
-├── web/                         # Web 管理界面（静态资源，由核心托管）
-│   ├── index.html
-│   ├── js/                      # 路由、API、安全停、各功能视图
-│   └── css/
-├── deploy/
-│   ├── docker/                  # Dockerfile、compose、.env.example、DEPLOY.md
-│   └── haos-addon/              # config.yaml、build.yaml、run.sh、DOCS.md
-├── docs/
-│   ├── ARCHITECTURE.md          # 架构说明
-│   ├── TROUBLESHOOTING.md       # 故障排查与恢复
-│   └── ALGORITHM.md             # 算法接口说明
-├── qa/SAFETY_REVIEW.md          # 家庭安全与可用性预检（阻断项与验收条件）
-└── integrations/                # 预留目录（当前为空）
+```sh
+cd core
+go test ./...
+go vet ./...
+cd ..
+node --test qa/*.test.cjs
 ```
 
----
+[离线媒体集成检查](qa/offline-media.cjs) 另需本地测试二进制和 FFmpeg，准备方法见脚本开头。
 
-## 6. 验证步骤概览
-
-| 验证目标 | 位置 |
-|---|---|
-| Docker 镜像、健康检查、go2rtc 就绪、非 root、compose 语法、网络隔离 | `deploy/docker/DEPLOY.md` 第 5 节 |
-| HAOS 加载项日志、API、go2rtc、非 root、YAML 解析 | `deploy/haos-addon/DOCS.md` 第 7 节 |
-| 录像写入 NAS 与权限 | `deploy/docker/DEPLOY.md` 第 9.4 节 / `deploy/haos-addon/DOCS.md` 第 9.4 节 |
-| 升级前备份、回滚与恢复演练 | `deploy/docker/DEPLOY.md` 第 6 节 / `deploy/haos-addon/DOCS.md` 第 8 节 |
-| Go 核心构建与单元验证 | 见 `core/README` 或最终交付说明（当前 `core/` 未附独立 README，以最终交付说明为准） |
-| 算法事件与提醒行为 | `docs/ALGORITHM.md` |
-
----
-
-## 7. 文档索引
-
-- 架构：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 故障排查：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
-- 算法接口：[docs/ALGORITHM.md](docs/ALGORITHM.md)
-- 安全预检：[qa/SAFETY_REVIEW.md](qa/SAFETY_REVIEW.md)
-- Docker 部署：[deploy/docker/DEPLOY.md](deploy/docker/DEPLOY.md)
-- HAOS 加载项：[deploy/haos-addon/DOCS.md](deploy/haos-addon/DOCS.md)
+[国标实机验收](qa/gb-lan.md)需单独开启。发布前用项目内已缓存模块的 GOPATH 运行 `node deploy/sync-haos.cjs --write`，再执行 `node deploy/sync-haos.cjs --check` 校验源码、前端和双架构产物。旧副本保存在本地 `.tools/`。

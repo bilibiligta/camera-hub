@@ -177,6 +177,7 @@ type Go2RTCConfig struct {
 
 // DeviceConfig 是单个设备的配置；协议专有字段按 protocol 取用。
 type DeviceConfig struct {
+	TalkProtocol string `json:"talk_protocol,omitempty"`
 	ID           string
 	Name         string
 	Protocol     Protocol
@@ -185,13 +186,17 @@ type DeviceConfig struct {
 	SubStreamURL string
 
 	// RTSP 原始源（由 go2rtc 消费，平台不实现 RTSP/RTP 协议栈）。
-	RTSPURL string
+	RTSPURL    string
+	XMEndpoint string
+	XMChannel  int
 
 	// ONVIF 专有字段。
 	ONVIFEndpoint string
 	ONVIFProfile  string
-	Username      string
-	Password      string
+	// 只为实时预览自动选择低分辨率配置，显式设置的主配置仍供录像与检测使用。
+	ONVIFLowPreview bool `json:"onvif_low_preview,omitempty"`
+	Username        string
+	Password        string
 
 	// GB28181 专有字段：外部媒体服务器（如 ZLMediaKit）REST 适配器。
 	// 设备编号与密码均为占位符，密码只从环境变量注入，不硬编码。
@@ -213,6 +218,25 @@ type DeviceConfig struct {
 	MaxBytes      int64
 
 	Capabilities Capabilities
+}
+
+// NormalizeTalkProtocol 在旧配置、静态配置和设备写入时统一验证对讲选项。
+// 其他接入方式继续使用各自的原生对讲，不能指定 RTSP 回传或 MULTITRANS。
+func (c *DeviceConfig) NormalizeTalkProtocol() error {
+	if c.Protocol != ProtocolRTSP && c.Protocol != ProtocolONVIF {
+		if c.TalkProtocol != "" {
+			return fmt.Errorf("%w: 仅 RTSP 和 ONVIF 设备可设置 talk_protocol", ErrUnsupported)
+		}
+		return nil
+	}
+	switch c.TalkProtocol {
+	case "":
+		c.TalkProtocol = TalkProtocolRTSP
+	case TalkProtocolRTSP, TalkProtocolMultitrans:
+	default:
+		return fmt.Errorf("%w: talk_protocol 仅支持 rtsp 或 multitrans", ErrUnsupported)
+	}
+	return nil
 }
 
 // IsPlaceholder 判断是否为示例配置中的占位设备（关键字段以 < 开头）。
@@ -456,15 +480,17 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("配置项 devices 的元素必须是映射")
 		}
 		device := DeviceConfig{
-			ID:                  getString(section, "id", ""),
-			Name:                getString(section, "name", ""),
-			Protocol:            Protocol(getString(section, "protocol", "")),
-			Enabled:             getBool(section, "enabled", false),
-			StreamURL:           getString(section, "stream_url", ""),
-			SubStreamURL:        getString(section, "sub_stream_url", ""),
-			RTSPURL:             getString(section, "rtsp_url", ""),
+			ID:           getString(section, "id", ""),
+			Name:         getString(section, "name", ""),
+			Protocol:     Protocol(getString(section, "protocol", "")),
+			Enabled:      getBool(section, "enabled", false),
+			StreamURL:    getString(section, "stream_url", ""),
+			SubStreamURL: getString(section, "sub_stream_url", ""),
+			RTSPURL:      getString(section, "rtsp_url", ""),
+			XMEndpoint:   getString(section, "xm_endpoint", ""), XMChannel: getInt(section, "xm_channel", 0),
 			ONVIFEndpoint:       getString(section, "onvif_endpoint", ""),
 			ONVIFProfile:        getString(section, "onvif_profile", ""),
+			ONVIFLowPreview:     getBool(section, "onvif_low_preview", false),
 			Username:            getString(section, "username", ""),
 			Password:            getString(section, "password", ""),
 			GB28181Channel:      getString(section, "gb28181_channel", ""),
@@ -493,6 +519,15 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		if device.ID == "" || !device.Protocol.Valid() {
 			return nil, fmt.Errorf("设备配置项缺少合法 id 或 protocol")
+		}
+		if value := section["talk_protocol"]; value != nil {
+			if _, ok := value.(string); !ok {
+				return nil, fmt.Errorf("%w: talk_protocol 必须为字符串", ErrUnsupported)
+			}
+			device.TalkProtocol = getString(section, "talk_protocol", "")
+		}
+		if err := device.NormalizeTalkProtocol(); err != nil {
+			return nil, err
 		}
 		cfg.Devices = append(cfg.Devices, device)
 	}
