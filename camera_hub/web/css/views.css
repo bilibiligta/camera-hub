@@ -421,3 +421,10 @@
 @media(max-width: 1050px) {
   #overview-grid, .gb-columns, .live-controls { grid-template-columns: minmax(0,1fr); }
 }
+
+/* 预览控制保持半透明，减少遮挡画面 */
+.player-bar { background: linear-gradient(transparent, rgba(0,0,0,.48)); }
+.player-bar .button, .player-bar .segmented, .player-bar .badge, .player-audio-btn { opacity: .82; background-color: rgba(0,0,0,.42); backdrop-filter: blur(5px); }
+.player-meta { margin-left: auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-hud { display:none; }
+@media (max-width: 640px) { .player-meta { max-width: 45%; font-size: 10px; } .player-bar { gap: 4px; padding: 8px; } }

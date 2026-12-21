@@ -30,8 +30,6 @@
 
     var stopped = CH.safety.stopped();
     var night = CH.store.isNight();
-    var maxVol = CH.store.effectiveMaxVolume();
-    var talkOn = !stopped;
     if (!d.SubStreamURL) s.streamProfile = 'main';
     var previewAudioEnabled = CH.WebRTCPlayer && CH.WebRTCPlayer.isAudioEnabled(d.ID);
 
@@ -48,25 +46,17 @@
       '<section class="card" style="overflow:hidden">' +
         '<div class="player-shell">' +
           stage +
-          '<div class="player-hud">' +
-            '<span class="badge">' + u.esc(d.Name) + '</span>' +
-            '<span class="badge">' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</span>' +
-            '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" ' +
-              'aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') +
-              'aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" ' +
-              'title="' + (previewAudioEnabled ? '关闭此浏览器的预览声音' : '开启此浏览器的预览声音') + '">' +
-              CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') +
-              '<span>' + (previewAudioEnabled ? '预览声音开' : '预览静音') + '</span>' +
-            '</button>' +
-          '</div>' +
+          '<div class="player-hud"></div>' +
           '<div class="player-bar">' +
             '<div class="segmented" id="stream-switch" aria-label="码流切换">' +
               '<button type="button" data-profile="main" aria-pressed="' + (s.streamProfile === 'main') + '">主码流</button>' +
               '<button type="button" data-profile="sub" ' + (d.SubStreamURL ? '' : 'disabled title="尚未配置子码流"') + ' aria-pressed="' + (s.streamProfile === 'sub') + '">子码流</button>' +
             '</div>' +
+            '<button type="button" class="button" id="preview-toggle" ' + (streamUsable ? '' : 'disabled ') + '>停止播放</button>' +
+            '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') + ' aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" title="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '">' + CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') + '<span>' + (previewAudioEnabled ? '声音开' : '静音') + '</span></button>' +
             '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
             '<span class="spacer"></span>' +
-            '<span class="badge">' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
+            '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
           '</div>' +
         '</div>' +
       '</section>';
@@ -113,41 +103,14 @@
           CH.icon('mic') + '<span>按住说话</span>' +
         '</button>' +
         '<div class="ptt-status mt-3">麦克风未启用</div>' +
-        '<div class="volume-row mt-4">' +
-          '<div class="row-between"><label class="small strong" for="talk-volume">对讲音量 ' +
-          CH.ui.infoHint('对讲需 HTTPS 或 localhost。按住说话，松开停止。调节本机发送的麦克风音量。预览静音不影响对讲，夜间使用较低上限。', '', '对讲音量说明') +
-          '</label>' +
-          '<span class="mono" id="talk-volume-label">' + Math.min(s.settings.talkVolume, maxVol) + '% / 上限 ' + maxVol + '%</span></div>' +
-          '<input id="talk-volume" type="range" min="0" max="' + maxVol + '" value="' + Math.min(s.settings.talkVolume, maxVol) + '"' +
-            (CH.auth.isAdmin() ? '' : ' disabled') + '>' +
-        '</div>' +
-        (night ? '<div class="mt-4">' + CH.ui.infoHint(
-          '<strong>夜间时段（' + s.settings.nightStart + '–' + s.settings.nightEnd + '）：</strong>最大音量已限制为 ' +
-          s.settings.talkMaxNight + '%，请尽量降低音量，避免打扰家人。', 'warn', '夜间音量说明') +
-          '<span class="small muted"> 夜间音量说明</span></div>' : '') +
+        '<div style="display:none"><input id="talk-volume" type="range" value="' + s.settings.talkVolume + '"><span id="talk-volume-label"></span></div>' +
         (stopped ? '<div class="mt-3">' + CH.ui.infoHint(
           '当前已通过安全停用暂停对讲，恢复后可按住说话。', '', '对讲状态说明') +
           '<span class="small muted"> 对讲状态说明</span></div>' : '') +
       '</section>';
 
-    var infoPanel =
-      '<section class="card card-pad">' +
-        '<h2 style="margin:0;font-size:15px">画面信息</h2>' +
-        '<dl class="key-value mt-3">' +
-          '<dt>设备</dt><dd>' + u.esc(d.Name) + '</dd>' +
-          '<dt>协议</dt><dd>' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</dd>' +
-          '<dt>状态</dt><dd id="preview-state">' + (d.Enabled ? '正在连接' : '已停用') + '</dd>' +
-          '<dt>预览声音</dt><dd id="local-audio-state">' + (previewAudioEnabled ? '本机声音已开启' : '本机静音（默认）') + '</dd>' +
-          '<dt>码流</dt><dd>' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + '</dd>' +
-        '</dl>' +
-        '<div class="mt-4">' + CH.ui.infoHint(
-          '摄像头或中继断开时，预览与平台录像可能中断。恢复连接后请确认画面和录像状态。', '', '故障行为说明') +
-          '<span class="small muted"> 故障行为说明</span></div>' +
-      '</section>';
-
     return '<div class="live-view"><div class="live-picker">' + u.devicePickerHTML() + '</div>' +
-      player + '<div class="live-controls">' + ptzPanel + talkPanel + '</div>' +
-      '<details class="stream-details"><summary>画面信息</summary>' + infoPanel + '</details></div>';
+      player + '<div class="live-controls">' + ptzPanel + talkPanel + '</div></div>';
   }
 
   // 只有当前挂载的播放器已解码画面时，才允许控制对应的设备。
@@ -218,7 +181,6 @@
     var btn = document.getElementById('ptt-button');
     var status = document.querySelector('.ptt-status');
     var badge = document.getElementById('talk-badge');
-    var volume = document.getElementById('talk-volume');
     var mode = document.getElementById('talk-mode');
     if (mode) mode.disabled = !!talkSession;
     var reason = talkGate();
@@ -233,7 +195,6 @@
       badge.className = reason ? 'badge badge-warn' : 'badge badge-ok';
       badge.textContent = reason || (live ? '对讲中' : talkSession ? '正在连接' : '待命');
     }
-    if (volume) volume.disabled = !CH.auth.isAdmin() || !!talkSession || preview.savingVolume;
     if (status) {
       status.classList.toggle('is-live', !!live);
       status.textContent = live ? '对讲中 · 松开即结束' + (talkSession.seconds ? '，最长 ' + talkSession.seconds + ' 秒' : '')
@@ -467,32 +428,8 @@
   }
 
   function bindVolume(view) {
-    var vol = document.getElementById('talk-volume');
-    if (!vol) return;
-    vol.addEventListener('change', async function () {
-      if (!current(view) || vol.disabled || !CH.auth.isAdmin()) return;
-      var max = CH.store.effectiveMaxVolume();
-      var value = Math.max(0, Math.min(Number(vol.value) || 0, max));
-      view.savingVolume = true;
-      updateTalkUI();
-      try {
-        var res = await CH.api.saveSettings({ talkVolume: value });
-        if (!current(view)) return;
-        if (!res.ok) throw new Error();
-        CH.store.updateSettings({ talkVolume: value });
-        var label = document.getElementById('talk-volume-label');
-        if (label) label.textContent = value + '% / 上限 ' + max + '%';
-        CH.ui.toast((res.localOnly && res.localOnly.length ? '本机' : '') + '对讲音量设为 ' + value + '%', 'ok');
-      } catch (_) {
-        if (current(view)) CH.ui.toast('对讲音量设置失败', 'error');
-      } finally {
-        if (current(view)) {
-          vol.value = Math.min(CH.store.state.settings.talkVolume, max);
-          view.savingVolume = false;
-          updateTalkUI();
-        }
-      }
-    });
+    var vol = document.getElementById('talk-volume'); if (!vol) return;
+    vol.addEventListener('change', async function () { if (!current(view)) return; var value=Math.max(0,Math.min(100,Number(vol.value)||0)); var res=await CH.api.saveSettings({talkVolume:value}); if(res.ok) CH.store.updateSettings({talkVolume:value}); var label=document.getElementById('talk-volume-label'); if(label) label.textContent=value+'%'; });
   }
 
   function mount() {
@@ -520,6 +457,17 @@
     var retry = document.getElementById('preview-retry');
     if (retry) retry.addEventListener('click', function () {
       if (current(view) && !retry.hidden) CH.router.render();
+    });
+
+    bindVolume(view);
+    var playToggle = document.getElementById('preview-toggle');
+    if (playToggle) playToggle.addEventListener('click', function () {
+      if (!current(view)) return;
+      if (view.player) { view.player.dispose(); view.player = null; view.state = 'closed'; playToggle.textContent = '开始播放'; playerStatus(view, 'closed'); return; }
+      var stage = document.getElementById('player-stage');
+      if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
+      playToggle.textContent = '停止播放'; view.state = 'connecting';
+      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:d.Protocol === 'xiaomi', profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
     });
 
     // 本机播放音量与对讲、录像和摄像头麦克风互相独立。
@@ -550,7 +498,6 @@
     });
     var ptt = document.getElementById('ptt-button');
     if (ptt) bindHold(ptt, function () { return current(view) && startTalk(); }, stopTalk);
-    bindVolume(view);
     ['auth', 'settings', 'device', 'safety', 'change'].forEach(function (event) {
       view.subscriptions.push(CH.store.subscribe(event, refreshControls));
     });

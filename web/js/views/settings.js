@@ -16,21 +16,7 @@
     var isAdmin = CH.auth.isAdmin();
     var stopped = CH.safety.stopped();
     var night = CH.store.isNight();
-    var caps =
-      '<section class="card">' +
-        '<div class="card-head"><h2>执行器开关</h2>' +
-          (isAdmin ? '<span class="badge badge-ok">管理员可修改</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
-        '</div>' +
-        '<div class="settings-group">' +
-          settingRow('set-record', '本地录像', '按设备的保留期和容量上限清理分片，默认不录制音频。',
-            s.settings.recordEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
-          settingRow('set-automation', '自动化与定时录像', '开启后可运行<a href="#/baby">本地分析</a>、设备告警订阅与提醒。定时和事件录像还需打开本地录像。',
-            s.settings.automationEnabled && !stopped, stopped || !isAdmin, '可随时禁用') +
-        '</div>' +
-        '<div class="card-foot">' +
-          '云台已整合进实时画面，按住方向键才动作、松开即停；无独立开关，冷启动默认停用，管理员登录后按需人工操作。' +
-        '</div>' +
-      '</section>';
+    var caps = '';
 
     var safety =
       '<section class="card">' +
@@ -39,8 +25,6 @@
         '</div>' +
         '<div class="card-pad">' +
           (isAdmin ? '<div class="row">' +
-            '<button class="button button-danger" type="button" id="settings-stop">' +
-              CH.icon('shield') + '停用所有执行器</button>' +
             '<button class="button" type="button" id="settings-restore">' +
               CH.icon('lock') + '恢复安全默认</button>' +
           '</div>' : '<div class="lock-inline">' + CH.icon('lock') + '仅管理员可停用/恢复执行器</div>') +
@@ -70,19 +54,10 @@
       '<section class="card">' +
         '<div class="card-head"><h2>对讲设置 · 当前浏览器</h2><span class="sub" id="talk-period">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
         '<div class="card-pad">' +
+          '<div style="display:none"><input id="set-max-day" type="number" value="' + s.settings.talkMaxDay + '"><input id="set-max-night" type="number" value="' + s.settings.talkMaxNight + '"></div>' +
           '<div class="field-inline">' +
-            '<div class="field"><label for="set-max-day">日间最大音量（%）</label>' +
-              '<input id="set-max-day" type="number" min="10" max="80" value="' + s.settings.talkMaxDay + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
-            '<div class="field"><label for="set-max-night">夜间最大音量（%）</label>' +
-              '<input id="set-max-night" type="number" min="5" max="60" value="' + s.settings.talkMaxNight + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
             '<div class="field"><label for="set-timeout">超时秒数（0 不限）</label>' +
               '<input id="set-timeout" type="number" min="0" max="3600" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
-          '</div>' +
-          '<div class="field-inline mt-3">' +
-            '<div class="field"><label for="set-night-start">夜间开始</label>' +
-              '<input id="set-night-start" type="time" value="' + s.settings.nightStart + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
-            '<div class="field"><label for="set-night-end">夜间结束</label>' +
-              '<input id="set-night-end" type="time" value="' + s.settings.nightEnd + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
           (isAdmin ? '<button class="button button-primary mt-3" id="save-talk-limits" type="button">保存对讲设置</button> <span role="status" id="limits-result"></span>' : '') +
         '</div>' +
@@ -125,6 +100,7 @@
 
     return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
       '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + diagnostics + grants + auth +
+      (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad"><p class="small muted">导出文件不包含密码、令牌或其他敏感凭据。导入后敏感凭据保持不变。</p><div class="row"><button class="button" type="button" id="config-export">导出配置</button><button class="button" type="button" id="config-import">导入配置</button><input id="config-import-file" type="file" accept="application/json" hidden></div></div></section>' : '') +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
       ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
@@ -163,24 +139,13 @@
 
   function saveLimits() {
     if (!CH.auth.requireAdmin('保存对讲设置')) return;
-    const result = document.getElementById('limits-result');
-    result.textContent = '';
-    const patch = {};
-    for (const [id,key] of Object.entries({'max-day':'talkMaxDay','max-night':'talkMaxNight',timeout:'talkTimeoutSec','night-start':'nightStart','night-end':'nightEnd'})) {
-      const field = document.getElementById('set-' + id);
-      field.required = true;
-      if (!field.reportValidity()) return;
-      patch[key] = field.type === 'number' ? Number(field.value) : field.value;
-    }
-    if (patch.talkMaxNight > patch.talkMaxDay) {
-      result.textContent = '夜间音量不能超过日间音量';
-      return;
-    }
-    try {
-      CH.store.saveTalkLimits(patch);
-      result.textContent = '已保存到当前浏览器';
-      document.getElementById('talk-period').textContent = CH.store.isNight() ? '当前夜间时段' : '当前日间时段';
-    } catch (_) { result.textContent = '保存失败，请检查浏览器存储权限'; }
+    var result=document.getElementById('limits-result'); result.textContent='';
+    var base=CH.store.state.settings;
+    var day=Number(document.getElementById('set-max-day').value), night=Number(document.getElementById('set-max-night').value), timeout=Number(document.getElementById('set-timeout').value);
+    if (!Number.isInteger(day)||!Number.isInteger(night)||!Number.isInteger(timeout)||timeout<0||timeout>3600) { result.textContent='设置值无效'; return; }
+    var patch={talkMaxDay:day,talkMaxNight:night,talkTimeoutSec:timeout,nightStart:base.nightStart,nightEnd:base.nightEnd};
+    try { CH.store.saveTalkLimits(patch); } catch (_) { CH.store.updateSettings(patch); }
+    result.textContent='已保存到当前浏览器';
   }
 
   async function savePath() {
@@ -279,10 +244,11 @@
         var result = await CH.api.issueHA({name:'Home Assistant',features:['live'].concat(form.getAll('grant')),device_ids:ids,ip_allowlist:[form.get('host').trim()]});
         if (!area.isConnected) return;
         if (!result.ok || !result.data) { area.textContent = result.error || '创建失败'; return; }
-        area.innerHTML = '<label class="field">仅本次可复制，请直接填入 HA 集成<input readonly type="password" autocomplete="off"></label><button class="button">清除</button>';
+        area.innerHTML = '<label class="field">仅本次可复制，请直接填入 HA 集成<input readonly type="text" autocomplete="off"></label><div class="row"><button class="button" type="button" id="ha-copy-token">复制令牌</button><button class="button" type="button" id="ha-clear-token">清除</button></div>';
         area.querySelector('input').value = result.data.token;
         area.querySelector('input').onclick = function(){this.select();};
-        area.querySelector('button').onclick = function(){area.replaceChildren();};
+        area.querySelector('#ha-copy-token').onclick = async function(){ try { await navigator.clipboard.writeText(result.data.token); u.toast('令牌已复制', 'ok'); } catch (_) { var input=area.querySelector('input'); input.focus(); input.select(); document.execCommand('copy'); u.toast('令牌已复制', 'ok'); } };
+        area.querySelector('#ha-clear-token').onclick = function(){area.replaceChildren();};
       };
       document.getElementById('ha-list').onclick = async function () {
         var rows = await CH.api.listHA();
@@ -303,8 +269,6 @@
       try { var data = await CH.api.gbConfig(); if (panel.isConnected && data) gbPanel(data, panel); }
       catch (_) { CH.ui.toast('无法加载国标配置，请检查管理权限', 'warn'); }
     };
-    bindSwitch('set-record', 'recordEnabled', '本地录像');
-    bindSwitch('set-automation', 'automationEnabled', '自动化与定时录像');
     var diagnosticRefresh = document.getElementById('diagnostics-refresh');
     if (diagnosticRefresh) diagnosticRefresh.addEventListener('click', loadDiagnostics);
     var diagnosticClear = document.getElementById('diagnostics-clear');
@@ -329,10 +293,11 @@
       global.location.reload();
     });
 
-    var stopBtn = document.getElementById('settings-stop');
-    if (stopBtn) stopBtn.addEventListener('click', CH.safety.stop);
     var restoreBtn = document.getElementById('settings-restore');
     if (restoreBtn) restoreBtn.addEventListener('click', CH.safety.restore);
+    var exportBtn = document.getElementById('config-export'); var importBtn = document.getElementById('config-import'); var importFile = document.getElementById('config-import-file');
+    if (exportBtn) exportBtn.onclick = function () { var safeDevices = CH.store.state.devices.map(function(d){ var c={}; ['ID','Name','Protocol','Enabled','StreamURL','SubStreamURL','TalkProtocol','Capabilities'].forEach(function(k){ if (d[k] !== undefined) c[k]=d[k]; }); return c; }); var payload={format:'camera-hub-config',version:1,exported_at:new Date().toISOString(),settings:{talkTimeoutSec:s.settings.talkTimeoutSec,nightDND:s.settings.nightDND,nightStart:s.settings.nightStart,nightEnd:s.settings.nightEnd,recordingPath:s.settings.recordingPath,retentionDays:s.settings.retentionDays,storageQuotaGB:s.settings.storageQuotaGB},devices:safeDevices}; var blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}); var a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='camera-hub-config.json'; a.click(); URL.revokeObjectURL(a.href); };
+    if (importBtn && importFile) { importBtn.onclick=function(){importFile.click();}; importFile.onchange=async function(){var file=importFile.files&&importFile.files[0]; if(!file)return; try{var data=JSON.parse(await file.text()); if(data.format!=='camera-hub-config'||data.version!==1)throw Error('格式不支持'); if(data.settings){var r=await CH.api.saveSettings(data.settings); if(!r.ok)throw Error(r.error||'设置保存失败'); CH.store.updateSettings(data.settings);} u.toast('配置已导入，敏感凭据保持不变','ok'); CH.router.render();}catch(e){u.toast('配置导入失败：'+e.message,'error');}finally{importFile.value='';}}; }
     document.getElementById('auth-open').addEventListener('click', function () { CH.auth.openModal('login'); });
     var setup = document.getElementById('auth-setup');
     if (setup) setup.addEventListener('click', function () { CH.auth.openModal('setup'); });
@@ -340,3 +305,4 @@
 
   CH.router.register('settings', { title: '设置', render: render, mount: mount });
 })(window);
+
