@@ -73,10 +73,14 @@ func RegisterCustomAdapterFactory(name string, factory CustomAdapterFactory) err
 	return nil
 }
 
+func init() {
+	model.BindProtocolLookup(func(p model.Protocol) bool { return customAdapterFactory(string(p)) != nil })
+}
+
 func customAdapterFactory(name string) CustomAdapterFactory {
 	customFactories.RLock()
 	defer customFactories.RUnlock()
-	return customFactories.items[strings.ToLower(strings.TrimSpace(name))]
+	return customFactories.items[name]
 }
 
 // Closer 是可选扩展：适配器持有资源（如小米 H.265 转码额度）时必须实现，
@@ -132,7 +136,14 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 		return nil, fmt.Errorf("%w: 仅 ONVIF 设备可设置低清预览", model.ErrUnsupported)
 	}
 	if factory := customAdapterFactory(string(cfg.Protocol)); factory != nil {
-		return factory(cfg, httpClient, go2rtc)
+		a, err := factory(cfg, httpClient, go2rtc)
+		if err != nil {
+			return nil, err
+		}
+		if a == nil || a.Device() == nil || a.Device().ID != cfg.ID || a.Device().Protocol != cfg.Protocol {
+			return nil, fmt.Errorf("%w: 私有协议适配器设备标识或协议不匹配", model.ErrUnsupported)
+		}
+		return a, nil
 	}
 	switch cfg.Protocol {
 	case model.ProtocolXM:

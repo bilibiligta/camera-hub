@@ -2,7 +2,10 @@
 // 隐私铁律：本包只承载结构与类型，不含任何地址、账号、令牌、密码或真实设备 ID。
 package model
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // Protocol 表示摄像头接入协议。
 type Protocol string
@@ -15,13 +18,23 @@ const (
 	ProtocolXM      Protocol = "xm"
 )
 
+// 协议包启动时绑定只读查询，以同一份工厂注册表校验 YAML、设备写入和算法调度。
+var extensionLookup atomic.Pointer[func(Protocol) bool]
+
+func BindProtocolLookup(lookup func(Protocol) bool) {
+	if lookup == nil || !extensionLookup.CompareAndSwap(nil, &lookup) {
+		panic("协议注册表只能绑定一次")
+	}
+}
+
 // Valid 判断协议值是否受支持。
 func (p Protocol) Valid() bool {
 	switch p {
 	case ProtocolRTSP, ProtocolONVIF, ProtocolGB28181, ProtocolXiaomi, ProtocolXM:
 		return true
 	default:
-		return false
+		lookup := extensionLookup.Load()
+		return lookup != nil && (*lookup)(p)
 	}
 }
 

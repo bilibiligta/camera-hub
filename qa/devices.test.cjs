@@ -594,3 +594,23 @@ test('设备列表刷新期间切换到预览，只更新数据，不重绘播�
   assert.equal(main.innerHTML,'<video></video>');
   assert.equal(p.CH.store.state.devices[0].TalkProtocol,'multitrans');
 });
+
+test('ONVIF 模板支持先选厂商或先输入地址，保留自定义路径及 IPv6 端口', () => {
+  const p = page(null);
+  p.find('#dev-protocol').change('onvif');
+  const template = p.find('#dev-onvif-template');
+  const endpoint = p.find('#dev-onvif_endpoint');
+  template.change('mercury');
+  endpoint.change('192.0.2.10:2020');
+  assert.equal(endpoint.value, 'http://192.0.2.10:2020/onvif/device_service');
+  template.change('generic');
+  endpoint.change('https://[2001:db8::1]:8443');
+  assert.equal(endpoint.value, 'https://[2001:db8::1]:8443');
+  template.change('hikvision');
+  assert.equal(endpoint.value, 'https://[2001:db8::1]:8443/onvif/device_service');
+  for (const address of ['http://camera.invalid/vendor/service', 'http://camera.invalid/?ch=2', 'rtsp://camera.invalid/']) {
+    endpoint.change(address);
+    template.change('dahua');
+    assert.equal(endpoint.value, address);
+  }
+});

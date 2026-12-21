@@ -459,15 +459,19 @@
           var endpoint = modal.querySelector('#dev-onvif_endpoint');
           if (template && endpoint && (!template.dataset || !template.dataset.bound)) {
             if (template.dataset) template.dataset.bound = '1';
-            template.addEventListener('change', function () {
+            function completeEndpoint() {
               var value = (endpoint.value || '').trim();
-              if (!value) return;
+              var entry = ONVIF_TEMPLATES.find(function (item) { return item[0] === template.value; });
+              if (!value || !entry || !entry[2]) return;
               try {
                 var parsed = new URL(value.indexOf('://') < 0 ? 'http://' + value : value);
-                var suffix = ONVIF_TEMPLATES.find(function (entry) { return entry[0] === template.value; })[2];
-                if (suffix && (!parsed.pathname || parsed.pathname === '/')) endpoint.value = parsed.origin + suffix;
+                if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password ||
+                    parsed.search || parsed.hash || parsed.pathname !== '/') return;
+                endpoint.value = parsed.origin + entry[2];
               } catch (_) {}
-            });
+            }
+            template.addEventListener('change', completeEndpoint);
+            endpoint.addEventListener('change', completeEndpoint);
           }
         }
         bindWizard();
