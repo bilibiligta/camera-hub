@@ -329,23 +329,10 @@ test('设置不提供伪通知或 API 地址选项，对讲限值按数字处理
   assert.equal(b.writes.length, 0);
 });
 
-test('开启对讲需确认，取消或后端拒绝时保持关闭', async () => {
+test('无需单独开启对讲', async () => {
   const b = await browser('settings');
-  const sw = b.el('set-talk');
-  sw.checked = true;
-  sw.fire('change');
-  assert.equal(sw.checked, false);
-  assert.equal(b.writes.length, 0);
-  b.CH.api.saveSettings = async () => ({ok: false});
-  await b.confirm();
-  assert.equal(sw.checked, false);
-  assert.equal(sw.disabled, false);
-  b.CH.api.saveSettings = async () => ({ok: true});
-  sw.checked = true;
-  sw.fire('change');
-  await b.confirm();
-  assert.equal(sw.checked, true);
-  assert.equal(b.CH.store.state.settings.talkEnabled, true);
+  assert.ok(!b.el('set-talk'));
+  assert.equal(b.CH.store.defaultSettings().talkEnabled,true);
 });
 
 test('切换演示模式清理查询参数并重载，避免真实和示例数据混用', async () => {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"github.com/mickeyzzc/gb28181-go/platform"
 	gbsip "github.com/mickeyzzc/gb28181-go/platform/sip"
@@ -135,6 +136,7 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 	s.bus = gbsip.NewEventBus(64)
 	s.server.SetEventBus(s.bus)
 	s.devices.SetOfflineCallback(func(deviceID string) {
+		diagnostics.Record("gb28181", "warn", "设备 "+deviceID+" SIP 心跳超时，已标记离线")
 		_ = s.store.MarkDeviceOffline(context.Background(), deviceID)
 		s.server.OnDeviceOffline(deviceID)
 		s.stopDeviceTalks(deviceID)
@@ -177,16 +179,19 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	filterProtocolLogs()
 	if err := s.source.start(); err != nil {
+		diagnostics.Record("gb28181", "error", "RTP 源监听启动失败: "+err.Error())
 		s.setError(err)
 		return err
 	}
 	if err := checkSIPListeners(s.cfg.SIPListen); err != nil {
+		diagnostics.Record("gb28181", "error", "SIP 监听地址不可用: "+err.Error())
 		_ = s.source.close()
 		s.setError(err)
 		return err
 	}
 	serviceCtx, cancel := context.WithCancel(ctx)
 	if err := s.server.Start(serviceCtx); err != nil {
+		diagnostics.Record("gb28181", "error", "SIP 服务启动失败: "+err.Error())
 		cancel()
 		_ = s.source.close()
 		err = errors.New("GB28181 SIP 服务启动失败，请检查信令配置和端口占用")
@@ -200,6 +205,7 @@ func (s *Service) Start(ctx context.Context) error {
 	s.ctx, s.cancel = serviceCtx, cancel
 	s.running, s.lastErr = true, ""
 	s.mu.Unlock()
+	diagnostics.Record("gb28181", "info", "GB28181 SIP 服务已启动")
 	go s.alarmLoop(serviceCtx)
 	go s.cleanupLoop(serviceCtx)
 	// 上游只取消心跳和目录任务，SIP 监听器仍需显式 Stop。

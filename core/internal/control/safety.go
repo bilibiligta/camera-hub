@@ -10,13 +10,12 @@ import (
 // 本文件落实 SEC-ACT-02（冷启动默认安全态）、SEC-WAF-01（一键安全停）、
 // SEC-WAF-03（自动化可一键禁用且不得绕过安全停）。
 
-// SafetyState 是全局安全状态机。构造时所有执行器与录像均为关闭；
+// SafetyState 是全局安全状态机。构造时没有活动的执行器与录像；
 // 配置文件不提供"启动时自动启用执行器"的开关，重启后绝不自动产生物理动作。
 type SafetyState struct {
 	mu sync.RWMutex
 
 	ptzEnabled        bool
-	talkEnabled       bool
 	audioEnabled      bool
 	recordEnabled     bool
 	automationEnabled bool
@@ -36,7 +35,7 @@ type SafetySnapshot struct {
 	SafetyStopped     bool `json:"safety_stopped"`
 }
 
-// NewSafetyState 返回冷启动默认安全态：云台停用、对讲停用、录像停用、自动化停用。
+// NewSafetyState 返回冷启动默认安全态：云台停用、允许手动对讲、录像停用、自动化停用。
 func NewSafetyState() *SafetyState {
 	return &SafetyState{}
 }
@@ -52,7 +51,7 @@ func (s *SafetyState) PTZEnabled() bool {
 func (s *SafetyState) TalkEnabled() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return !s.stopLatched && s.talkEnabled
+	return !s.stopLatched
 }
 
 // AudioEnabled 返回声音采集是否允许开启。
@@ -104,20 +103,6 @@ func (s *SafetyState) SetPTZ(ctx context.Context, enabled bool) error {
 	return nil
 }
 
-// SetTalk 由人工管理员会话显式启用/停用对讲。
-func (s *SafetyState) SetTalk(ctx context.Context, enabled bool) error {
-	if _, err := RequireHumanSession(ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopLatched {
-		return model.ErrDisabled
-	}
-	s.talkEnabled = enabled
-	return nil
-}
-
 // SetRecord 由人工管理员会话显式启用/停用录像。
 func (s *SafetyState) SetRecord(ctx context.Context, enabled bool) error {
 	if _, err := RequireHumanSession(ctx); err != nil {
@@ -155,7 +140,6 @@ func (s *SafetyState) StopAll() {
 	defer s.mu.Unlock()
 	s.stopLatched = true
 	s.ptzEnabled = false
-	s.talkEnabled = false
 	s.audioEnabled = false
 	s.recordEnabled = false
 	s.automationEnabled = false
@@ -170,7 +154,6 @@ func (s *SafetyState) ResetToDefaults(ctx context.Context) error {
 	defer s.mu.Unlock()
 	s.stopLatched = false
 	s.ptzEnabled = false
-	s.talkEnabled = false
 	s.audioEnabled = false
 	s.recordEnabled = false
 	s.automationEnabled = false
@@ -183,7 +166,7 @@ func (s *SafetyState) Snapshot() SafetySnapshot {
 	defer s.mu.RUnlock()
 	return SafetySnapshot{
 		PTZEnabled:        !s.stopLatched && s.ptzEnabled,
-		TalkEnabled:       !s.stopLatched && s.talkEnabled,
+		TalkEnabled:       !s.stopLatched,
 		AudioEnabled:      !s.stopLatched && s.audioEnabled,
 		RecordEnabled:     !s.stopLatched && s.recordEnabled,
 		AutomationEnabled: !s.stopLatched && s.automationEnabled,

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 )
 
@@ -170,7 +171,41 @@ func (a *XiaomiAdapter) Close() error {
 func (a *XiaomiAdapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
 
 func (a *XiaomiAdapter) Talk(ctx context.Context, on bool) error {
-	return a.relayTalk.Talk(ctx, on)
+	if !on {
+		return a.relayTalk.Talk(ctx, false)
+	}
+	// 对讲前幂等刷新小米源，避免 go2rtc 在设备断流后仍保留失效会话。
+	// 保留无设备地址的单元测试注入路径，由 RelayTalk 直接模拟媒体服务。
+	var err error
+	if strings.TrimSpace(a.deviceID) != "" {
+		prepareCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = a.registerSource(prepareCtx)
+		cancel()
+		if err != nil {
+			diagnostics.Record("xiaomi", "error", "对讲前刷新媒体源失败: "+err.Error())
+			return err
+		}
+	}
+	err = a.relayTalk.Talk(ctx, true)
+	if err == nil {
+		diagnostics.Record("xiaomi", "info", "小米对讲已建立")
+		return nil
+	}
+	diagnostics.Record("xiaomi", "error", "小米对讲首次建立失败: "+err.Error())
+	// 设备偶发断流时重新登记一次源再重试，最多两次，避免形成重连风暴。
+	if ctx.Err() != nil {
+		return err
+	}
+	if retryErr := a.registerSource(ctx); retryErr != nil {
+		diagnostics.Record("xiaomi", "error", "小米对讲重试刷新媒体源失败: "+retryErr.Error())
+		return err
+	}
+	if retryErr := a.relayTalk.Talk(ctx, true); retryErr != nil {
+		diagnostics.Record("xiaomi", "error", "小米对讲重试失败: "+retryErr.Error())
+		return retryErr
+	}
+	diagnostics.Record("xiaomi", "info", "小米对讲重试后已建立")
+	return nil
 }
 
 func (a *XiaomiAdapter) WriteTalkAudio(ctx context.Context, audio []byte) error {

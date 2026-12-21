@@ -50,14 +50,14 @@ func TestPTZRequiresHumanSession(t *testing.T) {
 	}
 }
 
-// TestTalkRequiresHumanSession 验证对讲无人工会话时拒绝，且冷启动默认关闭。
+// TestTalkRequiresHumanSession 验证对讲无人工会话时拒绝，冷启动允许人工发起。
 func TestTalkRequiresHumanSession(t *testing.T) {
 	controller := NewTalkController(testAdapters(), NewSafetyState(), model.SafetyConfig{}, nil)
 	if err := controller.Start(context.Background(), "dev"); !errors.Is(err, model.ErrUnauthorized) {
 		t.Fatalf("无会话对讲调用应被拒绝，实际: %v", err)
 	}
 	ctx := WithHumanSession(context.Background(), "admin", model.RoleAdmin)
-	if err := controller.Start(ctx, "dev"); !errors.Is(err, model.ErrDisabled) {
-		t.Fatalf("冷启动应拒绝对讲，实际: %v", err)
+	if err := controller.Start(ctx, "dev"); err != nil {
+		t.Fatalf("冷启动对讲调用不应被安全开关阻止，实际: %v", err)
 	}
 }

@@ -23,7 +23,7 @@
     var s = CH.store.state.settings;
     return {
       ptz: s.safetyStopped || !s.ptzEnabled,
-      talk: s.safetyStopped || !s.talkEnabled,
+      talk: s.safetyStopped,
       record: s.safetyStopped || !s.recordEnabled,
       automation: s.safetyStopped || !s.automationEnabled
     };
@@ -49,7 +49,6 @@
           CH.store.updateSettings({
             safetyStopped: true,
             ptzEnabled: false,
-            talkEnabled: false,
             recordEnabled: false,
             automationEnabled: false
           });
@@ -68,7 +67,7 @@
     if (!CH.auth.requireAdmin('恢复安全默认')) return;
     CH.ui.confirm({
       title: '恢复安全默认状态？',
-      message: '将解除停用锁存，但云台、对讲、声音采集与录像仍保持停用，需要时请逐项手动启用。',
+      message: '将解除停用锁存，可按住说话，录像与自动化仍保持停用。',
       confirmText: '恢复默认',
       danger: false,
       icon: 'lock',
@@ -83,14 +82,13 @@
           CH.store.updateSettings({
             safetyStopped: false,
             ptzEnabled: false,
-            talkEnabled: false,
             recordEnabled: false,
             automationEnabled: false
           });
           CH.store.set({ talkActiveDeviceId: null, lastAction: '已恢复安全默认状态' }, 'safety');
           CH.ui.toast(res && res.demo
             ? '演示模式：已恢复界面安全默认，指令未下发设备'
-            : '已恢复安全默认：执行器仍停用，需逐项启用', 'ok');
+            : '已恢复手动对讲，录像和自动化仍关闭', 'ok');
           CH.router.render();
         });
       }

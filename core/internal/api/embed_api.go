@@ -379,7 +379,7 @@ func (s *Server) handleEmbedPTZ(w http.ResponseWriter, r *http.Request, id, toke
 }
 
 // handleEmbedTalk 发起/结束对讲。
-// 对讲默认关闭且由 SafetyState.TalkEnabled() 统一把关；令牌无法绕过一键安全停。
+// 手动对讲由 SafetyState.TalkEnabled() 统一把关；令牌无法绕过一键安全停。
 // 会话有硬超时（TalkMaxDuration）自动结束并释放音频链路，避免残留拾音。
 func (s *Server) handleEmbedTalk(w http.ResponseWriter, r *http.Request, id, tokenID string) {
 	var body struct {
