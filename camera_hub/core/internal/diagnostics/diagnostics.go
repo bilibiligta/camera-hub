@@ -1,9 +1,11 @@
 package diagnostics
 
 import (
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Entry is a local, bounded diagnostic event. It intentionally contains only
@@ -22,10 +24,31 @@ var ring = struct {
 	items []Entry
 }{items: make([]Entry, 0, maxEntries)}
 
+// 外部库的错误可能包含完整媒体地址、请求头或多行 SDP。敏感行只保留错误类别。
+var sensitive = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\bsips?:|\b(?:bearer|basic|authorization|cookie|password|passwd|access_token|token|api[_-]?key|secret|pwd)\b["']?\s*[:= ]|\bv=0(?:\s|$)|\bm=(?:audio|video)\b`)
+
+func summary(message string) string {
+	message = strings.TrimSpace(message)
+	if i := strings.IndexAny(message, "\r\n"); i >= 0 {
+		message = message[:i]
+	}
+	if loc := sensitive.FindStringIndex(message); loc != nil {
+		message = message[:loc[0]] + "[已隐藏敏感内容]"
+	}
+	if len(message) > 240 {
+		n := 240
+		for n > 0 && !utf8.RuneStart(message[n]) {
+			n--
+		}
+		message = message[:n] + "…"
+	}
+	return message
+}
+
 func Record(area, level, message string) {
 	area = strings.TrimSpace(area)
 	level = strings.TrimSpace(level)
-	message = strings.TrimSpace(message)
+	message = summary(message)
 	if area == "" {
 		area = "system"
 	}
@@ -35,9 +58,7 @@ func Record(area, level, message string) {
 	if message == "" {
 		message = "未知错误"
 	}
-	if len(message) > 240 {
-		message = message[:240] + "…"
-	}
+
 	ring.Lock()
 	ring.items = append(ring.items, Entry{Time: time.Now().Format(time.RFC3339), Area: area, Level: level, Error: message})
 	if len(ring.items) > maxEntries {

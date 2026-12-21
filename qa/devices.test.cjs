@@ -200,7 +200,7 @@ test('小米编辑向导只改地址和型号，保留设备 ID、名称、开�
   await flush();
   assert.deepEqual(p.saved,[['update','original',{
     id:'original',name:'保留名称',protocol:'xiaomi',enabled:false,
-    capabilities:{audio:true,ptz:false,talk:false,record:true,events:true},
+    capabilities:{audio:true,ptz:false,talk:true,record:true,events:true},
     transcode_h264:false,xiaomi_device_id:stream,xiaomi_model:'sample'
   }]]);
 });
@@ -271,7 +271,8 @@ for (const protocol of ['rtsp','onvif','xiaomi','xm','gb28181']) {
     assert.deepEqual(p.saved,[['update','original',{
       id:'original',name:'变更名称',protocol,enabled:false,
       ...(protocol === 'onvif' ? {onvif_low_preview:false} : {}),
-      capabilities:{audio:true,ptz:false,talk:false,record:true,events:true},
+      ...(['rtsp','onvif'].includes(protocol) ? {talk_protocol:'rtsp'} : {}),
+      capabilities:{audio:true,ptz:false,talk:true,record:true,events:true},
       transcode_h264:false
     }]]);
   });
@@ -399,7 +400,9 @@ test('新建设备仅提交所选协议的字段，并保留用户设置的转�
     const {capabilities, ...submitted} = config;
     assert.equal(capabilities.audio,true);
     assert.equal(capabilities.record,true);
+    assert.equal(capabilities.talk,true);
     assert.deepEqual(submitted,{name:'模拟设备',enabled:true,protocol,transcode_h264:protocol!=='xiaomi',
+      ...(protocol === 'rtsp' ? {talk_protocol:'rtsp'} : {}),
       ...(protocol === 'onvif' ? {talk_protocol:'rtsp', onvif_low_preview:false} : {}), ...fields});
   }
 });
@@ -439,11 +442,6 @@ test('ONVIF 低清预览可独立启用或关闭，保留原始 Profile 和转�
   assert.equal(p.CH.normalizeDevice({Protocol:'rtsp',ONVIFLowPreview:true}).ONVIFLowPreview, false);
 });
 
-function setTalk(p, enabled) {
-  const toggle = p.find('[name="cap-Talk"]');
-  toggle.checked = enabled;
-  toggle.dispatch('change');
-}
 
 for (const protocol of ['rtsp', 'onvif']) {
   test(protocol + ' 新建可选择 MULTITRANS，刷新卡片与编辑表单保留回传方式', async () => {
@@ -458,16 +456,13 @@ for (const protocol of ['rtsp', 'onvif']) {
     } else p.find('#dev-rtsp_url').value = 'rtsp://camera.invalid/main';
     const way = p.find('#dev-talk_protocol');
     assert.equal(way.value, 'rtsp');
-    assert.equal(way.disabled, protocol === 'rtsp');
+    assert.equal(way.disabled, false);
     const help = p.find('#dev-talk-help');
     assert.equal(way.attrs['aria-describedby'], help.attrs.id);
     assert.match(p.find('[data-talk-fields]').innerHTML || p.form.innerHTML, /私网地址.*RTSP 端口.*本地账号/);
-    setTalk(p, true);
     assert.equal(way.disabled, false);
     way.change('multitrans');
-    setTalk(p, false);
-    assert.equal(way.disabled, true);
-    setTalk(p, true);
+    assert.equal(p.find('[name="cap-Talk"]'), null);
     assert.equal(way.value, 'multitrans');
     p.confirm();
     await flush();
@@ -497,26 +492,21 @@ for (const protocol of ['rtsp', 'onvif']) {
     assert.equal(p.CH.store.state.devices[0].TalkProtocol, 'rtsp');
   });
 
-  test(protocol + ' 关闭对讲时忽略方式字段，重新开启可用原选择', async () => {
-    const device = {capabilities:{talk:true}, talk_protocol:'multitrans', enabled:true};
-    const p = page(protocol, {loadDevices: async () => [{...device, ...p.saved[0][2]}]}, device);
-    setTalk(p, false);
+  test(protocol + ' 旧设备保存时可直接使用对讲方式，无独立开关', async () => {
+    const p = page(protocol, {}, {capabilities:{talk:false}, talk_protocol:'multitrans'});
+    assert.equal(p.find('[name="cap-Talk"]'), null);
+    assert.equal(p.find('#dev-talk_protocol').disabled, false);
+    p.find('#dev-talk_protocol').change('multitrans');
     p.confirm();
     await flush();
-    assert.equal('talk_protocol' in p.saved[0][2], false);
-    assert.equal(p.saved[0][2].capabilities.talk, false);
-    assert.match(p.doc.getElementById('main').innerHTML, /<dt>对讲方式<\/dt><dd>未启用<\/dd>/);
-    p.doc.querySelector('[data-edit]').click();
-    assert.equal(p.find('#dev-talk_protocol').disabled, true);
-    setTalk(p, true);
-    assert.equal(p.find('#dev-talk_protocol').value, 'multitrans');
+    assert.equal(p.saved[0][2].capabilities.talk, true);
+    assert.equal(p.saved[0][2].talk_protocol, 'multitrans');
   });
 }
 
 test('切换接入协议后不沿用上个设备的对讲方式，非 RTSP 和 ONVIF 设备不携带该字段', async () => {
   for (const protocol of ['gb28181','xiaomi','xm']) {
     const p = page();
-    setTalk(p, true);
     p.find('#dev-talk_protocol').change('multitrans');
     p.find('#dev-protocol').change(protocol);
     assert.equal(p.find('#dev-talk_protocol'), null);
@@ -526,7 +516,7 @@ test('切换接入协议后不沿用上个设备的对讲方式，非 RTSP 和 O
     p.find('#dev-talk_protocol').change('multitrans');
     p.find('#dev-protocol').change('rtsp');
     assert.equal(p.find('#dev-talk_protocol').value, 'rtsp');
-    assert.equal(p.find('#dev-talk_protocol').disabled, true);
+    assert.equal(p.find('#dev-talk_protocol').disabled, false);
     const edit = page(protocol, {}, {capabilities:{talk:true}, talk_protocol:'multitrans'});
     assert.equal(edit.CH.store.state.devices[0].TalkProtocol,'');
     assert.equal(edit.find('#dev-talk_protocol'),null);

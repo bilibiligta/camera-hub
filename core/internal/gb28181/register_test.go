@@ -463,3 +463,55 @@ func TestTalkReject(t *testing.T) {
 		}
 	}
 }
+
+func TestBroadcastInviteCanBeInterrupted(t *testing.T) {
+	for _, action := range []string{"release", "shutdown", "offline"} {
+		t.Run(action, func(t *testing.T) {
+			cam := loopback(t, "udp4")
+			cam.register()
+			cam.catalog()
+			ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+			ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+			result := make(chan error, 1)
+			go func() { result <- cam.svc.Talk(ctx, testChannel, true) }()
+			cam.wait("MESSAGE", "<CmdType>Broadcast</CmdType>")
+			stopped := make(chan error, 1)
+			go func() {
+				switch action {
+				case "shutdown":
+					stopped <- cam.svc.Stop()
+				case "offline":
+					cam.svc.stopDeviceTalks(testDevice)
+					stopped <- nil
+				default:
+					if err := cam.svc.Talk(ctx, testChannel, true); !errors.Is(err, model.ErrConflict) {
+						stopped <- errors.New("duplicate invite was not rejected")
+						return
+					}
+					stopped <- cam.svc.Talk(ctx, testChannel, false)
+				}
+			}()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("blocked by pending invite")
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, model.ErrDisabled) {
+					t.Fatalf("unexpected result: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("invite did not terminate")
+			}
+			cam.svc.talkMu.Lock()
+			defer cam.svc.talkMu.Unlock()
+			if len(cam.svc.pendingVoice)+len(cam.svc.broadcasts)+len(cam.svc.talks) != 0 {
+				t.Fatal("voice state leaked")
+			}
+		})
+	}
+}

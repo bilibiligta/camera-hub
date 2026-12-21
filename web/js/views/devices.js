@@ -322,7 +322,7 @@
   function capabilityFields(d) {
     var caps = (d && d.Capabilities) || {Record: true, Audio: true};
     var items = [
-      ['PTZ', '云台'], ['Audio', '声音'], ['Talk', '对讲'], ['Record', '录像'], ['Events', '事件']
+      ['PTZ', '云台'], ['Audio', '声音'], ['Record', '录像'], ['Events', '事件']
     ];
     return '<div class="field mt-3"><label>设备能力</label><div class="row" style="flex-wrap:wrap;gap:10px">' +
       items.map(function (it) {
@@ -338,7 +338,7 @@
       '<select id="dev-talk_protocol" name="talk_protocol" aria-describedby="dev-talk-help">' +
       '<option value="rtsp"' + (multitrans ? '' : ' selected') + '>标准 RTSP 回传（默认）</option>' +
       '<option value="multitrans"' + (multitrans ? ' selected' : '') + '>MULTITRANS（部分水星、TP-Link 国行机型）</option>' +
-      '</select><p id="dev-talk-help" class="field-hint">勾选「对讲」后可选。MULTITRANS 仅支持局域网内的 rtsp:// 私网地址，使用同一台摄像头的 RTSP 端口和本地账号密码。</p></div>';
+      '</select><p id="dev-talk-help" class="field-hint">实际回传能力取决于设备。MULTITRANS 仅支持局域网内的 rtsp:// 私网地址，使用同一台摄像头的 RTSP 端口和本地账号密码。</p></div>';
   }
 
   function fieldHTML(f, editing) {
@@ -425,13 +425,6 @@
       confirmText: editing ? '保存修改' : '添加设备',
       body: body,
       onOpen: function (modal) {
-        var talk = modal.querySelector('[name="cap-Talk"]');
-        function updateTalk() {
-          var field = modal.querySelector('[name="talk_protocol"]');
-          if (field) field.disabled = !talk.checked;
-        }
-        talk.addEventListener('change', updateTalk);
-        updateTalk();
         function bindWizard() {
           var find = modal.querySelector('#find-onvif');
           if (find) find.addEventListener('click', async function () {
@@ -482,11 +475,11 @@
           modal.querySelector('[data-protocol-fields]').innerHTML = protocolFieldsHTML(select.value, null);
           modal.querySelector('[data-talk-fields]').innerHTML = talkFields(select.value, null);
           modal.querySelector('[data-device-error]').textContent = '';
-          ['PTZ', 'Talk', 'Events'].forEach(function (cap) {
+          ['PTZ', 'Events'].forEach(function (cap) {
             modal.querySelector('[name="cap-' + cap + '"]').checked =
               ['onvif', 'xm', 'gb28181'].includes(select.value) || (select.value === 'xiaomi' && cap !== 'Events');
           });
-          updateTalk();
+
           bindWizard();
         });
       },
@@ -507,7 +500,7 @@
           capabilities: {
             ptz: !!modal.querySelector('[name="cap-PTZ"]').checked,
             audio: !!modal.querySelector('[name="cap-Audio"]').checked,
-            talk: !!modal.querySelector('[name="cap-Talk"]').checked,
+            talk: true,
             record: !!modal.querySelector('[name="cap-Record"]').checked,
             events: !!modal.querySelector('[name="cap-Events"]').checked
           }
@@ -540,7 +533,7 @@
             else return fail('高级配置第 ' + (n+1) + ' 行参数不支持');
           }
         }
-        if (canChooseTalk(selectedProtocol) && payload.capabilities.talk) {
+        if (canChooseTalk(selectedProtocol)) {
           var method = modal.querySelector('[name="talk_protocol"]').value;
           if (method !== 'rtsp' && method !== 'multitrans') return fail('请选择对讲方式');
           payload.talk_protocol = method;

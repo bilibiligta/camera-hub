@@ -19,7 +19,7 @@ import (
 func (s *Service) PTZ(ctx context.Context, id string, cmd model.PTZCommand) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			diagnostics.Record("gb28181", "error", fmt.Sprintf("PTZ panic recovered: %v", r))
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("PTZ panic recovered: %T", r))
 			err = errors.New("国标云台服务异常，已保护性恢复")
 		}
 	}()
@@ -72,11 +72,16 @@ func talkRejection(err error) (string, bool) {
 	return "音频邀请未成功，请检查 SIP 连接或手动选择语音广播", false
 }
 
+type voiceInvite struct {
+	device string
+	cancel context.CancelFunc
+}
+
 // Talk 通过独立的 SIP 音频会话传输 PCMA，视频预览不受启停影响。
 func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			diagnostics.Record("gb28181", "error", fmt.Sprintf("Talk panic recovered: %v", r))
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("Talk panic recovered: %T", r))
 			err = errors.New("国标对讲服务异常，已保护性恢复")
 		}
 	}()
@@ -92,6 +97,10 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 	s.talkMu.Lock()
 	defer s.talkMu.Unlock()
 	if !on {
+		if pending, ok := s.pendingVoice[id]; ok {
+			pending.cancel()
+			return nil
+		}
 		if err := s.endVoice(id); err != nil {
 			return errors.New("结束国标对讲失败")
 		}
@@ -105,7 +114,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 		diagnostics.Record("gb28181", "error", "通道 "+id+" 不在线: "+err.Error())
 		return err
 	}
-	if s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
+	if _, waiting := s.pendingVoice[id]; waiting || s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
 	mode := ctx.Value(model.TalkModeKey{})
@@ -123,19 +132,39 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			diagnostics.Record("gb28181", "error", "通道 "+id+" 发送语音广播通知失败: "+err.Error())
 			return errors.New("国标语音广播通知发送失败，请检查设备注册状态")
 		}
-		select {
-		case <-h.Ready():
-			if ctx.Err() == nil && s.snapshotRunning() {
-				s.broadcasts[id], s.talks[id] = frames, deviceID
-				return nil
-			}
-		case <-ctx.Done():
-		case <-time.After(8 * time.Second):
+		// 保留本通道的占用标记，等待回邀期间放开全局锁，使其他通道能发送音频或停止。
+		wait, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s.pendingVoice[id] = voiceInvite{device: deviceID, cancel: cancel}
+		defer delete(s.pendingVoice, id)
+		s.mu.RLock()
+		service := s.ctx
+		s.mu.RUnlock()
+		ready := false
+		if service != nil {
+			func() {
+				s.talkMu.Unlock()
+				defer s.talkMu.Lock()
+				select {
+				case <-h.Ready():
+					ready = true
+				case <-wait.Done():
+				case <-service.Done():
+				case <-time.After(8 * time.Second):
+				}
+			}()
+		}
+		if ready && wait.Err() == nil && service.Err() == nil && s.snapshotRunning() {
+			s.broadcasts[id], s.talks[id] = frames, deviceID
+			return nil
 		}
 		_ = s.server.StopBroadcast(deviceID)
-		if ctx.Err() != nil {
-			diagnostics.Record("gb28181", "error", "通道 "+id+" 语音广播被取消")
-			return ctx.Err()
+		if wait.Err() != nil {
+			diagnostics.Record("gb28181", "info", "通道 "+id+" 语音广播被取消")
+			return wait.Err()
+		}
+		if service == nil || service.Err() != nil {
+			return model.ErrDisabled
 		}
 		diagnostics.Record("gb28181", "error", "通道 "+id+" 未收到语音广播音频邀请")
 		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
@@ -164,7 +193,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			diagnostics.Record("gb28181", "error", fmt.Sprintf("WriteTalkAudio panic recovered: %v", r))
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("WriteTalkAudio panic recovered: %T", r))
 			err = errors.New("国标音频服务异常，已保护性恢复")
 		}
 	}()
@@ -234,6 +263,11 @@ func (s *Service) endVoice(id string) error {
 func (s *Service) stopDeviceTalks(deviceID string) {
 	s.talkMu.Lock()
 	defer s.talkMu.Unlock()
+	for _, pending := range s.pendingVoice {
+		if deviceID == "" || pending.device == deviceID {
+			pending.cancel()
+		}
+	}
 	for id, dev := range s.talks {
 		if deviceID == "" || dev == deviceID {
 			_ = s.endVoice(id)

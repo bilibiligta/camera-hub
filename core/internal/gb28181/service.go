@@ -77,19 +77,20 @@ type playState struct {
 // Service 是国标平台端（SIP UAS）的生命周期封装。
 // 安全边界：告警只转提醒，人工控制与注册、点流、告警路径分离。
 type Service struct {
-	cfg        model.GB28181Config
-	store      *MemoryStore
-	devices    *platform.DeviceManager
-	sessions   *platform.SessionManager
-	server     *gbsip.Server
-	bus        *gbsip.EventBus
-	source     *mediaSource
-	ptz        *platform.PTZController
-	talkMu     sync.Mutex
-	talks      map[string]string
-	broadcasts map[string]chan []byte
-	registrar  StreamRegistrar
-	sink       EventSink
+	cfg          model.GB28181Config
+	store        *MemoryStore
+	devices      *platform.DeviceManager
+	sessions     *platform.SessionManager
+	server       *gbsip.Server
+	bus          *gbsip.EventBus
+	source       *mediaSource
+	ptz          *platform.PTZController
+	talkMu       sync.Mutex
+	pendingVoice map[string]voiceInvite
+	talks        map[string]string
+	broadcasts   map[string]chan []byte
+	registrar    StreamRegistrar
+	sink         EventSink
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -118,16 +119,17 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 	}
 
 	s := &Service{
-		cfg:        cfg,
-		store:      newMemoryStore(),
-		devices:    platform.NewDeviceManager(heartbeat),
-		sessions:   platform.NewSessionManager(platform.NewPortManager(uint16(lo), uint16(hi)), cfg.ServerID),
-		registrar:  registrar,
-		sink:       sink,
-		plays:      make(map[string]*playState),
-		talks:      make(map[string]string),
-		broadcasts: make(map[string]chan []byte),
-		alarm:      make(chan gbsip.Event, 32),
+		cfg:          cfg,
+		store:        newMemoryStore(),
+		devices:      platform.NewDeviceManager(heartbeat),
+		sessions:     platform.NewSessionManager(platform.NewPortManager(uint16(lo), uint16(hi)), cfg.ServerID),
+		registrar:    registrar,
+		sink:         sink,
+		plays:        make(map[string]*playState),
+		talks:        make(map[string]string),
+		pendingVoice: make(map[string]voiceInvite),
+		broadcasts:   make(map[string]chan []byte),
+		alarm:        make(chan gbsip.Event, 32),
 	}
 	s.source = newMediaSource(cfg.StreamSourceListen)
 	s.server = gbsip.NewServer(sipConfig(cfg), s.devices, s.sessions, s.store)
