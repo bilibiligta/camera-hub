@@ -103,7 +103,7 @@
           CH.icon('mic') + '<span>按住说话</span>' +
         '</button>' +
         '<div class="ptt-status mt-3">麦克风未启用</div>' +
-        '<div style="display:none"><input id="talk-volume" type="range" value="' + s.settings.talkVolume + '"><span id="talk-volume-label"></span></div>' +
+        '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="talk-volume">对讲音量</label><span class="mono" id="talk-volume-label">' + s.settings.talkVolume + '%</span></div><input id="talk-volume" type="range" min="0" max="100" value="' + s.settings.talkVolume + '"' + (CH.auth.isAdmin() ? '' : ' disabled') + '></div>' +
         (stopped ? '<div class="mt-3">' + CH.ui.infoHint(
           '当前已通过安全停用暂停对讲，恢复后可按住说话。', '', '对讲状态说明') +
           '<span class="small muted"> 对讲状态说明</span></div>' : '') +
