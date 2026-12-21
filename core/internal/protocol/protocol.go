@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 
 	"camera-hub/internal/model"
 )
@@ -25,6 +27,56 @@ type Adapter interface {
 	Talk(ctx context.Context, on bool) error
 	// Events 返回设备事件流；不支持事件的适配器返回 ErrUnsupported。
 	Events(ctx context.Context) (<-chan model.Event, error)
+}
+
+// MediaBackend 描述协议适配器所需的最小媒体能力。
+// Go2RTCClient 是当前内置实现，但接口允许后续为原生 RTSP、GB28181
+// 或厂商私有媒体服务提供独立后端，避免新协议绑定到 go2rtc。
+type MediaBackend interface {
+	EnsureStream(context.Context, string, string) error
+	DeleteStream(context.Context, string) error
+	StreamURL(string) string
+	RelayURL(string) (string, error)
+}
+
+// CustomAdapterFactory 用于注册厂商私有协议。注册发生在进程启动阶段，
+// 凭据仍由 DeviceConfig 管理，不会写入日志或上传到第三方服务。
+type CustomAdapterFactory func(model.DeviceConfig, *http.Client, *Go2RTCClient) (Adapter, error)
+
+var customFactories = struct {
+	sync.RWMutex
+	items map[string]CustomAdapterFactory
+}{items: make(map[string]CustomAdapterFactory)}
+
+// RegisterCustomAdapterFactory 注册一个额外协议适配器。
+// 协议名使用小写字母、数字、下划线和短横线，不能覆盖内置协议。
+func RegisterCustomAdapterFactory(name string, factory CustomAdapterFactory) error {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || factory == nil {
+		return fmt.Errorf("私有协议名称和适配器工厂不能为空")
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return fmt.Errorf("私有协议名称包含无效字符")
+		}
+	}
+	switch model.Protocol(name) {
+	case model.ProtocolRTSP, model.ProtocolONVIF, model.ProtocolGB28181, model.ProtocolXiaomi, model.ProtocolXM:
+		return fmt.Errorf("不能覆盖内置协议 %q", name)
+	}
+	customFactories.Lock()
+	defer customFactories.Unlock()
+	if _, exists := customFactories.items[name]; exists {
+		return fmt.Errorf("私有协议 %q 已注册", name)
+	}
+	customFactories.items[name] = factory
+	return nil
+}
+
+func customAdapterFactory(name string) CustomAdapterFactory {
+	customFactories.RLock()
+	defer customFactories.RUnlock()
+	return customFactories.items[strings.ToLower(strings.TrimSpace(name))]
 }
 
 // Closer 是可选扩展：适配器持有资源（如小米 H.265 转码额度）时必须实现，
@@ -78,6 +130,9 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 	}
 	if cfg.ONVIFLowPreview && cfg.Protocol != model.ProtocolONVIF {
 		return nil, fmt.Errorf("%w: 仅 ONVIF 设备可设置低清预览", model.ErrUnsupported)
+	}
+	if factory := customAdapterFactory(string(cfg.Protocol)); factory != nil {
+		return factory(cfg, httpClient, go2rtc)
 	}
 	switch cfg.Protocol {
 	case model.ProtocolXM:

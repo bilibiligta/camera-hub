@@ -36,7 +36,7 @@
 
 ## 开发和维护
 
-[架构与数据流](docs/ARCHITECTURE.md) · [本地分析与事件](docs/ALGORITHM.md) · [嵌入卡片](docs/EMBED_CARDS.md)
+[架构与数据流](docs/ARCHITECTURE.md) · [需求与进度](docs/REQUIREMENTS.md) · [本地分析与事件](docs/ALGORITHM.md) · [嵌入卡片](docs/EMBED_CARDS.md)
 
 Go 核心位于 `core/`，浏览器前端位于 `web/`。加载项从 `camera_hub/` 构建，使用其中的预编译核心、go2rtc 和前端副本。修改源码后需同步构建产物。使用 Go 1.26.6 和 Node.js 20+，从仓库根目录运行基础检查。
 
