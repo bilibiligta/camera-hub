@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"camera-hub/internal/control"
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"github.com/mickeyzzc/gb28181-go/platform"
 )
@@ -88,33 +89,25 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	}
 	deviceID, err := s.onlineChannel(id)
 	if err != nil {
+		diagnostics.Record("gb28181", "error", "通道 "+id+" 不在线: "+err.Error())
 		return err
 	}
 	if s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
 	mode := ctx.Value(model.TalkModeKey{})
-	var directFailure string
-	if mode != model.TalkBroadcast {
-		if err := s.server.StartTalk(id, deviceID, id); err != nil {
-			reason, compatible := talkRejection(err)
-			if mode != model.TalkAuto || !compatible {
-				return errors.New("国标" + reason)
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			directFailure = reason + "，"
-		}
-	}
-	if mode == model.TalkBroadcast || directFailure != "" {
-		channels := s.devices.Channels(deviceID)
-		if len(channels) != 1 || channels[0].ID != id {
+	channels := s.devices.Channels(deviceID)
+	single := len(channels) == 1 && channels[0].ID == id
+	if mode == model.TalkBroadcast || (mode == model.TalkAuto && single) {
+		if !single {
+			diagnostics.Record("gb28181", "error", "设备 "+deviceID+" 有多个通道，无法使用语音广播")
 			return errors.New("设备级语音广播仅适用于单通道设备，请核对目录")
 		}
+		diagnostics.Record("gb28181", "info", "通道 "+id+" 尝试 SIP 语音广播")
 		frames := make(chan []byte, 16)
 		h, err := s.server.StartBroadcast(deviceID, s.cfg.ServerID, frames)
 		if err != nil {
+			diagnostics.Record("gb28181", "error", "通道 "+id+" 发送语音广播通知失败: "+err.Error())
 			return errors.New("国标语音广播通知发送失败，请检查设备注册状态")
 		}
 		select {
@@ -128,9 +121,17 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 		}
 		_ = s.server.StopBroadcast(deviceID)
 		if ctx.Err() != nil {
+			diagnostics.Record("gb28181", "error", "通道 "+id+" 语音广播被取消")
 			return ctx.Err()
 		}
-		return errors.New(directFailure + "国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
+		diagnostics.Record("gb28181", "error", "通道 "+id+" 未收到语音广播音频邀请")
+		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
+	}
+	diagnostics.Record("gb28181", "info", "通道 "+id+" 尝试 SIP 点对点音频会话")
+	if err := s.server.StartTalk(id, deviceID, id); err != nil {
+		reason, _ := talkRejection(err)
+		diagnostics.Record("gb28181", "error", "通道 "+id+" SIP 点对点失败: "+reason)
+		return errors.New("国标" + reason)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = s.server.StopTalk(id)
@@ -138,8 +139,10 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	}
 	if !s.snapshotRunning() {
 		_ = s.server.StopTalk(id)
+		diagnostics.Record("gb28181", "error", "通道 "+id+" 建立对讲后服务已停止")
 		return model.ErrDisabled
 	}
+	diagnostics.Record("gb28181", "info", "通道 "+id+" SIP 点对点音频会话已建立")
 	s.talks[id] = deviceID
 	return nil
 }
@@ -190,12 +193,23 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) er
 
 // Caller holds talkMu.
 func (s *Service) endVoice(id string) error {
+	deviceID := s.talks[id]
 	defer delete(s.talks, id)
 	if s.broadcasts[id] != nil {
 		delete(s.broadcasts, id)
-		return s.server.StopBroadcast(s.talks[id])
+		if err := s.server.StopBroadcast(deviceID); err != nil {
+			diagnostics.Record("gb28181", "error", "通道 "+id+" 停止语音广播失败: "+err.Error())
+			return err
+		}
+		diagnostics.Record("gb28181", "info", "通道 "+id+" 语音广播已结束")
+		return nil
 	}
-	return s.server.StopTalk(id)
+	if err := s.server.StopTalk(id); err != nil {
+		diagnostics.Record("gb28181", "error", "通道 "+id+" 停止 SIP 对讲失败: "+err.Error())
+		return err
+	}
+	diagnostics.Record("gb28181", "info", "通道 "+id+" SIP 对讲已结束")
+	return nil
 }
 
 func (s *Service) stopDeviceTalks(deviceID string) {

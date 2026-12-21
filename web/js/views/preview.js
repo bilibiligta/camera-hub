@@ -31,7 +31,7 @@
     var stopped = CH.safety.stopped();
     var night = CH.store.isNight();
     var maxVol = CH.store.effectiveMaxVolume();
-    var talkOn = s.settings.talkEnabled && !stopped;
+    var talkOn = !stopped;
     if (!d.SubStreamURL) s.streamProfile = 'main';
     var previewAudioEnabled = CH.WebRTCPlayer && CH.WebRTCPlayer.isAudioEnabled(d.ID);
 
@@ -101,13 +101,13 @@
           '<span class="small muted"> 控制锁说明</span></div>' +
       '</section>';
 
-    var mode = d.Protocol === 'gb28181' ? '<option value="auto">自动（单通道可转广播）</option><option value="">SIP 直连</option><option value="gb-broadcast">语音广播（单通道）</option>' :
+    var mode = d.Protocol === 'gb28181' ? '<option value="auto">自动（单通道优先广播）</option><option value="">SIP 直连</option><option value="gb-broadcast">语音广播（单通道）</option>' :
       d.Protocol === 'onvif' && d.TalkProtocol !== 'multitrans' ? '<option value="auto">自动（标准或独立连接）</option><option value="">标准回传</option><option value="rtsp-separate">独立 RTSP 连接</option>' : '';
     var talkPanel =
       '<section class="card card-pad">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲</h2>' +
           (mode ? '<select id="talk-mode" aria-label="对讲方式">' + mode + '</select>' : '') +
-          '<span id="talk-badge" class="badge">' + (talkOn ? '等待画面' : '对讲已关闭') + '</span>' +
+          '<span id="talk-badge" class="badge">等待画面</span>' +
         '</div>' +
         '<button class="ptt-button mt-3" id="ptt-button" type="button" disabled>' +
           CH.icon('mic') + '<span>按住说话</span>' +
@@ -125,9 +125,9 @@
           '<strong>夜间时段（' + s.settings.nightStart + '–' + s.settings.nightEnd + '）：</strong>最大音量已限制为 ' +
           s.settings.talkMaxNight + '%，请尽量降低音量，避免打扰家人。', 'warn', '夜间音量说明') +
           '<span class="small muted"> 夜间音量说明</span></div>' : '') +
-        (talkOn ? '' : '<div class="mt-3">' + CH.ui.infoHint(
-          '对讲当前已关闭。管理员可在设置页手动开启。', '', '对讲状态说明') +
-          '<span class="small muted"> 对讲状态说明</span></div>') +
+        (stopped ? '<div class="mt-3">' + CH.ui.infoHint(
+          '当前已通过安全停用暂停对讲，恢复后可按住说话。', '', '对讲状态说明') +
+          '<span class="small muted"> 对讲状态说明</span></div>' : '') +
       '</section>';
 
     var infoPanel =
@@ -206,7 +206,7 @@
   function talkGate() {
     var d = device();
     if (!d || !d.Capabilities.Talk) return '当前设备不支持对讲';
-    if (CH.safety.stopped() || !CH.store.state.settings.talkEnabled) return '对讲已关闭';
+    if (CH.safety.stopped()) return '对讲已通过安全停用';
     if (!CH.auth.isAdmin()) return '需要管理员会话';
     if (!isLive()) return '等待可用画面';
     if (!talkSession && stopping.has(d.ID)) return '正在停止云台';

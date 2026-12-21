@@ -37,6 +37,7 @@ func (s *Server) handleWebRTCSignal(w http.ResponseWriter, r *http.Request, id s
 
 	name, _, err := s.hub.previewStream(r.Context(), id, r.URL.Query().Get("profile"))
 	if err != nil {
+		recordDiagnostic("webrtc", "error", sanitizeStreamError(err))
 		if errors.Is(err, model.ErrDisabled) || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrUnsupported) {
 			handleError(w, err)
 		} else {
@@ -83,6 +84,7 @@ func (s *Server) signalStream(w http.ResponseWriter, r *http.Request, name strin
 
 	resp, err := client.Do(req)
 	if err != nil {
+		recordDiagnostic("webrtc", "error", "连接 go2rtc 失败: "+sanitizeStreamError(err))
 		writeError(w, http.StatusBadGateway, fmt.Errorf("连接 go2rtc 失败：%s", sanitizeStreamError(err)))
 		return
 	}
@@ -90,16 +92,19 @@ func (s *Server) signalStream(w http.ResponseWriter, r *http.Request, name strin
 
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxSDP+1))
 	if err != nil || len(answer) > maxSDP {
+		recordDiagnostic("webrtc", "error", "读取 go2rtc SDP answer 失败")
 		writeError(w, http.StatusBadGateway, fmt.Errorf("读取 SDP answer 失败"))
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		recordDiagnostic("webrtc", "error", fmt.Sprintf("go2rtc HTTP %d", resp.StatusCode))
 		writeError(w, http.StatusBadGateway,
 			fmt.Errorf("go2rtc WebRTC 信令返回状态码 %d", resp.StatusCode))
 		return
 	}
 
 	if len(bytes.TrimSpace(answer)) == 0 {
+		recordDiagnostic("webrtc", "error", "go2rtc 返回空 SDP answer")
 		writeError(w, http.StatusBadGateway, fmt.Errorf("go2rtc 未返回 SDP answer"))
 		return
 	}

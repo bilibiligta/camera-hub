@@ -108,7 +108,7 @@
       apiBase: '',
       // RES-02：冷启动默认安全态
       ptzEnabled: false,
-      talkEnabled: false,
+      talkEnabled: true,
       recordEnabled: false,
       algorithmEnabled: false,
       automationEnabled: false,

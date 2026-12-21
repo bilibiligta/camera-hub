@@ -48,6 +48,7 @@
     algorithms: PREFIX + '/algorithms',
     gbDevices: PREFIX + '/gb28181/devices',
     gbStatus: PREFIX + '/gb28181/status',
+    diagnostics: PREFIX + '/diagnostics',
     xiaomiLogin: PREFIX + '/xiaomi/login',
     xiaomiDevices: PREFIX + '/xiaomi/devices',
     webrtc: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/webrtc'; }
@@ -262,7 +263,6 @@
   /* 前端内部设置键映射到后端能力；其余键仅为本机界面偏好 */
   var SAFETY_KEYS = {
     ptzEnabled: 'ptz',
-    talkEnabled: 'talk',
     audioEnabled: 'audio',
     recordEnabled: 'record',
     automationEnabled: 'automation'
@@ -368,6 +368,8 @@
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
       loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
       loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
+      loadDiagnostics: function () { return read(ENDPOINTS.diagnostics); },
+      clearDiagnostics: function () { return write('DELETE', ENDPOINTS.diagnostics); },
 
       /* 小米账号登录：直接用 request 以保留 401 携带的验证码/二次验证信息。
        * 成功 resolve；需要验证时 reject 的 err.status=401 且 err.detail 含 captcha/verify_phone 等。 */

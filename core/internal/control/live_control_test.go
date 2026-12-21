@@ -45,7 +45,7 @@ func liveControls(t *testing.T, timeout int) (context.Context, *liveAdapter, *Ta
 	a := &liveAdapter{stubAdapter: &stubAdapter{device: &model.Device{ID: "test", Enabled: true, Capabilities: model.Capabilities{Talk: true, PTZ: true}}}}
 	m := map[string]protocol.Adapter{"test": a}
 	gate := NewSafetyState()
-	if gate.SetTalk(ctx, true) != nil || gate.SetPTZ(ctx, true) != nil {
+	if gate.SetPTZ(ctx, true) != nil {
 		t.Fatal("failed to enable test controls")
 	}
 	cfg := model.SafetyConfig{TalkMaxDurationMS: timeout, PTZCooldownMS: 1, PTZMaxDurationMS: 2000}

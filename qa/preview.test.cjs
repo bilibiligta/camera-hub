@@ -345,7 +345,7 @@ test('对讲按压后立即松手，晚到的麦克风授权不会恢复对讲',
   assert.equal(b.timers.size, 0);
 });
 
-for (const reason of ['timeout', 'error', 'blur', 'hidden', 'settings', 'auth', 'device', 'pagehide']) {
+for (const reason of ['timeout', 'error', 'blur', 'hidden', 'auth', 'device', 'pagehide']) {
   test('对讲同步结束并释放麦克风 ' + reason, async () => {
     const b = browser();
     b.live();
@@ -357,7 +357,6 @@ for (const reason of ['timeout', 'error', 'blur', 'hidden', 'settings', 'auth', 
     if (reason === 'error') b.players[0].onStatus('error');
     if (reason === 'blur') b.window.fire('blur');
     if (reason === 'hidden') { b.document.hidden = true; b.document.fire('visibilitychange'); }
-    if (reason === 'settings') b.store.updateSettings({ talkEnabled: false });
     if (reason === 'auth') { b.admin = false; b.store.emit('auth'); }
     if (reason === 'device') b.change('two');
     if (reason === 'pagehide') b.window.fire('pagehide');

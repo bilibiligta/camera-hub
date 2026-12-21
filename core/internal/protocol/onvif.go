@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 )
 
@@ -280,12 +281,17 @@ func (a *ONVIFAdapter) Audio(context.Context, bool) error { return model.ErrUnsu
 // Talk 使用已注册 RTSP 源的回传通道。仅支持由 go2rtc 成功协商的机型。
 func (a *ONVIFAdapter) Talk(ctx context.Context, on bool) error {
 	err := a.talk.Talk(ctx, on)
+	if on && err != nil {
+		diagnostics.Record("onvif", "error", "标准音频回传失败: "+err.Error())
+	}
 	if on && errors.Is(err, model.ErrUnsupported) && a.talk.multitransSource == nil {
 		if ctx.Value(model.TalkModeKey{}) == model.TalkAuto && ctx.Err() == nil {
 			err = a.talk.Talk(context.WithValue(ctx, model.TalkModeKey{}, model.TalkSeparate), true)
 			if !errors.Is(err, model.ErrUnsupported) {
+				diagnostics.Record("onvif", "info", "独立 RTSP 音频回传已建立")
 				return err
 			}
+			diagnostics.Record("onvif", "error", "独立 RTSP 音频回传失败: "+err.Error())
 			return errors.New("标准和独立 RTSP 回传均未协商成功，请检查设备音频输出和回传协议")
 		}
 		return errors.New("ONVIF 音频回传协商失败，请尝试独立 RTSP 连接，或在设备设置中选择适配的对讲方式")

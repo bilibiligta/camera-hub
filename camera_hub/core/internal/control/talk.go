@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 )
@@ -28,7 +29,7 @@ type talkState struct {
 	timer     *time.Timer
 }
 
-// TalkController 是对讲的唯一入口。默认关闭，且只能人工实时发起。
+// TalkController 是对讲的唯一入口。对讲可由管理员人工实时发起，安全停用时阻断。
 type TalkController struct {
 	lookup  func(string) protocol.Adapter
 	safety  *SafetyState
@@ -65,9 +66,11 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	}
 	adapter := c.lookup(deviceID)
 	if adapter == nil {
+		diagnostics.Record("talk", "error", "设备 "+deviceID+" 未找到对讲适配器")
 		return model.ErrNotFound
 	}
 	if !adapter.Device().Capabilities.Talk {
+		diagnostics.Record("talk", "error", "设备 "+deviceID+" 未声明对讲能力")
 		return model.ErrUnsupported
 	}
 
@@ -105,6 +108,7 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 		endTalk(adapter)
 		c.control.Release()
 		if err != nil {
+			diagnostics.Record("talk", "error", "设备 "+deviceID+" 对讲启动失败: "+err.Error())
 			return err
 		}
 		return model.ErrDisabled

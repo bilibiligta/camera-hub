@@ -56,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/setup", s.handleSetup)
 	mux.HandleFunc("/api/v1/devices", s.authRequired(s.handleDevices))
+	mux.HandleFunc("/api/v1/diagnostics", s.authRequired(s.handleDiagnostics))
 	mux.HandleFunc("/api/v1/devices/", s.authRequired(s.handleDevice))
 	mux.HandleFunc("/api/v1/ptz/", s.authRequired(s.handlePTZ))
 	// 小米云台兼容入口；前端主路径仍走 /api/v1/devices/{id}/ptz（在 handleDevicePTZ 内分发）。
@@ -568,6 +569,7 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 			ctx = context.WithValue(ctx, model.TalkModeKey{}, body.Mode)
 		}
 		if err := s.hub.Talk().Start(ctx, id); err != nil {
+			recordDiagnostic("talk", "error", err.Error())
 			handleError(w, err)
 			return
 		}
@@ -576,6 +578,7 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 	}
 	// 仅结束指定设备的对讲会话，避免误停其他设备。
 	if err := s.hub.Talk().Stop(r.Context(), id); err != nil {
+		recordDiagnostic("talk", "error", err.Error())
 		handleError(w, err)
 		return
 	}
@@ -599,6 +602,7 @@ func (s *Server) handleTalk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.hub.Talk().WriteAudio(r.Context(), id, audio); err != nil {
+			recordDiagnostic("talk", "error", "设备 "+id+" 音频写入失败: "+err.Error())
 			handleError(w, err)
 			return
 		}
@@ -608,12 +612,14 @@ func (s *Server) handleTalk(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		if err := s.hub.Talk().Start(r.Context(), deviceID); err != nil {
+			recordDiagnostic("talk", "error", "设备 "+deviceID+" 建立对讲失败: "+err.Error())
 			handleError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, s.hub.Talk().Status(deviceID))
 	case http.MethodDelete:
 		if err := s.hub.Talk().Stop(r.Context(), deviceID); err != nil {
+			recordDiagnostic("talk", "error", "设备 "+deviceID+" 结束对讲失败: "+err.Error())
 			handleError(w, err)
 			return
 		}
@@ -875,8 +881,6 @@ func (s *Server) handleSafety(w http.ResponseWriter, r *http.Request) {
 	switch body.Key {
 	case "ptz":
 		err = s.hub.Safety().SetPTZ(r.Context(), body.Enabled)
-	case "talk":
-		err = s.hub.Safety().SetTalk(r.Context(), body.Enabled)
 	case "audio":
 		err = s.hub.Safety().SetAudio(r.Context(), body.Enabled)
 	case "record":

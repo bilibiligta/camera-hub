@@ -9,11 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 )
 
@@ -65,11 +67,13 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 		return err
 	}
 	if t.client == nil || t.client.HTTP == nil || t.streamID == "" {
+		diagnostics.Record("talk", "error", "本地媒体服务未配置")
 		return model.ErrUnsupported
 	}
 	base, err := url.Parse(t.client.BaseURL)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.RawQuery != "" || base.Fragment != "" ||
 		(!strings.EqualFold(base.Hostname(), "localhost") && !net.ParseIP(base.Hostname()).IsLoopback()) {
+		diagnostics.Record("talk", "error", "本地媒体服务地址不允许用于对讲")
 		return model.ErrUnsupported
 	}
 	t.mu.Lock()
@@ -79,6 +83,7 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
+		diagnostics.Record("talk", "error", "创建本地对讲音频通道失败")
 		t.mu.Unlock()
 		return errors.New("无法创建本地对讲音频通道")
 	}
@@ -123,6 +128,7 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 		err = startCtx.Err()
 	}
 	if err != nil {
+		diagnostics.Record("talk", "error", "准备对讲媒体失败: "+err.Error())
 		cancel()
 		_ = listener.Close()
 		return err
@@ -136,6 +142,7 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 
 	source := "http://" + listener.Addr().String() + session.path
 	if err := t.play(startCtx, target, source); err != nil {
+		diagnostics.Record("talk", "error", "go2rtc 建立对讲中继失败: "+err.Error())
 		cancel()
 		return err
 	}
@@ -149,6 +156,7 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 		close(session.ready)
 		return nil
 	default:
+		diagnostics.Record("talk", "error", "go2rtc 未连接到对讲音频源")
 		cancel()
 		return model.ErrUnsupported
 	}
@@ -173,6 +181,7 @@ func (t *RelayTalk) play(ctx context.Context, target, source string) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		diagnostics.Record("talk", "error", "go2rtc 对讲中继返回 HTTP "+strconv.Itoa(resp.StatusCode))
 		return model.ErrUnsupported
 	}
 	return nil

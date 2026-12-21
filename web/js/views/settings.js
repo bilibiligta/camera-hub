@@ -22,8 +22,6 @@
           (isAdmin ? '<span class="badge badge-ok">管理员可修改</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
         '</div>' +
         '<div class="settings-group">' +
-          settingRow('set-talk', '对讲', '仅支持按住说话，松开结束，超时设为 0 时不限时；不会因事件自动发起。',
-            s.settings.talkEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
           settingRow('set-record', '本地录像', '按设备的保留期和容量上限清理分片，默认不录制音频。',
             s.settings.recordEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
           settingRow('set-automation', '自动化与定时录像', '开启后可运行<a href="#/baby">本地分析</a>、设备告警订阅与提醒。定时和事件录像还需打开本地录像。',
@@ -47,7 +45,7 @@
               CH.icon('lock') + '恢复安全默认</button>' +
           '</div>' : '<div class="lock-inline">' + CH.icon('lock') + '仅管理员可停用/恢复执行器</div>') +
           '<div class="mt-3">' + CH.ui.infoHint(
-            '管理员可随时停用所有执行器；恢复安全默认仅解除停用锁存，云台与对讲仍保持停用、录像不自动开始，需逐项手动启用。', '', '执行器说明') +
+            '管理员可随时停用所有执行器；恢复安全默认仅解除停用锁存，可按住说话，录像和自动化仍关闭。', '', '执行器说明') +
             '<span class="small muted"> 执行器说明</span></div>' +
           '<div class="mt-3">' + CH.ui.infoHint(
             '<strong>平台停用不影响摄像头本地可用：</strong>厂商客户端与本地 RTSP 仍可访问，平台不是唯一路径。', 'warn', '本地可用性说明') +
@@ -118,8 +116,15 @@
         '</div>' +
       '</section>';
 
+    var diagnostics = isAdmin ?
+      '<section class="card" id="diagnostics-card">' +
+        '<div class="card-head"><h2>运行日志</h2><div class="row"><button class="button" type="button" id="diagnostics-refresh">刷新</button><button class="button" type="button" id="diagnostics-clear">清空</button></div></div>' +
+        '<div class="card-pad"><p class="small muted">仅保留最近 300 条本机诊断摘要，不记录账号、密码、地址、SDP 或音频内容。</p>' +
+        '<div id="diagnostics-list" class="diagnostics-list"><span class="muted">正在加载…</span></div></div>' +
+      '</section>' : '';
+
     return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
-      '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + grants + auth +
+      '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + diagnostics + grants + auth +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
       ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
@@ -152,17 +157,7 @@
       // 取消确认或保存失败时，开关仍反映已生效的值。
       el.checked = CH.store.state.settings[key] && !CH.safety.stopped();
       if (el.disabled || !CH.auth.requireAdmin('修改设置')) return;
-      if (key === 'talkEnabled' && enabled) {
-        u.confirm({
-          title: '确认开启对讲？',
-          message: '开启后仍需管理员按住“按住说话”按钮才会发声，松开即结束。',
-          confirmText: '确认开启', danger: false, icon: 'mic', tone: 'warn',
-          detail: '系统不会因事件或自动化发起对讲。预览静音不影响对讲。',
-          onConfirm: function () { return saveSwitch(el, key, enabled, label); }
-        });
-      } else {
-        return saveSwitch(el, key, enabled, label);
-      }
+      return saveSwitch(el, key, enabled, label);
     });
   }
 
@@ -256,6 +251,22 @@
     form.querySelector('[data-reset]').onclick = function () { if (window.confirm('移除网页覆盖项，下次启动改用部署配置？')) save(null); };
   }
 
+  async function loadDiagnostics() {
+    var list = document.getElementById('diagnostics-list');
+    if (!list) return;
+    try {
+      var data = await CH.api.loadDiagnostics();
+      var rows = data && Array.isArray(data.entries) ? data.entries.slice().reverse() : [];
+      if (!rows.length) { list.innerHTML = '<span class="muted">暂无诊断记录</span>'; return; }
+      list.innerHTML = rows.map(function (row) {
+        var tone = row.level === 'error' ? 'badge-danger' : row.level === 'warn' ? 'badge-warn' : 'badge-ok';
+        return '<div class="diagnostic-row"><time>' + u.esc(row.time || '') + '</time><span class="badge ' + tone + '">' + u.esc(row.area || 'system') + '</span><span>' + u.esc(row.error || '') + '</span></div>';
+      }).join('');
+    } catch (_) {
+      list.innerHTML = '<span class="muted">无法读取运行日志，请检查管理员权限</span>';
+    }
+  }
+
   function mount() {
     var issue = document.getElementById('ha-issue');
     if (issue && CH.auth.isAdmin()) {
@@ -292,9 +303,19 @@
       try { var data = await CH.api.gbConfig(); if (panel.isConnected && data) gbPanel(data, panel); }
       catch (_) { CH.ui.toast('无法加载国标配置，请检查管理权限', 'warn'); }
     };
-    bindSwitch('set-talk', 'talkEnabled', '对讲');
     bindSwitch('set-record', 'recordEnabled', '本地录像');
     bindSwitch('set-automation', 'automationEnabled', '自动化与定时录像');
+    var diagnosticRefresh = document.getElementById('diagnostics-refresh');
+    if (diagnosticRefresh) diagnosticRefresh.addEventListener('click', loadDiagnostics);
+    var diagnosticClear = document.getElementById('diagnostics-clear');
+    if (diagnosticClear) diagnosticClear.addEventListener('click', async function () {
+      if (!CH.auth.requireAdmin('清空运行日志')) return;
+      var result = await CH.api.clearDiagnostics();
+      if (!result.ok) { u.toast(result.error || '清空日志失败', 'warn'); return; }
+      u.toast('运行日志已清空', 'ok');
+      loadDiagnostics();
+    });
+    loadDiagnostics();
     document.getElementById('save-talk-limits')?.addEventListener('click', saveLimits);
     var recordingPathBtn = document.getElementById('recording-path-save');
     if (recordingPathBtn) recordingPathBtn.addEventListener('click', savePath);

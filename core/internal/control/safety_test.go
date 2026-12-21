@@ -8,16 +8,16 @@ import (
 	"camera-hub/internal/model"
 )
 
-// TestColdStartSafetyState 验证 SEC-ACT-02：冷启动默认安全态，全部执行器与录像均为关闭。
+// TestColdStartSafetyState 验证 SEC-ACT-02：冷启动默认安全态，仅可人工发起对讲。
 func TestColdStartSafetyState(t *testing.T) {
 	state := NewSafetyState()
 	snapshot := state.Snapshot()
-	if snapshot.PTZEnabled || snapshot.TalkEnabled || snapshot.AudioEnabled ||
+	if snapshot.PTZEnabled || !snapshot.TalkEnabled || snapshot.AudioEnabled ||
 		snapshot.RecordEnabled || snapshot.AutomationEnabled {
-		t.Fatalf("冷启动必须全部关闭，实际: %+v", snapshot)
+		t.Fatalf("冷启动应仅允许手动对讲，实际: %+v", snapshot)
 	}
-	if state.PTZEnabled() || state.TalkEnabled() || state.AudioEnabled() || state.RecordEnabled() {
-		t.Fatal("冷启动执行器读取接口必须返回 false")
+	if state.PTZEnabled() || !state.TalkEnabled() || state.AudioEnabled() || state.RecordEnabled() {
+		t.Fatal("冷启动状态不正确")
 	}
 }
 
@@ -32,6 +32,9 @@ func TestSafetyStopLatches(t *testing.T) {
 		t.Fatal("启用后云台应可用")
 	}
 	state.StopAll()
+	if state.TalkEnabled() {
+		t.Fatal("安全停仍可对讲")
+	}
 	if state.PTZEnabled() {
 		t.Fatal("安全停后云台必须关闭")
 	}
@@ -40,6 +43,9 @@ func TestSafetyStopLatches(t *testing.T) {
 	}
 	if err := state.ResetToDefaults(ctx); err != nil {
 		t.Fatalf("恢复安全默认失败: %v", err)
+	}
+	if !state.TalkEnabled() {
+		t.Fatal("未恢复人工对讲")
 	}
 	if state.PTZEnabled() {
 		t.Fatal("恢复后仍应保持云台关闭，需人工显式启用")

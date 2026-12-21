@@ -240,6 +240,10 @@
 
 /* 设置 */
 .settings-group { display: grid; gap: 0; }
+.diagnostics-list { display: grid; gap: 6px; max-height: 360px; overflow: auto; font-size: .82rem; }
+.diagnostic-row { display: grid; grid-template-columns: 170px 78px minmax(0, 1fr); gap: 8px; align-items: start; padding: 7px 0; border-bottom: 1px solid var(--border); }
+.diagnostic-row time { color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) { .diagnostic-row { grid-template-columns: 1fr; } .diagnostic-row .badge { width: max-content; } }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .setting-row:last-child { border-bottom: 0; }
 .setting-text strong { display: block; font-size: 13.5px; }
