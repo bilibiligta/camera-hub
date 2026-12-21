@@ -46,7 +46,7 @@
       '<section class="card" style="overflow:hidden">' +
         '<div class="player-shell">' +
           stage +
-          '<div class="player-hud"></div>' +
+          '<div class="player-stats" id="preview-stats" hidden></div>' +
           '<div class="player-bar">' +
             '<div class="segmented" id="stream-switch" aria-label="码流切换">' +
               '<button type="button" data-profile="main" aria-pressed="' + (s.streamProfile === 'main') + '">主码流</button>' +
@@ -55,6 +55,7 @@
             '<button type="button" class="button" id="preview-toggle" ' + (streamUsable ? '' : 'disabled ') + '>停止播放</button>' +
             '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') + ' aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" title="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '">' + CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') + '<span>' + (previewAudioEnabled ? '声音开' : '静音') + '</span></button>' +
             '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
+            '<button type="button" class="button" id="preview-info" aria-expanded="false" aria-controls="preview-stats">统计</button>' +
             '<span class="spacer"></span>' +
             '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
             '<button type="button" class="button" id="preview-fullscreen" aria-label="进入全屏" title="进入全屏">全屏</button>' +
@@ -213,37 +214,15 @@
     CH.store.set({ talkActiveDeviceId: null, lastAction: '对讲已结束' }, 'talk');
     updateTalkUI();
     ptzUpdatePadUI();
-    recoverPreviewAfterTalk(session.view || preview);
+    if (current(session.view) && session.view.player === session.player && session.player) session.player.checkAfterTalk?.();
     if (reason === 'timeout') CH.ui.toast('已到时间上限，对讲已停止', 'ok');
-  }
-
-  function recoverPreviewAfterTalk(view) {
-    if (!current(view) || !view.device || view.userStopped) return;
-    var protocol = view.device.Protocol;
-    if (protocol !== 'xiaomi' && protocol !== 'gb28181') return;
-    clearTimeout(view.recoverTimer);
-    view.recoverTimer = setTimeout(function () {
-      if (!current(view) || view.userStopped || document.hidden || !view.device.Enabled) return;
-      var stage = document.getElementById('player-stage');
-      if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
-      if (view.player) { try { view.player.dispose(); } catch (_) {} }
-      view.player = null;
-      view.state = 'connecting';
-      view.player = CH.WebRTCPlayer.attach({
-        container: stage,
-        deviceId: view.id,
-        autoRecover: true,
-        profile: view.profile,
-        onStatus: function (state) { playerStatus(view, state); }
-      });
-    }, 900);
   }
 
   function startTalk() {
     if (talkSession || ptzTarget || talkGate() || !CH.auth.requireAdmin('发起对讲')) return false;
     var view = preview;
     var settings = CH.store.state.settings;
-    var session = { seconds: Number(settings.talkTimeoutSec) || 0 };
+    var session = { view: view, player: view.player, seconds: Number(settings.talkTimeoutSec) || 0 };
     function failed(message) {
       if (talkSession !== session) return;
       stopTalk('error');
@@ -255,6 +234,7 @@
       CH.ui.toast('无法创建对讲，请检查浏览器和麦克风权限', 'error');
       return false;
     }
+    session.player?.cancelTalkCheck?.();
     talkSession = session;
     updateTalkUI();
     ptzUpdatePadUI();
@@ -484,6 +464,26 @@
     });
 
     bindVolume(view);
+    var info = document.getElementById('preview-info');
+    var stats = document.getElementById('preview-stats');
+    if (info && stats) info.addEventListener('click', function () {
+      stats.hidden = !stats.hidden;
+      info.setAttribute('aria-expanded', String(!stats.hidden));
+      clearTimeout(view.statsTimer);
+      var generation = view.statsGeneration = (view.statsGeneration || 0) + 1;
+      if (stats.hidden) return;
+      stats.textContent = '采样中…';
+      async function refresh() {
+        var player = view.player, result = '';
+        if (!document.hidden && player && view.state === 'live') {
+          try { result = await player.mediaInfo(); } catch (_) {}
+        }
+        if (!current(view) || stats.hidden || view.statsGeneration !== generation) return;
+        stats.textContent = player === view.player && result || '暂无媒体统计';
+        view.statsTimer = setTimeout(refresh, 1500);
+      }
+      refresh();
+    });
     var playToggle = document.getElementById('preview-toggle');
     if (playToggle) playToggle.addEventListener('click', function () {
       if (!current(view)) return;
@@ -568,7 +568,8 @@
     view.device.Online = false;
     view.subscriptions.forEach(function (unsubscribe) { unsubscribe(); });
     clearTimeout(view.cooldownTimer);
-    clearTimeout(view.recoverTimer);
+
+    clearTimeout(view.statsTimer);
     if (view.fullscreenHandler && document.removeEventListener) document.removeEventListener('fullscreenchange', view.fullscreenHandler);
     stopControls('navigation');
     if (view.player) view.player.dispose();

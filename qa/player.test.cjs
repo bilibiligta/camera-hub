@@ -857,3 +857,43 @@ test('普通预览异步收集 ICE 完成后只协商一次', async () => {
   assert.equal(p.state(), 'live');
   p.player.dispose();
 });
+
+test('对讲后仅在视频持续卡帧时重连，健康流和再次按下对讲均保留连接', async () => {
+  for (const action of ['stalled', 'healthy', 'nextTalk', 'stop', 'hidden', 'ordinary']) {
+    const b = browser();
+    const p = await b.attach({autoRecover: action !== 'ordinary'});
+    p.video.frame();
+    p.player.checkAfterTalk();
+    if (action === 'healthy') p.video.frame();
+    if (action === 'nextTalk') p.player.cancelTalkCheck();
+    if (action === 'stop') p.player.dispose();
+    if (action === 'hidden') b.hide(true);
+    b.advance(5000); await flush();
+    assert.equal(b.peers.length, action === 'stalled' ? 2 : 1, action);
+    if (action === 'hidden') {
+      b.hide(false);
+      p.video.frame();
+      b.advance(5000); await flush();
+      assert.equal(b.peers.length, 1);
+    }
+    p.player.dispose();
+    assert.equal(b.timers.size, 0);
+  }
+});
+
+test('媒体统计按接收字节差和时间差计算视频码率，展示实际音频编码', async () => {
+  const b = browser();
+  const p = await b.attach();
+  p.video.frame();
+  let n = 0;
+  p.peer.getStats = async () => new Map([
+    ['v', {id:'v', type:'inbound-rtp', kind:'video', timestamp:1000*n, bytesReceived:100+250000*n, framesDecoded:25*n}],
+    ['a', {type:'inbound-rtp', kind:'audio', codecId:'codec', bytesReceived:100}],
+    ['codec', {mimeType:'audio/opus'}]
+  ]);
+  assert.doesNotMatch(await p.player.mediaInfo(), /kbps/);
+  n++;
+  assert.match(await p.player.mediaInfo(), /2000 kbps · 25 fps · 音频 opus/);
+  p.player.dispose();
+  assert.equal(await p.player.mediaInfo(), '');
+});

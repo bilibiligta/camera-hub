@@ -159,8 +159,11 @@
       frameCallback = null;
     }
 
+    // 对讲结束后仅缩短一次卡帧检测窗口。收到新帧即取消，复用原有退避与鉴权判断。
+    var talkCheckAt = null;
     function onFrame() {
       if (!canWatch() || !videoTrack || video.paused || !video.videoWidth || !video.videoHeight) return;
+      talkCheckAt = null;
       lastFrameAt = Date.now();
       if (!everPlayed || retryTimer !== null) cancelRetry();
       everPlayed = true;
@@ -190,6 +193,7 @@
     function watchFrames() {
       stopWatching();
       if (!canWatch()) return;
+      if (talkCheckAt !== null) talkCheckAt = Date.now();
       var generation = watchGeneration;
       var previous = useFrameCallback ? undefined : frameCount();
       var sampling = false;
@@ -222,7 +226,8 @@
       function check() {
         if (!active()) return;
         if (!useFrameCallback) sample();
-        if (lastState !== 'error' && retryTimer === null && Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000)) {
+        if (lastState !== 'error' && retryTimer === null && (Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000) ||
+            (talkCheckAt !== null && Date.now() - talkCheckAt >= 2500))) {
           if (scheduleRetry()) setStatus('connecting', frameSeen ? '画面中断，正在重连…' : '首帧超时，正在重试一次…');
           else setStatus('error', frameSeen ? '视频画面已停止更新，请重新连接'
             : '未收到可播放的视频帧，请检查网络与视频编码，或尝试 H.264 子码流');
@@ -299,6 +304,8 @@
     }
 
     function closePeer() {
+      previousVideo = null;
+      talkCheckAt = null;
       if (signalController) { signalController.abort(); signalController = null; }
       stopWatching();
       if (videoTrack) videoTrack.onended = null;
@@ -455,8 +462,45 @@
       }
     }
 
+    var previousVideo;
+    async function mediaInfo() {
+      var peer = pc;
+      if (!peer || !peer.getStats || disposed || !negotiated) return '';
+      var reports = await peer.getStats();
+      if (disposed || peer !== pc) return '';
+      var lines = [], audio = '';
+      reports.forEach(function (r) {
+        if (r.type !== 'inbound-rtp') return;
+        var codec = reports.get(r.codecId);
+        var name = codec && codec.mimeType ? codec.mimeType.split('/').pop() : '';
+        if ((r.kind || r.mediaType) === 'audio') {
+          if (r.bytesReceived > 0) audio = name || '已接收';
+          return;
+        }
+        if ((r.kind || r.mediaType) !== 'video' || !r.bytesReceived) return;
+        if (name) lines.push(name);
+        if (video.videoWidth) lines.push(video.videoWidth + '×' + video.videoHeight);
+        var prev = previousVideo;
+        previousVideo = r;
+        var ms = prev && r.timestamp - prev.timestamp;
+        var fps = r.framesPerSecond;
+        if (prev && prev.id === r.id && ms > 0 && r.bytesReceived >= prev.bytesReceived) {
+          lines.push(Math.round(8 * (r.bytesReceived - prev.bytesReceived) / ms) + ' kbps');
+          if (!Number.isFinite(fps)) fps = (r.framesDecoded - prev.framesDecoded) * 1000 / ms;
+        }
+        if (Number.isFinite(fps) && fps >= 0) lines.push(Math.round(fps) + ' fps');
+      });
+      lines.push('音频 ' + (audio || '未收到'));
+      return lines.join(' · ');
+    }
+
     var player = {
+      mediaInfo: mediaInfo,
       dispose: dispose,
+      checkAfterTalk: function () {
+        if (opts.autoRecover && !disposed && frameSeen && !playBlocked) talkCheckAt = Date.now();
+      },
+      cancelTalkCheck: function () { talkCheckAt = null; },
       _video: video,
       _deviceId: deviceId,
       setAudioEnabled: function (enabled) {
