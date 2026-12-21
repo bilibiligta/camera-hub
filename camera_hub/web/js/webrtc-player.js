@@ -342,7 +342,7 @@
       // 首次协商已有本地候选时给其他网卡留短暂收集时间。重试仍使用完整预算。
       var early = false;
       function candidateReady() {
-        if (!active() || finished || early || retried || !pc.localDescription ||
+        if (!active() || finished || early || retries > 0 || !pc.localDescription ||
             !/^a=candidate:.* typ host\b/m.test(pc.localDescription.sdp)) return;
         early = true;
         clearTimeout(iceTimer);

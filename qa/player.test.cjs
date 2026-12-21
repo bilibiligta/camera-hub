@@ -60,7 +60,9 @@ function browser(opts = {}) {
       assert.ok(peers.every(peer => peer.closed), '建立下一条连接前须关闭上一条');
       peers.push(this);
     }
-    iceGatheringState = 'complete';
+    iceGatheringState = opts.gathering ? 'gathering' : 'complete';
+    listeners = {};
+    addEventListener(name, fn) { this.listeners[name] = fn; }
     iceConnectionState = 'new';
     transceivers = [];
     video = track('video');
@@ -816,4 +818,42 @@ test('小米临时故障最多重试五次，鉴权失败立即停止', async ()
     assert.equal(b.signals.length,code===502?6:1);
     assert.equal(p.state(),'error');
   }
+});
+
+test('ICE 收集中收到本地候选后发出信令，重连保留完整收集时间', async () => {
+  const b = browser({gathering:true});
+  const p = await b.attach({autoRecover:true});
+  assert.equal(p.state(), 'connecting');
+  const addCandidate = peer => {
+    peer.localDescription.sdp += '\r\na=candidate:1 1 UDP 1 192.0.2.1 5000 typ host\r\n';
+    peer.listeners.icecandidate();
+  };
+  addCandidate(p.peer);
+  b.advance(299); await flush();
+  assert.equal(b.signals.length, 0);
+  b.advance(1); await flush();
+  assert.equal(b.signals.length, 1);
+  p.video.frame();
+  assert.equal(p.state(), 'live');
+  p.peer.ice('failed');
+  b.advance(1500); await flush();
+  addCandidate(b.peers[1]);
+  b.advance(2499); await flush();
+  assert.equal(b.signals.length, 1);
+  b.advance(1); await flush();
+  assert.equal(b.signals.length, 2);
+  p.player.dispose();
+});
+
+test('普通预览异步收集 ICE 完成后只协商一次', async () => {
+  const b = browser({gathering:true});
+  const p = await b.attach();
+  p.peer.iceGatheringState = 'complete';
+  p.peer.listeners.icegatheringstatechange();
+  await flush();
+  b.advance(3000); await flush();
+  assert.equal(b.signals.length, 1);
+  p.video.frame();
+  assert.equal(p.state(), 'live');
+  p.player.dispose();
 });
