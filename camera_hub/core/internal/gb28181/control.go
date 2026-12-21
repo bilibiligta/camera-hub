@@ -3,6 +3,7 @@ package gb28181
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -15,7 +16,13 @@ import (
 )
 
 // PTZ 由 control.PTZController 调用。超时和紧急停机走无会话的 stop。
-func (s *Service) PTZ(ctx context.Context, id string, cmd model.PTZCommand) error {
+func (s *Service) PTZ(ctx context.Context, id string, cmd model.PTZCommand) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("PTZ panic recovered: %v", r))
+			err = errors.New("国标云台服务异常，已保护性恢复")
+		}
+	}()
 	if !cmd.Direction.Valid() || math.IsNaN(cmd.Speed) || math.IsInf(cmd.Speed, 0) {
 		return model.ErrUnsupported
 	}
@@ -66,7 +73,13 @@ func talkRejection(err error) (string, bool) {
 }
 
 // Talk 通过独立的 SIP 音频会话传输 PCMA，视频预览不受启停影响。
-func (s *Service) Talk(ctx context.Context, id string, on bool) error {
+func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("Talk panic recovered: %v", r))
+			err = errors.New("国标对讲服务异常，已保护性恢复")
+		}
+	}()
 	if on {
 		if _, err := control.RequireHumanSession(ctx); err != nil {
 			return err
@@ -148,7 +161,13 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 }
 
 // WriteTalkAudio 只接受已建立的对讲会话。帧为单声道 8kHz G.711 A-law。
-func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) error {
+func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			diagnostics.Record("gb28181", "error", fmt.Sprintf("WriteTalkAudio panic recovered: %v", r))
+			err = errors.New("国标音频服务异常，已保护性恢复")
+		}
+	}()
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}

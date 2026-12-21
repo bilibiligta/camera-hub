@@ -57,6 +57,7 @@
             '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
             '<span class="spacer"></span>' +
             '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
+            '<button type="button" class="button" id="preview-fullscreen" aria-label="进入全屏" title="进入全屏">全屏</button>' +
           '</div>' +
         '</div>' +
       '</section>';
@@ -212,7 +213,30 @@
     CH.store.set({ talkActiveDeviceId: null, lastAction: '对讲已结束' }, 'talk');
     updateTalkUI();
     ptzUpdatePadUI();
+    recoverPreviewAfterTalk(session.view || preview);
     if (reason === 'timeout') CH.ui.toast('已到时间上限，对讲已停止', 'ok');
+  }
+
+  function recoverPreviewAfterTalk(view) {
+    if (!current(view) || !view.device || view.userStopped) return;
+    var protocol = view.device.Protocol;
+    if (protocol !== 'xiaomi' && protocol !== 'gb28181') return;
+    clearTimeout(view.recoverTimer);
+    view.recoverTimer = setTimeout(function () {
+      if (!current(view) || view.userStopped || document.hidden || !view.device.Enabled) return;
+      var stage = document.getElementById('player-stage');
+      if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
+      if (view.player) { try { view.player.dispose(); } catch (_) {} }
+      view.player = null;
+      view.state = 'connecting';
+      view.player = CH.WebRTCPlayer.attach({
+        container: stage,
+        deviceId: view.id,
+        autoRecover: true,
+        profile: view.profile,
+        onStatus: function (state) { playerStatus(view, state); }
+      });
+    }, 900);
   }
 
   function startTalk() {
@@ -439,7 +463,7 @@
     d.Online = false;
     var view = preview = {
       id: d.ID, device: d, profile: CH.store.state.streamProfile, state: 'connecting',
-      savingVolume: false, subscriptions: []
+      savingVolume: false, subscriptions: [], userStopped: false
     };
     CH.ui.bindDevicePicker(function () {
       if (preview !== view) return;
@@ -463,12 +487,35 @@
     var playToggle = document.getElementById('preview-toggle');
     if (playToggle) playToggle.addEventListener('click', function () {
       if (!current(view)) return;
-      if (view.player) { view.player.dispose(); view.player = null; view.state = 'closed'; playToggle.textContent = '开始播放'; playerStatus(view, 'closed'); return; }
+      if (view.player) { view.userStopped = true; view.player.dispose(); view.player = null; view.state = 'closed'; playToggle.textContent = '开始播放'; playerStatus(view, 'closed'); return; }
       var stage = document.getElementById('player-stage');
       if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
+      view.userStopped = false;
       playToggle.textContent = '停止播放'; view.state = 'connecting';
-      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:d.Protocol === 'xiaomi', profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
+      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:d.Protocol === 'xiaomi' || d.Protocol === 'gb28181', profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
     });
+
+    var fullscreen = document.getElementById('preview-fullscreen');
+    function updateFullscreenButton() {
+      if (!fullscreen) return;
+      var active = !!document.fullscreenElement;
+      fullscreen.textContent = active ? '退出全屏' : '全屏';
+      fullscreen.setAttribute('aria-label', active ? '退出全屏' : '进入全屏');
+      fullscreen.title = active ? '退出全屏' : '进入全屏';
+    }
+    if (fullscreen) fullscreen.addEventListener('click', async function () {
+      var shell = document.querySelector('.player-shell');
+      if (!shell) return;
+      try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else if (shell.requestFullscreen) await shell.requestFullscreen();
+        else CH.ui.toast('当前浏览器不支持全屏', 'warn');
+      } catch (_) { CH.ui.toast('当前浏览器不支持全屏', 'warn'); }
+      updateFullscreenButton();
+    });
+    view.fullscreenHandler = updateFullscreenButton;
+    document.addEventListener('fullscreenchange', updateFullscreenButton);
+    updateFullscreenButton();
 
     // 本机播放音量与对讲、录像和摄像头麦克风互相独立。
     document.querySelectorAll('[data-audio-toggle]').forEach(function (btn) {
@@ -508,7 +555,7 @@
     view.player = CH.WebRTCPlayer.attach({
       container: stage,
       deviceId: view.id,
-      autoRecover: d.Protocol === 'xiaomi',
+      autoRecover: d.Protocol === 'xiaomi' || d.Protocol === 'gb28181',
       profile: view.profile,
       onStatus: function (state) { playerStatus(view, state); }
     });
@@ -521,6 +568,8 @@
     view.device.Online = false;
     view.subscriptions.forEach(function (unsubscribe) { unsubscribe(); });
     clearTimeout(view.cooldownTimer);
+    clearTimeout(view.recoverTimer);
+    if (view.fullscreenHandler && document.removeEventListener) document.removeEventListener('fullscreenchange', view.fullscreenHandler);
     stopControls('navigation');
     if (view.player) view.player.dispose();
   }
