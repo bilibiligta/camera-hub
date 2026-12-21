@@ -113,16 +113,12 @@
       return matchProtocol && matchWord;
     });
 
-    return CH.ui.pageHead('设备列表',
-      '共 ' + s.devices.length + ' 台，覆盖 GB28181 / RTSP / ONVIF / 小米 / XM 五类协议。',
-      '<button class="button button-primary" type="button" id="device-add">' + CH.icon('plus') + '添加设备</button>') +
-      gbServerCard() +
-      '<div class="card card-pad">' +
-        '<div class="row"><div class="field-inline" style="flex:1">' +
-          '<div class="field" style="max-width:260px"><label for="device-search">搜索设备</label>' +
-          '<input id="device-search" type="search" placeholder="按名称或 ID 搜索" value="' + CH.ui.esc(keyword) + '"></div>' +
-        '</div><div class="row" id="filter-chips">' + chips + '</div></div>' +
-      '</div>' +
+    return '<div class="card device-tools">' +
+      '<button class="button button-primary" type="button" id="device-add">' + CH.icon('plus') + '添加设备</button>' +
+      (s.gb28181?.enabled ? '<button class="button" type="button" id="gb-toggle" aria-controls="gb-server-card" aria-expanded="false">国标设备 · ' + Number(s.gb28181.device_count || 0) + ' ▾</button>' :
+        '<a class="button" href="#/settings">国标设置</a>') +
+      '<input id="device-search" type="search" aria-label="搜索设备" placeholder="搜索名称或 ID" value="' + CH.ui.esc(keyword) + '">' +
+      '<div class="row" id="filter-chips">' + chips + '</div></div>' + gbServerCard() +
       '<div class="section-title">设备（' + list.length + '）</div>' +
       (list.length ? '<div class="grid grid-auto">' + list.map(function (d) { return deviceCard(d, false); }).join('') + '</div>'
         : CH.ui.emptyState('没有匹配的设备', '换个协议或关键词试试，或点击「添加设备」', 'search')) +
@@ -148,20 +144,20 @@
     }).join('');
     var online = gb.device_count || 0;
     var channels = (gb.devices || []).map(function (dev) {
-      return '<p>' + CH.ui.esc(dev.name || dev.id) + (dev.status === 'online' ? ' · 在线' : ' · 离线') + '</p>' +
+      return '<div class="gb-unit"><strong>' + CH.ui.esc(dev.name || dev.id) + (dev.status === 'online' ? ' · 在线' : ' · 离线') + '</strong>' +
         (dev.channels || []).map(function (ch) {
           return '<button type="button" class="button button-sm" data-gb-channel="' + CH.ui.esc(ch.id) + '"' +
             (dev.status === 'online' && CH.auth.isAdmin() ? '' : ' disabled') + '>预览 ' + CH.ui.esc(ch.name || ch.id) + '</button>' +
             (CH.auth.isAdmin() ? '<button type="button" class="button button-sm" data-gb-add="' + CH.ui.esc(ch.id) +
              '" data-gb-parent="' + CH.ui.esc(dev.id) + '" data-gb-title="' + CH.ui.esc(ch.name || dev.name || ch.id) +
              '">加入设备列表</button>' : '');
-        }).join('');
+        }).join('') + '</div>';
     }).join('');
-    return '<section class="card card-pad mt-4" id="gb-server-card">' +
+    return '<section class="card card-pad mt-4" id="gb-server-card" hidden>' +
       '<div class="row-between"><div><h2 style="margin:0;font-size:15px">GB28181 国标服务器</h2>' +
       '<p class="muted small" style="margin:4px 0 0">在国标摄像头/录像机里填写以下信息即可注册进本程序；已注册 ' + online + ' 台。</p></div>' +
       '<span class="badge badge-primary">已启用</span></div>' +
-      '<dl class="key-value mt-3">' + dl + '</dl>' + channels +
+      '<div class="gb-columns"><dl class="key-value">' + dl + '</dl><div class="gb-units">' + channels + '</div></div>' +
       '<dialog id="gb-dialog"><div class="row"><button class="button" type="button" data-gb-close>关闭预览</button><button class="button" type="button" data-gb-sound>开启预览声音</button></div><div class="player-stage"></div></dialog>' +
       '<div class="mt-2">' + CH.ui.infoHint('密码由加载项配置注入，不在此显示。选择已注册通道加入设备列表后可进行录像、云台和对讲。告警只产生提醒。', '', '国标服务器说明') +
         '<span class="small muted"> 说明</span></div>' +
@@ -598,6 +594,12 @@
   }
 
   function mount() {
+    var toggle = document.getElementById('gb-toggle');
+    if (toggle) toggle.onclick = function () {
+      var card = document.getElementById('gb-server-card');
+      card.hidden = !card.hidden;
+      toggle.setAttribute('aria-expanded', String(!card.hidden));
+    };
     document.querySelectorAll('[data-gb-add]').forEach(function (btn) {
       btn.onclick = async function () {
         if (btn.disabled || !CH.auth.requireAdmin('添加国标设备')) return;

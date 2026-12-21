@@ -76,18 +76,19 @@ type playState struct {
 // Service 是国标平台端（SIP UAS）的生命周期封装。
 // 安全边界：告警只转提醒，人工控制与注册、点流、告警路径分离。
 type Service struct {
-	cfg       model.GB28181Config
-	store     *MemoryStore
-	devices   *platform.DeviceManager
-	sessions  *platform.SessionManager
-	server    *gbsip.Server
-	bus       *gbsip.EventBus
-	source    *mediaSource
-	ptz       *platform.PTZController
-	talkMu    sync.Mutex
-	talks     map[string]string
-	registrar StreamRegistrar
-	sink      EventSink
+	cfg        model.GB28181Config
+	store      *MemoryStore
+	devices    *platform.DeviceManager
+	sessions   *platform.SessionManager
+	server     *gbsip.Server
+	bus        *gbsip.EventBus
+	source     *mediaSource
+	ptz        *platform.PTZController
+	talkMu     sync.Mutex
+	talks      map[string]string
+	broadcasts map[string]chan []byte
+	registrar  StreamRegistrar
+	sink       EventSink
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -116,15 +117,16 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 	}
 
 	s := &Service{
-		cfg:       cfg,
-		store:     newMemoryStore(),
-		devices:   platform.NewDeviceManager(heartbeat),
-		sessions:  platform.NewSessionManager(platform.NewPortManager(uint16(lo), uint16(hi)), cfg.ServerID),
-		registrar: registrar,
-		sink:      sink,
-		plays:     make(map[string]*playState),
-		talks:     make(map[string]string),
-		alarm:     make(chan gbsip.Event, 32),
+		cfg:        cfg,
+		store:      newMemoryStore(),
+		devices:    platform.NewDeviceManager(heartbeat),
+		sessions:   platform.NewSessionManager(platform.NewPortManager(uint16(lo), uint16(hi)), cfg.ServerID),
+		registrar:  registrar,
+		sink:       sink,
+		plays:      make(map[string]*playState),
+		talks:      make(map[string]string),
+		broadcasts: make(map[string]chan []byte),
+		alarm:      make(chan gbsip.Event, 32),
 	}
 	s.source = newMediaSource(cfg.StreamSourceListen)
 	s.server = gbsip.NewServer(sipConfig(cfg), s.devices, s.sessions, s.store)
@@ -594,9 +596,8 @@ func (s *Service) reapAt(now time.Time) {
 	}
 	s.talkMu.Lock()
 	for id := range s.talks {
-		if _, err := s.onlineChannel(id); err != nil || !s.server.TalkStatusFor(id).Active {
-			_ = s.server.StopTalk(id)
-			delete(s.talks, id)
+		if _, err := s.onlineChannel(id); err != nil || (s.broadcasts[id] == nil && !s.server.TalkStatusFor(id).Active) {
+			_ = s.endVoice(id)
 		}
 	}
 	s.talkMu.Unlock()

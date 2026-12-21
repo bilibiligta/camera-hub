@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
+	"time"
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/model"
@@ -62,8 +64,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	s.talkMu.Lock()
 	defer s.talkMu.Unlock()
 	if !on {
-		delete(s.talks, id)
-		if err := s.server.StopTalk(id); err != nil {
+		if err := s.endVoice(id); err != nil {
 			return errors.New("结束国标对讲失败")
 		}
 		return nil
@@ -75,11 +76,39 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	if err != nil {
 		return err
 	}
-	if s.server.TalkStatusFor(id).Active {
+	if s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
+	if ctx.Value(model.TalkModeKey{}) == model.TalkBroadcast {
+		channels := s.devices.Channels(deviceID)
+		if len(channels) != 1 || channels[0].ID != id {
+			return errors.New("设备级语音广播仅适用于单通道设备，请核对目录")
+		}
+		frames := make(chan []byte, 16)
+		h, err := s.server.StartBroadcast(deviceID, s.cfg.ServerID, frames)
+		if err != nil {
+			return errors.New("国标语音广播通知发送失败，请检查设备注册状态")
+		}
+		select {
+		case <-h.Ready():
+			if ctx.Err() == nil && s.snapshotRunning() {
+				s.broadcasts[id], s.talks[id] = frames, deviceID
+				return nil
+			}
+		case <-ctx.Done():
+		case <-time.After(8 * time.Second):
+		}
+		_ = s.server.StopBroadcast(deviceID)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
+	}
 	if err := s.server.StartTalk(id, deviceID, id); err != nil {
-		return errors.New("国标对讲建立失败，请检查设备是否支持 SIP 音频会话")
+		if strings.Contains(err.Error(), "no usable audio") {
+			return errors.New("国标设备未返回可用音频端口，请尝试语音广播")
+		}
+		return errors.New("国标音频邀请未成功，请在对讲方式中尝试语音广播")
 	}
 	if err := ctx.Err(); err != nil {
 		_ = s.server.StopTalk(id)
@@ -114,6 +143,22 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) er
 	if err != nil {
 		return err
 	}
+	if frames := s.broadcasts[id]; frames != nil && s.talks[id] == deviceID {
+		if len(alaw)%160 != 0 || len(alaw)/160 > cap(frames) {
+			return model.ErrUnsupported
+		}
+		for len(alaw) > 0 {
+			select {
+			case frames <- append([]byte(nil), alaw[:160]...):
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				return errors.New("国标广播音频发送超时")
+			}
+			alaw = alaw[160:]
+		}
+		return nil
+	}
 	if s.talks[id] != deviceID || !s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
@@ -121,13 +166,22 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) er
 	return nil
 }
 
+// Caller holds talkMu.
+func (s *Service) endVoice(id string) error {
+	defer delete(s.talks, id)
+	if s.broadcasts[id] != nil {
+		delete(s.broadcasts, id)
+		return s.server.StopBroadcast(s.talks[id])
+	}
+	return s.server.StopTalk(id)
+}
+
 func (s *Service) stopDeviceTalks(deviceID string) {
 	s.talkMu.Lock()
 	defer s.talkMu.Unlock()
 	for id, dev := range s.talks {
 		if deviceID == "" || dev == deviceID {
-			_ = s.server.StopTalk(id)
-			delete(s.talks, id)
+			_ = s.endVoice(id)
 		}
 	}
 }

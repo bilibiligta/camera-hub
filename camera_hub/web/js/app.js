@@ -337,8 +337,11 @@
       tasks.push(api.loadGbStatus().then(function (gb) {
         if (!current() || !gb || CH.router.currentView() !== page || editing()) return;
         if (JSON.stringify(gb) !== JSON.stringify(CH.store.state.gb28181)) {
+          const before = CH.store.state.gb28181;
           CH.store.state.gb28181 = gb;
-          CH.router.render();
+          // 心跳时间变化不替换设备列表，也不打断搜索、选择与滚动。
+          const visible = v => JSON.stringify(v, (k, x) => /heartbeat|last_seen|registered_at|updated_at/i.test(k) ? undefined : x);
+          if (visible(before) !== visible(gb)) CH.router.render();
         }
       }));
     }

@@ -23,6 +23,10 @@ func (t *RelayTalk) registerMultitrans(ctx, life context.Context) (string, error
 	if err != nil {
 		return "", err
 	}
+	return t.registerVoiceSource(ctx, life, source)
+}
+
+func (t *RelayTalk) registerVoiceSource(ctx, life context.Context, source string) (string, error) {
 	relay, client := *t.client, *t.client.HTTP
 	relay.MemoryOnly = true
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

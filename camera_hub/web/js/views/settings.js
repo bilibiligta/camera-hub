@@ -1,4 +1,4 @@
-/* 设置：执行器逐项开关、管理员停用入口、本页对讲限值、录像存储路径、账号入口 */
+/* 设置：执行器逐项开关、管理员停用入口、对讲设置 · 当前浏览器、录像存储路径、账号入口 */
 (function (global) {
   'use strict';
 
@@ -22,7 +22,7 @@
           (isAdmin ? '<span class="badge badge-ok">管理员可修改</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
         '</div>' +
         '<div class="settings-group">' +
-          settingRow('set-talk', '对讲', '仅支持按住说话，松开结束，超时自动断开；不会因事件自动发起。',
+          settingRow('set-talk', '对讲', '仅支持按住说话，松开结束，超时设为 0 时不限时；不会因事件自动发起。',
             s.settings.talkEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
           settingRow('set-record', '本地录像', '按设备的保留期和容量上限清理分片，默认不录制音频。',
             s.settings.recordEnabled && !stopped, stopped || !isAdmin, stopped ? '已停用' : '') +
@@ -70,15 +70,15 @@
 
     var limits =
       '<section class="card">' +
-        '<div class="card-head"><h2>本页对讲限值</h2><span class="sub" id="talk-period">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
+        '<div class="card-head"><h2>对讲设置 · 当前浏览器</h2><span class="sub" id="talk-period">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
         '<div class="card-pad">' +
           '<div class="field-inline">' +
             '<div class="field"><label for="set-max-day">日间最大音量（%）</label>' +
               '<input id="set-max-day" type="number" min="10" max="80" value="' + s.settings.talkMaxDay + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
             '<div class="field"><label for="set-max-night">夜间最大音量（%）</label>' +
               '<input id="set-max-night" type="number" min="5" max="60" value="' + s.settings.talkMaxNight + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
-            '<div class="field"><label for="set-timeout">对讲超时（秒）</label>' +
-              '<input id="set-timeout" type="number" min="5" max="30" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
+            '<div class="field"><label for="set-timeout">超时秒数（0 不限）</label>' +
+              '<input id="set-timeout" type="number" min="0" max="3600" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
           '<div class="field-inline mt-3">' +
             '<div class="field"><label for="set-night-start">夜间开始</label>' +
@@ -86,8 +86,7 @@
             '<div class="field"><label for="set-night-end">夜间结束</label>' +
               '<input id="set-night-end" type="time" value="' + s.settings.nightEnd + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
           '</div>' +
-          '<div class="mt-3">' + CH.ui.infoHint('夜间音量上限不会超过日间上限。预览声音开关只影响本机播放。', '', '音量与静音说明') +
-            '<span class="small muted"> 按浏览器当地时间计算，仅在当前页面会话有效。刷新后恢复默认值。</span></div>' +
+          (isAdmin ? '<button class="button button-primary mt-3" id="save-talk-limits" type="button">保存对讲设置</button> <span role="status" id="limits-result"></span>' : '') +
         '</div>' +
       '</section>';
 
@@ -167,25 +166,26 @@
     });
   }
 
-  function bindLimit(id, key) {
-    var el = document.getElementById(id);
-    el.addEventListener('change', function () {
-      var s = CH.store.state.settings;
-      if (!CH.auth.requireAdmin('修改对讲限值') || !el.value || !el.reportValidity()) {
-        el.value = s[key];
-        return;
-      }
-      var patch = {};
-      patch[key] = el.type === 'number' ? Number(el.value) : el.value;
-      var next = Object.assign({}, s, patch);
-      if (next.talkMaxNight > next.talkMaxDay) {
-        patch.talkMaxNight = next.talkMaxDay;
-        document.getElementById('set-max-night').value = next.talkMaxDay;
-        u.toast('夜间音量上限已调至日间上限', 'warn');
-      }
-      CH.store.updateSettings(patch);
+  function saveLimits() {
+    if (!CH.auth.requireAdmin('保存对讲设置')) return;
+    const result = document.getElementById('limits-result');
+    result.textContent = '';
+    const patch = {};
+    for (const [id,key] of Object.entries({'max-day':'talkMaxDay','max-night':'talkMaxNight',timeout:'talkTimeoutSec','night-start':'nightStart','night-end':'nightEnd'})) {
+      const field = document.getElementById('set-' + id);
+      field.required = true;
+      if (!field.reportValidity()) return;
+      patch[key] = field.type === 'number' ? Number(field.value) : field.value;
+    }
+    if (patch.talkMaxNight > patch.talkMaxDay) {
+      result.textContent = '夜间音量不能超过日间音量';
+      return;
+    }
+    try {
+      CH.store.saveTalkLimits(patch);
+      result.textContent = '已保存到当前浏览器';
       document.getElementById('talk-period').textContent = CH.store.isNight() ? '当前夜间时段' : '当前日间时段';
-    });
+    } catch (_) { result.textContent = '保存失败，请检查浏览器存储权限'; }
   }
 
   async function savePath() {
@@ -295,11 +295,7 @@
     bindSwitch('set-talk', 'talkEnabled', '对讲');
     bindSwitch('set-record', 'recordEnabled', '本地录像');
     bindSwitch('set-automation', 'automationEnabled', '自动化与定时录像');
-    bindLimit('set-max-day', 'talkMaxDay');
-    bindLimit('set-max-night', 'talkMaxNight');
-    bindLimit('set-timeout', 'talkTimeoutSec');
-    bindLimit('set-night-start', 'nightStart');
-    bindLimit('set-night-end', 'nightEnd');
+    document.getElementById('save-talk-limits')?.addEventListener('click', saveLimits);
     var recordingPathBtn = document.getElementById('recording-path-save');
     if (recordingPathBtn) recordingPathBtn.addEventListener('click', savePath);
 

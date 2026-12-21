@@ -379,3 +379,41 @@
 #gb-dialog .player-stage { position: relative; width: 100%; aspect-ratio: 16/9; background: #101419; overflow: hidden; }
 #gb-dialog .player-video { width: 100%; height: 100%; object-fit: contain; }
 #ptz-gate { white-space: normal; }
+
+/* 工作区工具条和按需展开的使用说明 */
+.page-help, .stream-details { margin: 16px 0; font-size: 13px; overflow-wrap: anywhere; }
+.page-help summary, .stream-details summary { cursor: pointer; color: var(--primary); font-weight: 650; padding: 8px 0; width: fit-content; }
+.page-help p { max-width: 78ch; line-height: 1.7; margin: 8px 0; }
+.hub-actions { justify-content: flex-end; margin-bottom: 14px; }
+.recording-link { color: var(--primary); text-decoration: none; }
+.recording-link:hover { border-color: var(--primary); }
+#overview-grid { grid-template-columns: minmax(0, 1fr) minmax(280px, 32%); align-items: start; }
+#overview-grid > * { min-width: 0; }
+#overview-recent { display: flex; flex-direction: column; }
+.device-tools, .gb-unit { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px; }
+.device-tools input { flex: 1 1 165px; min-width: 0; border: 1px solid var(--border-strong); border-radius: var(--r-md); padding: 9px 12px; background: var(--surface); color: var(--text); }
+#filter-chips { gap: 4px; flex-wrap: wrap; }
+#gb-server-card[hidden], [data-device-card][hidden] { display: none; }
+#gb-toggle[aria-expanded=true] { color: var(--primary); background: var(--primary-soft); }
+.gb-columns { display: grid; grid-template-columns: minmax(240px, 1fr) 2fr; gap: 16px; margin-top: 12px; }
+.gb-units { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(245px,100%),1fr)); gap: 10px; align-content: start; }
+.gb-unit { background: var(--surface-2); border-radius: var(--r-md); overflow-wrap: anywhere; }
+.gb-unit strong { width: 100%; }
+.live-view { max-width: 1100px; margin: auto; }
+.live-picker .device-picker { width: fit-content; max-width: 100%; padding: 4px 8px; margin-bottom: 10px; }
+.live-picker svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; }
+.live-picker select { max-width: min(52vw, 300px); }
+.live-view .player-shell { max-height: 62vh; width: 100%; }
+.live-controls { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; margin-top: 10px; }
+.live-controls .card { padding: 12px; min-width: 0; }
+.live-controls .ptz-stage { padding: 8px 0; }
+.live-controls .ptz-controls, .live-controls .pad, .live-controls .zoom-stack { display: flex; gap: 5px; }
+.live-controls .pad-button { width: 42px; height: 42px; }
+.live-controls .zoom-label { display: none; }
+.live-controls .ptt-button { min-height: 42px; padding: 7px; font-size: 14px; margin-top: 8px; }
+.live-controls .volume-row, .live-controls .ptt-status, .live-controls .card-foot { margin-top: 5px; padding: 0; font-size: 12px; }
+.live-controls .volume-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.live-controls .volume-row input { min-width: 80px; flex: 1; }
+@media(max-width: 1050px) {
+  #overview-grid, .gb-columns, .live-controls { grid-template-columns: minmax(0,1fr); }
+}

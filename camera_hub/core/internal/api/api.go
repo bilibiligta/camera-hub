@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -535,6 +536,7 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		DeviceID string `json:"device_id"`
 		ID       string `json:"id"`
+		Mode     string `json:"mode"`
 		Action   string `json:"action"`
 		On       *bool  `json:"on"`
 		Source   string `json:"source"`
@@ -557,7 +559,15 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 		start = *body.On
 	}
 	if start {
-		if err := s.hub.Talk().Start(r.Context(), id); err != nil {
+		ctx := r.Context()
+		if body.Mode != "" {
+			if body.Mode != model.TalkBroadcast && body.Mode != model.TalkSeparate {
+				handleError(w, model.ErrUnsupported)
+				return
+			}
+			ctx = context.WithValue(ctx, model.TalkModeKey{}, body.Mode)
+		}
+		if err := s.hub.Talk().Start(ctx, id); err != nil {
 			handleError(w, err)
 			return
 		}

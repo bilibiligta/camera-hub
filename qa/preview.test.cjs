@@ -315,19 +315,23 @@ for (const reason of ['keyboard', 'pointercancel', 'blur', 'hidden', 'stream', '
   });
 }
 
-function confirmTalk(b) {
+test('首次按住即可对讲，0 秒不自动中断', async () => {
+  const b = browser();
+  b.store.state.settings.talkTimeoutSec = 0;
+  b.live();
   b.el('ptt-button').fire('pointerdown');
+  await flush();
+  b.advance(61000);
+  assert.equal(b.sessions.length, 1);
+  assert.equal(b.sessions[0].closed, 0);
   b.el('ptt-button').fire('pointerup');
-  assert.equal(b.sessions.length, 0);
-  b.confirm();
-  assert.equal(b.sessions.length, 0);
-}
+  assert.equal(b.sessions[0].closed, 1);
+});
 
 test('对讲按压后立即松手，晚到的麦克风授权不会恢复对讲', async () => {
   const start = deferred();
   const b = browser({ start: () => start.promise });
   b.live();
-  confirmTalk(b);
   const ptt = b.el('ptt-button');
   ptt.fire('pointerdown');
   assert.equal(b.sessions[0].volume, 40);
@@ -345,7 +349,6 @@ for (const reason of ['timeout', 'error', 'blur', 'hidden', 'settings', 'auth', 
   test('对讲同步结束并释放麦克风 ' + reason, async () => {
     const b = browser();
     b.live();
-    confirmTalk(b);
     b.el('ptt-button').fire('keydown', { key: ' ' });
     await flush();
     assert.equal(b.store.state.talkActiveDeviceId, 'one');

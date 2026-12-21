@@ -55,7 +55,9 @@ async function browser(page, opts = {}) {
     storage: {used_bytes: 768 * 1024, quota_bytes: 32 * 1073741824, file_count: 2},
     el: id => b.dom[id]
   };
+  const storage = new Map();
   const window = {
+    localStorage: {getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v)},
     location: {search: '', href: 'https://example.invalid/?demo=1&color=light#/settings', reload() { b.reloaded = true; }},
     history: { replaceState(_data, _title, url) { b.replaced = url; } },
     setInterval(fn, delay) { assert.equal(delay, 5000); b.poll = fn; },
@@ -308,18 +310,21 @@ test('后台、弹窗和正在输入时不打断设备界面，事件失败不�
 test('设置不提供伪通知或 API 地址选项，对讲限值按数字处理且不清空录像目录草稿', async () => {
   const b = await browser('settings');
   assert.doesNotMatch(b.html, /set-cooldown|api-base|夜间免打扰|通知冷却/);
-  assert.equal(b.el('set-timeout').max, '30');
+  assert.equal(b.el('set-timeout').max, '3600');
   const path = b.el('recording-path');
   path.value = '/unsaved';
   const day = b.el('set-max-day');
   day.value = '25';
-  day.fire('change');
-  assert.equal(b.CH.store.state.settings.talkMaxDay, 25);
-  assert.equal(b.CH.store.state.settings.talkMaxNight, 25);
+  b.el('set-max-night').value = '25';
   const timeout = b.el('set-timeout');
   timeout.value = '45';
-  timeout.fire('change');
-  assert.equal(b.CH.store.state.settings.talkTimeoutSec, 15);
+  assert.equal(b.CH.store.state.settings.talkTimeoutSec, 0);
+  b.el('save-talk-limits').fire('click');
+  assert.equal(b.CH.store.state.settings.talkMaxDay, 25);
+  assert.equal(b.CH.store.defaultSettings().talkTimeoutSec, 45);
+  timeout.value = '0';
+  b.el('save-talk-limits').fire('click');
+  assert.equal(b.CH.store.defaultSettings().talkTimeoutSec, 0);
   assert.equal(path.value, '/unsaved');
   assert.equal(b.writes.length, 0);
 });

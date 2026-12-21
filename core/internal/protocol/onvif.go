@@ -77,6 +77,7 @@ func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTC
 	if cfg.ONVIFVideo == "rtsp" {
 		a.override = RTSPWithCredentials(cfg.RTSPURL, "", "")
 	}
+	a.talk.separateSource = a.SourceURL
 	if cfg.TalkProtocol == model.TalkProtocolMultitrans {
 		a.talk.multitransSource = a.SourceURL
 	}
@@ -278,7 +279,11 @@ func (a *ONVIFAdapter) Audio(context.Context, bool) error { return model.ErrUnsu
 
 // Talk 使用已注册 RTSP 源的回传通道。仅支持由 go2rtc 成功协商的机型。
 func (a *ONVIFAdapter) Talk(ctx context.Context, on bool) error {
-	return a.talk.Talk(ctx, on)
+	err := a.talk.Talk(ctx, on)
+	if on && errors.Is(err, model.ErrUnsupported) && a.talk.multitransSource == nil {
+		return errors.New("ONVIF 音频回传协商失败，请尝试独立 RTSP 连接，或在设备设置中选择适配的对讲方式")
+	}
+	return err
 }
 
 func (a *ONVIFAdapter) WriteTalkAudio(ctx context.Context, alaw []byte) error {

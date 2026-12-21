@@ -423,9 +423,9 @@
       ptzStop: function (id) { return write('POST', ENDPOINTS.ptzStop(id), {}); },
       ptzStopAll: function () { return write('POST', ENDPOINTS.ptzStopAll, {}); },
       audio: function (id, on) { return write('POST', ENDPOINTS.audio, { device_id: id, on: !!on }); },
-      talk: function (id, on) {
+      talk: function (id, on, mode) {
         var start = on === true || on === 'start' || on === 'on';
-        return write('POST', ENDPOINTS.talk, { device_id: id, on: start, source: 'web_ui_manual' }, null, {timeoutMs: 12000});
+        return write('POST', ENDPOINTS.talk, { device_id: id, on: start, mode: mode || undefined, source: 'web_ui_manual' }, null, {timeoutMs: 12000});
       },
       sendAudio: async function (id, frame, signal) {
         var token = getToken();

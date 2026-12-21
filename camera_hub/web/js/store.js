@@ -87,7 +87,23 @@
     return rules;
   }
 
+  const limitsKey = 'camera-hub.ptt.v1';
+  function talkLimits(v) {
+    const {talkTimeoutSec, talkMaxDay, talkMaxNight, nightStart, nightEnd} = v;
+    if (!Number.isInteger(talkTimeoutSec) || talkTimeoutSec < 0 || talkTimeoutSec > 3600 ||
+        !Number.isInteger(talkMaxDay) || talkMaxDay < 10 || talkMaxDay > 80 ||
+        !Number.isInteger(talkMaxNight) || talkMaxNight < 5 || talkMaxNight > Math.min(60, talkMaxDay) ||
+        ![nightStart, nightEnd].every(t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))) throw Error('invalid');
+    return {talkTimeoutSec, talkMaxDay, talkMaxNight, nightStart, nightEnd};
+  }
+  function saveTalkLimits(values) {
+    const patch = talkLimits(values);
+    global.localStorage.setItem(limitsKey, JSON.stringify(patch));
+    updateSettings(patch);
+  }
   function defaultSettings() {
+    var prefs = {};
+    try { prefs = talkLimits(JSON.parse(global.localStorage.getItem(limitsKey))); } catch (_) {}
     return {
       apiBase: '',
       // RES-02：冷启动默认安全态
@@ -104,13 +120,14 @@
       talkMaxDay: 70,
       talkMaxNight: 40,
       audioEnabled: false,
-      talkTimeoutSec: 15,
+      talkTimeoutSec: 0,
       audioRecord: false,
       // 通知与婴儿监测
       notifyCooldownMin: 5,
       nightDND: true,
       nightStart: '22:00',
       nightEnd: '07:00',
+      ...prefs,
       storageQuotaGB: 256,
       retentionDays: 14,
       // 算法配置：动作恒为 notify，绝不驱动执行器
@@ -214,7 +231,7 @@
     EVENT_TYPES: EVENT_TYPES,
     CAP_LABELS: CAP_LABELS,
     PROTOCOL_LABELS: PROTOCOL_LABELS,
-    defaultSettings: defaultSettings,
+    defaultSettings: defaultSettings, saveTalkLimits: saveTalkLimits,
     subscribe: subscribe,
     emit: emit,
     set: set,

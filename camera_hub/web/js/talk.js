@@ -5,7 +5,7 @@
   // 同一设备的停止接口按设备 ID 生效，必须等旧请求完成才能再次连接。
   var stopping = new Map();
 
-  function open(id, volume, failure) {
+  function open(id, volume, failure, mode) {
     var closed = false, started = false, requested = false;
     var context, mic, processor, gain, starting, sending = false;
     var abort = new AbortController();
@@ -106,7 +106,7 @@
         send();
       };
       requested = true;
-      var res = await CH.api.talk(id, 'start');
+      var res = await CH.api.talk(id, 'start', mode);
       if (closed) {
         if (res.ok) await stopDevice();
         return false;

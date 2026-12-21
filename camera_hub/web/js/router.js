@@ -11,12 +11,46 @@
     return views[hash] ? hash : 'overview';
   }
 
+  // 只合并静态说明。状态、错误、表单和正在操作的控件留在原位。
+  function collectHelp(main) {
+    if (!main.querySelectorAll) return;
+    const help = document.createElement('details');
+    help.className = 'page-help';
+    help.innerHTML = '<summary>使用说明</summary>';
+    const seen = new Set();
+    main.querySelectorAll('.page-head > div:first-child > p, .info-hint, .note-box.is-info, .setting-row .setting-text > p, p.field-hint:not([role])').forEach(node => {
+      if (node.closest('dialog, [data-device-card], form') || node.querySelector('input,button,select') || node.hasAttribute('id')) return;
+      const body = node.querySelector('.info-hint-bubble') || node;
+      const key = body.textContent.trim();
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        const row = document.createElement('p');
+        const title = node.getAttribute('aria-label') || node.closest('.setting-text')?.querySelector('strong')?.textContent;
+        if (title) {
+          const label = document.createElement('strong');
+          label.textContent = title + '　';
+          row.append(label);
+        }
+        row.append(...body.childNodes);
+        help.append(row);
+      }
+      const parent = node.parentElement;
+      node.remove();
+      if (/^mt-\d+$/.test(parent.className) && (!parent.children.length || parent.querySelector(':scope > span.small.muted:only-child'))) parent.remove();
+    });
+    if (seen.size) main.append(help);
+  }
+
   function render() {
     var name = parse();
     var main = document.getElementById('main-content');
     var view = views[name];
     if (!main || !view) return;
     if (views[current] && typeof views[current].unmount === 'function') views[current].unmount();
+    const same = current === name;
+    const top = same ? global.scrollY : 0;
+    const panelOpen = same && main.querySelector?.('#gb-toggle')?.getAttribute('aria-expanded') === 'true';
+    const helpOpen = same && main.querySelector?.('.page-help')?.open;
     current = name;
     main.innerHTML = view.render();
     document.title = (view.title || '摄像头中心') + ' · 摄像头中心';
@@ -29,7 +63,10 @@
     if (typeof view.mount === 'function') {
       try { view.mount(); } catch (err) { console.error('[view mount]', name, err); }
     }
-    global.scrollTo({ top: 0, behavior: 'auto' });
+    collectHelp(main);
+    if (panelOpen) main.querySelector('#gb-toggle')?.click();
+    if (helpOpen && main.querySelector('.page-help')) main.querySelector('.page-help').open = true;
+    global.scrollTo({ top: top || 0, behavior: 'auto' });
   }
 
   function register(name, view) { views[name] = view; }

@@ -411,3 +411,41 @@ func TestLoopbackManualPTZAndTalk(t *testing.T) {
 		t.Fatal("已挂断的对讲仍接受音频")
 	}
 }
+
+func TestBroadcastTalkLoopback(t *testing.T) {
+	cam := loopback(t, "udp4")
+	cam.register()
+	cam.catalog()
+	audio := udpCameraSocket(t)
+	ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+	ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+	started := make(chan error, 1)
+	go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+	cam.wait("MESSAGE", "<CmdType>Broadcast</CmdType>")
+	invite := cam.request("INVITE")
+	invite.RequestURI = "sip:" + cam.svc.cfg.ServerID + "@" + cam.conn.RemoteAddr().String()
+	invite.ContentType = "application/sdp"
+	invite.Body = fmt.Sprintf("v=0\r\no=%s 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 8\r\na=recvonly\r\n", testDevice, audio.LocalAddr().(*net.UDPAddr).Port)
+	cam.send(invite)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	voice := bytes.Repeat([]byte{0xd5}, 320)
+	if err := cam.svc.WriteTalkAudio(ctx, testChannel, voice); err != nil {
+		t.Fatal(err)
+	}
+	audio.SetReadDeadline(time.Now().Add(time.Second))
+	for range 2 {
+		pkt := make([]byte, 1024)
+		n, err := audio.Read(pkt)
+		if err != nil || n != 172 || !bytes.Equal(pkt[12:n], voice[:160]) {
+			t.Fatal("missing broadcast frame", n, err)
+		}
+	}
+	if err := cam.svc.Talk(ctx, testChannel, false); err != nil {
+		t.Fatal(err)
+	}
+	if cam.svc.WriteTalkAudio(ctx, testChannel, voice) == nil {
+		t.Fatal("accepted audio after stop")
+	}
+}

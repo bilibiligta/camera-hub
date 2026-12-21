@@ -22,6 +22,7 @@ import (
 type RelayTalk struct {
 	client           *Go2RTCClient
 	xiaomi           bool
+	separateSource   func(context.Context) (string, error)
 	multitransSource func(context.Context) (string, error)
 	streamID         string
 	mu               sync.Mutex
@@ -100,6 +101,18 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 	case t.multitransSource != nil:
 		target, err = t.registerMultitrans(startCtx, sessionCtx)
 		session.codec = "pcma/8000"
+	case t.separateSource != nil && ctx.Value(model.TalkModeKey{}) == model.TalkSeparate:
+		var source string
+		source, err = t.separateSource(startCtx)
+		if err == nil {
+			target, err = t.registerVoiceSource(startCtx, sessionCtx, source)
+		}
+		if err == nil {
+			probe, done := context.WithTimeout(startCtx, 3*time.Second)
+			session.codec, _ = NewRelayTalk(t.client, target).backchannelCodec(probe)
+			done()
+			err = startCtx.Err()
+		}
 	case t.xiaomi:
 		session.codec, err = t.backchannelCodec(startCtx)
 	default:

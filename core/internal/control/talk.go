@@ -80,7 +80,7 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	if maxDuration := c.config.TalkMaxDuration(); maxDuration > 0 {
 		openCtx, cancel = context.WithTimeout(ctx, min(12*time.Second, maxDuration))
 	} else {
-		openCtx, cancel = context.WithCancel(ctx)
+		openCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 	}
 	state := &talkState{adapter: adapter, sessionID: session.SessionID, pending: true, cancel: cancel}
 	c.mu.Lock()
@@ -113,9 +113,22 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	if duration > 0 {
 		state.expiresAt = time.Now().Add(duration)
 		state.timer = time.AfterFunc(duration, func() { c.stopInternal(deviceID, state) })
+	} else {
+		c.armIdleTimer(deviceID, state)
 	}
 	c.mu.Unlock()
 	return nil
+}
+
+// 松手请求丢失时也能释放设备。只有同一会话成功上传音频才续期。
+func (c *TalkController) armIdleTimer(id string, st *talkState) {
+	const idle = 5 * time.Second
+	st.expiresAt = time.Now().Add(idle)
+	if st.timer == nil {
+		st.timer = time.AfterFunc(idle, func() { c.stopIfIdle(id, st, true) })
+	} else {
+		st.timer.Reset(idle)
+	}
 }
 
 func (c *TalkController) SetLookup(f func(string) protocol.Adapter) { c.lookup = f }
@@ -141,7 +154,11 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 	if !ok {
 		return model.ErrUnsupported
 	}
-	return sink.WriteTalkAudio(ctx, alaw)
+	err = sink.WriteTalkAudio(ctx, alaw)
+	if err == nil && c.config.TalkMaxDuration() == 0 {
+		c.armIdleTimer(id, st)
+	}
+	return err
 }
 
 func (c *TalkController) Stop(ctx context.Context, id string) error {
@@ -178,9 +195,13 @@ func endTalk(adapter protocol.Adapter) {
 }
 
 func (c *TalkController) stopInternal(id string, expected *talkState) {
+	c.stopIfIdle(id, expected, false)
+}
+
+func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 	c.mu.Lock()
 	st := c.active[id]
-	if st == nil || (expected != nil && st != expected) {
+	if st == nil || (expected != nil && st != expected) || (idle && time.Now().Before(st.expiresAt)) {
 		c.mu.Unlock()
 		return
 	}

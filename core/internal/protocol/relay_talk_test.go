@@ -172,3 +172,68 @@ func TestRelayTalkIdleTimeout(t *testing.T) {
 		t.Error("idle relay did not shut down")
 	}
 }
+
+func TestSeparateONVIFTalk(t *testing.T) {
+	created, removed := make(chan string, 1), make(chan string, 1)
+	reader := make(chan *http.Response, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.Method {
+		case "PATCH":
+			if !strings.HasPrefix(q.Get("name"), ".camera-hub-talk-") || q.Get("src") != "rtsp://192.0.2.50/main" {
+				t.Error("wrong temporary stream")
+			}
+			created <- q.Get("name")
+		case "GET":
+			name := <-created
+			if q.Get("src") != name {
+				t.Error("probed preview")
+			}
+			created <- name
+			io.WriteString(w, `{"producers":[{"medias":["audio, sendonly, PCMA/8000"]}]}`)
+		case "POST":
+			name := <-created
+			if q.Get("dst") != name {
+				t.Error("used preview")
+			}
+			created <- name
+			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(q.Get("src"))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			reader <- resp
+		case "DELETE":
+			removed <- q.Get("src")
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer server.Close()
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFVideo: "rtsp", RTSPURL: "rtsp://192.0.2.50/main"}, server.Client(), &Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL})
+	ctx := context.WithValue(t.Context(), model.TalkModeKey{}, model.TalkSeparate)
+	if err := a.Talk(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	resp := <-reader
+	defer resp.Body.Close()
+	voice := bytes.Repeat([]byte{0xd5}, 320)
+	if err := a.WriteTalkAudio(ctx, voice); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 364)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || !bytes.Equal(buf[44:], voice) {
+		t.Fatal("bad audio")
+	}
+	if err := a.Talk(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case name := <-removed:
+		if name != <-created {
+			t.Fatal("deleted wrong stream")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("alias not removed")
+	}
+}

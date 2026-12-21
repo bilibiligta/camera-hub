@@ -8,7 +8,6 @@
   var held = null;
   var talkSession = null;
   var ptzTarget = null;
-  var talkConfirmed = false;
   var stopping = new Map();
   var cooldowns = new Map();
 
@@ -75,10 +74,9 @@
     var g = ptzGates();
     var ptzPanel =
       '<section class="card card-pad" id="ptz-panel">' +
-        '<div class="row-between"><h2 style="margin:0;font-size:15px">云台控制（按压式）</h2>' +
+        '<div class="row-between"><h2 style="margin:0;font-size:15px">云台</h2>' +
           '<span class="badge" id="ptz-gate"></span>'  +
         '</div>' +
-        '<p class="muted small" style="margin:8px 0 0">按住方向键转动，松开立即停止；单次动作有上限，到达后自动停止并进入冷却。不会自动转动。</p>' +
         '<div class="ptz-stage">' +
           '<div class="ptz-controls">' +
             '<div class="pad">' +
@@ -103,19 +101,21 @@
           '<span class="small muted"> 控制锁说明</span></div>' +
       '</section>';
 
+    var mode = d.Protocol === 'gb28181' ? '<option value="">SIP 直连</option><option value="gb-broadcast">语音广播（单通道）</option>' :
+      d.Protocol === 'onvif' && d.TalkProtocol !== 'multitrans' ? '<option value="">标准回传</option><option value="rtsp-separate">独立 RTSP 连接</option>' : '';
     var talkPanel =
       '<section class="card card-pad">' +
-        '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲（人工按压）</h2>' +
+        '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲</h2>' +
+          (mode ? '<select id="talk-mode" aria-label="对讲方式">' + mode + '</select>' : '') +
           '<span id="talk-badge" class="badge">' + (talkOn ? '等待画面' : '对讲已关闭') + '</span>' +
         '</div>' +
-        '<p class="muted small" style="margin:8px 0 0">请用 HTTPS 或 localhost 访问。按住说话，松开后立即停用麦克风。</p>' +
         '<button class="ptt-button mt-3" id="ptt-button" type="button" disabled>' +
-          CH.icon('mic') + '<span>按住说话（Push to Talk）</span>' +
+          CH.icon('mic') + '<span>按住说话</span>' +
         '</button>' +
         '<div class="ptt-status mt-3">麦克风未启用</div>' +
         '<div class="volume-row mt-4">' +
           '<div class="row-between"><label class="small strong" for="talk-volume">对讲音量 ' +
-          CH.ui.infoHint('调节本机发送的麦克风音量。预览静音不影响对讲，夜间使用较低上限。', '', '对讲音量说明') +
+          CH.ui.infoHint('对讲需 HTTPS 或 localhost。按住说话，松开停止。调节本机发送的麦克风音量。预览静音不影响对讲，夜间使用较低上限。', '', '对讲音量说明') +
           '</label>' +
           '<span class="mono" id="talk-volume-label">' + Math.min(s.settings.talkVolume, maxVol) + '% / 上限 ' + maxVol + '%</span></div>' +
           '<input id="talk-volume" type="range" min="0" max="' + maxVol + '" value="' + Math.min(s.settings.talkVolume, maxVol) + '"' +
@@ -145,11 +145,9 @@
           '<span class="small muted"> 故障行为说明</span></div>' +
       '</section>';
 
-    return u.pageHead('实时画面', '',
-      CH.ui.infoHint('人工查看画面；云台按住才动、松开即停；对讲需按住按钮，松开即结束。', '', '画面操作说明') +
-      u.devicePickerHTML()) +
-      '<div class="preview-layout"><div>' + player + '<div class="mt-4">' + ptzPanel + '</div></div>' +
-      '<div class="stream-panel">' + talkPanel + infoPanel + '</div></div>';
+    return '<div class="live-view"><div class="live-picker">' + u.devicePickerHTML() + '</div>' +
+      player + '<div class="live-controls">' + ptzPanel + talkPanel + '</div>' +
+      '<details class="stream-details"><summary>画面信息</summary>' + infoPanel + '</details></div>';
   }
 
   // 只有当前挂载的播放器已解码画面时，才允许控制对应的设备。
@@ -221,13 +219,15 @@
     var status = document.querySelector('.ptt-status');
     var badge = document.getElementById('talk-badge');
     var volume = document.getElementById('talk-volume');
+    var mode = document.getElementById('talk-mode');
+    if (mode) mode.disabled = !!talkSession;
     var reason = talkGate();
     var live = talkSession && talkSession.live;
     if (btn) {
       btn.classList.toggle('is-talking', !!live);
       btn.disabled = !!reason || !!ptzTarget;
       var label = btn.querySelector('span');
-      if (label) label.textContent = live ? '对讲中…松开结束' : (talkSession ? '正在连接…松开取消' : '按住说话（Push to Talk）');
+      if (label) label.textContent = live ? '对讲中…松开结束' : (talkSession ? '正在连接…松开取消' : '按住说话');
     }
     if (badge) {
       badge.className = reason ? 'badge badge-warn' : 'badge badge-ok';
@@ -236,7 +236,7 @@
     if (volume) volume.disabled = !CH.auth.isAdmin() || !!talkSession || preview.savingVolume;
     if (status) {
       status.classList.toggle('is-live', !!live);
-      status.textContent = live ? '对讲中 · 松开即结束，最长 ' + talkSession.seconds + ' 秒'
+      status.textContent = live ? '对讲中 · 松开即结束' + (talkSession.seconds ? '，最长 ' + talkSession.seconds + ' 秒' : '')
         : talkSession ? '正在连接麦克风与设备，请保持按压'
         : reason || '麦克风未启用';
     }
@@ -258,43 +258,28 @@
     if (talkSession || ptzTarget || talkGate() || !CH.auth.requireAdmin('发起对讲')) return false;
     var view = preview;
     var settings = CH.store.state.settings;
-    if (!talkConfirmed) {
-      CH.ui.confirm({
-        title: '确认发起对讲？',
-        message: '对讲仅在你按住按钮时发声，松开立即结束。',
-        confirmText: '我已了解，继续',
-        danger: false, icon: 'mic', tone: 'warn',
-        detail: '确认后请再次按住“按住说话”按钮开始。夜间请降低音量，避免打扰家人。',
-        onConfirm: function () {
-          if (!current(view) || talkGate()) return;
-          talkConfirmed = true;
-          CH.ui.toast('已确认对讲提示，请再次按住按钮开始', 'ok');
-        }
-      });
-      return false;
-    }
-    var session = { seconds: Math.min(30, Math.max(1, Number(settings.talkTimeoutSec) || 15)) };
+    var session = { seconds: Number(settings.talkTimeoutSec) || 0 };
     function failed(message) {
       if (talkSession !== session) return;
       stopTalk('error');
       CH.ui.toast(message, 'error');
     }
     try {
-      session.handle = CH.Talk.open(view.id, Math.min(settings.talkVolume, CH.store.effectiveMaxVolume()), failed);
+      session.handle = CH.Talk.open(view.id, Math.min(settings.talkVolume, CH.store.effectiveMaxVolume()), failed, document.getElementById('talk-mode')?.value);
     } catch (_) {
       CH.ui.toast('无法创建对讲，请检查浏览器和麦克风权限', 'error');
       return false;
     }
     talkSession = session;
-    session.timer = setTimeout(function () {
-      if (talkSession === session) stopTalk('timeout');
-    }, session.seconds * 1000);
     updateTalkUI();
     ptzUpdatePadUI();
     session.handle.start().then(function (live) {
       if (talkSession !== session) return;
       if (!live || !current(view) || talkGate()) { stopTalk('cancel'); return; }
       session.live = true;
+      if (session.seconds > 0) session.timer = setTimeout(function () {
+        if (talkSession === session) stopTalk('timeout');
+      }, session.seconds * 1000);
       CH.store.set({ talkActiveDeviceId: view.id, lastAction: '人工发起对讲' }, 'talk');
       updateTalkUI();
     }).catch(function (err) {
@@ -606,7 +591,6 @@
     refreshControls();
   });
   CH.store.subscribe('ptz-stop', function () {
-    talkConfirmed = false;
     stopControls('safety-stop');
   });
 
