@@ -561,7 +561,7 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 	if start {
 		ctx := r.Context()
 		if body.Mode != "" {
-			if body.Mode != model.TalkBroadcast && body.Mode != model.TalkSeparate {
+			if body.Mode != model.TalkAuto && body.Mode != model.TalkBroadcast && body.Mode != model.TalkSeparate {
 				handleError(w, model.ErrUnsupported)
 				return
 			}

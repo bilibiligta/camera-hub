@@ -774,3 +774,46 @@ test('实际 API 慢速成功响应取消超时器，与首帧计时独立', asy
   p.player.dispose();
   assert.equal(b.timers.size, 0);
 });
+
+test('小米播放中卡帧或视频轨结束后退避重连，后台不重新拉流', async () => {
+  const b = browser();
+  const p = await b.attach({autoRecover:true});
+  p.video.frame();
+  b.api.setAudioEnabled('one', true);
+  b.advance(12000);
+  assert.equal(p.state(), 'connecting');
+  p.video.frame();
+  b.advance(1500);
+  assert.equal(b.peers.length, 1);
+  p.peer.video.end();
+  b.hide(true);
+  b.advance(5000);
+  assert.equal(b.peers.length, 1);
+  b.hide(false);
+  b.advance(1500); await flush();
+  assert.equal(b.peers.length, 2);
+  assert.equal(p.video.muted, false);
+  p.video.frame();
+  b.advance(14999);
+  assert.equal(b.peers.length, 2);
+  b.advance(1); await flush();
+  assert.equal(b.peers.length, 3);
+  for (let i=0;i<=30;i++) { p.video.frame(); b.advance(1000); }
+  b.peers.at(-1).ice('failed');
+  b.advance(1500); await flush();
+  assert.equal(b.peers.length, 4);
+  p.player.dispose();
+  assert.equal(b.timers.size, 0);
+});
+
+test('小米临时故障最多重试五次，鉴权失败立即停止', async () => {
+  for (const code of [502,401]) {
+    const b = browser({signal:async()=>{throw signalError(code);}});
+    const p = await b.attach({autoRecover:true});
+    for (const delay of [1500,3000,6000,12000,24000,60000]) {
+      b.advance(delay); await flush();
+    }
+    assert.equal(b.signals.length,code===502?6:1);
+    assert.equal(p.state(),'error');
+  }
+});

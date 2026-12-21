@@ -86,7 +86,10 @@
     var token = CH.api.getToken && CH.api.getToken();
     var signalController = null;
     var retryTimer = null;
-    var retried = false;
+    var retries = 0;
+    var stableSince = null;
+    var deferredRetry = false;
+    var ratio = 0;
     var everPlayed = false;
     var playBlocked = false;
     var negotiated = false;
@@ -118,20 +121,26 @@
       return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
     }
 
-    // 每次挂载最多自动重建一次，首次成功播放后只允许手动重连。
-    // 短暂等待期间保留可恢复的媒体连接，迟到的首帧可取消重试。
-    function retryOnce() {
-      if (retried || everPlayed || playBlocked || document.hidden || !stillSelected()) return false;
+    // 小米会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
+    function scheduleRetry() {
+      if (playBlocked || !stillSelected()) return false;
+      if (opts.autoRecover ? retries >= 5 : retries || everPlayed) return false;
       if (retryTimer !== null) return true;
+      stableSince = null;
+      if (document.hidden) return deferredRetry = !!opts.autoRecover;
       retryTimer = setTimeout(function () {
         retryTimer = null;
-        if (disposed || everPlayed || playBlocked) return;
+        if (disposed || playBlocked) return;
         if (!stillSelected()) { dispose(); return; }
-        if (document.hidden) { setStatus('error', '连接失败，请重新连接'); return; }
-        retried = true;
+        if (document.hidden) {
+          deferredRetry = !!opts.autoRecover;
+          if (!deferredRetry) setStatus('error', '连接失败，请重新连接');
+          return;
+        }
+        retries++;
         closePeer();
         connect();
-      }, 1500);
+      }, 1500 * Math.pow(2, retries));
       return true;
     }
 
@@ -153,7 +162,16 @@
     function onFrame() {
       if (!canWatch() || !videoTrack || video.paused || !video.videoWidth || !video.videoHeight) return;
       lastFrameAt = Date.now();
-      if (!everPlayed) { everPlayed = true; cancelRetry(); }
+      if (!everPlayed || retryTimer !== null) cancelRetry();
+      everPlayed = true;
+      playBlocked = deferredRetry = false;
+      if (stableSince === null) stableSince = lastFrameAt;
+      if (lastFrameAt - stableSince >= 30000) retries = 0;
+      var nextRatio = video.videoWidth / video.videoHeight;
+      if (ratio !== nextRatio && container.parentElement && container.parentElement.style) {
+        ratio = nextRatio;
+        container.parentElement.style.setProperty('--camera-ratio', String(ratio));
+      }
       frameSeen = true;
       if (lastState !== 'live') setStatus('live', '');
     }
@@ -205,7 +223,7 @@
         if (!active()) return;
         if (!useFrameCallback) sample();
         if (lastState !== 'error' && retryTimer === null && Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000)) {
-          if (!frameSeen && retryOnce()) setStatus('connecting', '首帧超时，正在重试一次…');
+          if (scheduleRetry()) setStatus('connecting', frameSeen ? '画面中断，正在重连…' : '首帧超时，正在重试一次…');
           else setStatus('error', frameSeen ? '视频画面已停止更新，请重新连接'
             : '未收到可播放的视频帧，请检查网络与视频编码，或尝试 H.264 子码流');
         }
@@ -218,7 +236,8 @@
 
     function visibilityChanged() {
       if (disposed) return;
-      if (document.hidden) { stopWatching(); return; }
+      if (document.hidden) { stableSince = null; stopWatching(); return; }
+      if (deferredRetry) { deferredRetry = false; if (scheduleRetry()) return; }
       if (interrupted) { connectionChanged(); return; }
       if (!canWatch()) return;
       if (frameSeen) setStatus('connecting', '等待视频画面恢复…');
@@ -238,7 +257,8 @@
         if (disposed || videoTrack !== track) return;
         cancelRetry();
         stopWatching();
-        setStatus('error', '视频轨已结束，请重新连接');
+        if (opts.autoRecover && scheduleRetry()) setStatus('connecting', '视频轨已结束，正在重连…');
+        else setStatus('error', '视频轨已结束，请重新连接');
       };
       if (track.readyState === 'ended') { track.onended(); return; }
       if (interrupted) { connectionChanged(); return; }
@@ -283,6 +303,7 @@
       stopWatching();
       if (videoTrack) videoTrack.onended = null;
       videoTrack = null;
+      stableSince = null;
       frameSeen = negotiated = interrupted = playBlocked = false;
       clearTimeout(iceTimer);
       iceTimer = null;
@@ -341,13 +362,13 @@
         interrupted = true;
         stopWatching();
         if (document.hidden || ended || !negotiated) return;
-        if (retryOnce()) setStatus('connecting', '网络连接中断，正在重试一次…');
+        if (scheduleRetry()) setStatus('connecting', '网络连接中断，正在重试一次…');
         else setStatus('error', state === 'failed'
           ? 'WebRTC 连接失败，请检查网络或重新连接' : '连接中断，等待网络恢复或手动重连');
       } else if (interrupted && connected) {
-        cancelRetry();
         interrupted = false;
         if (ended) return;
+        cancelRetry();
         if (!document.hidden) setStatus('connecting', '等待视频画面恢复…');
         watchFrames();
       }
@@ -399,7 +420,7 @@
         setStatus('connecting', '正在收集网络候选…');
         await new Promise(function (resolve) { waitIceComplete(peer, resolve, active); });
         if (!active()) return;
-        if (retried && !stillSelected()) { dispose(); return; }
+        if (retries && !stillSelected()) { dispose(); return; }
         var sdp = peer.localDescription && peer.localDescription.sdp;
         if (!sdp) throw new Error('本地 SDP 为空');
         setStatus('connecting', '正在与 go2rtc 协商…');
@@ -411,7 +432,7 @@
         signaling = false;
         if (!active()) return;
         signalController = null;
-        if (retried && !stillSelected()) { dispose(); return; }
+        if (retries && !stillSelected()) { dispose(); return; }
         if (!answerSDP) throw new Error('go2rtc 未返回 SDP answer');
         await peer.setRemoteDescription({type: 'answer', sdp: answerSDP});
         if (!active()) return;
@@ -422,7 +443,7 @@
       } catch (err) {
         if (!active()) return;
         closePeer();
-        if (signaling && temporarySignalError(err) && retryOnce()) {
+        if (signaling && temporarySignalError(err) && scheduleRetry()) {
           setStatus('connecting', '实时画面连接失败，正在重试一次…');
           return;
         }

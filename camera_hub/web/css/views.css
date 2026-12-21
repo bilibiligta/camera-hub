@@ -403,7 +403,7 @@
 .live-picker .device-picker { width: fit-content; max-width: 100%; padding: 4px 8px; margin-bottom: 10px; }
 .live-picker svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; }
 .live-picker select { max-width: min(52vw, 300px); }
-.live-view .player-shell { max-height: 62vh; width: 100%; }
+.live-view .player-shell { width: min(100%, calc(70vh * var(--camera-ratio, 1.777778))); aspect-ratio: var(--camera-ratio, 16 / 9); margin-inline: auto; }
 .live-controls { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; margin-top: 10px; }
 .live-controls .card { padding: 12px; min-width: 0; }
 .live-controls .ptz-stage { padding: 8px 0; }

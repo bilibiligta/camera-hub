@@ -174,10 +174,19 @@ func TestRelayTalkIdleTimeout(t *testing.T) {
 }
 
 func TestSeparateONVIFTalk(t *testing.T) {
+	for _, mode := range []string{model.TalkSeparate, model.TalkAuto} {
+		t.Run(mode, func(t *testing.T) { separateTalk(t, mode) })
+	}
+}
+func separateTalk(t *testing.T, mode string) {
 	created, removed := make(chan string, 1), make(chan string, 1)
 	reader := make(chan *http.Response, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		if mode == model.TalkAuto && (q.Get("src") == "cam" || q.Get("dst") == "cam") {
+			w.WriteHeader(400)
+			return
+		}
 		switch r.Method {
 		case "PATCH":
 			if !strings.HasPrefix(q.Get("name"), ".camera-hub-talk-") || q.Get("src") != "rtsp://192.0.2.50/main" {
@@ -211,7 +220,7 @@ func TestSeparateONVIFTalk(t *testing.T) {
 	}))
 	defer server.Close()
 	a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFVideo: "rtsp", RTSPURL: "rtsp://192.0.2.50/main"}, server.Client(), &Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL})
-	ctx := context.WithValue(t.Context(), model.TalkModeKey{}, model.TalkSeparate)
+	ctx := context.WithValue(t.Context(), model.TalkModeKey{}, mode)
 	if err := a.Talk(ctx, true); err != nil {
 		t.Fatal(err)
 	}

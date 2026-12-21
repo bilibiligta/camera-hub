@@ -281,6 +281,13 @@ func (a *ONVIFAdapter) Audio(context.Context, bool) error { return model.ErrUnsu
 func (a *ONVIFAdapter) Talk(ctx context.Context, on bool) error {
 	err := a.talk.Talk(ctx, on)
 	if on && errors.Is(err, model.ErrUnsupported) && a.talk.multitransSource == nil {
+		if ctx.Value(model.TalkModeKey{}) == model.TalkAuto && ctx.Err() == nil {
+			err = a.talk.Talk(context.WithValue(ctx, model.TalkModeKey{}, model.TalkSeparate), true)
+			if !errors.Is(err, model.ErrUnsupported) {
+				return err
+			}
+			return errors.New("标准和独立 RTSP 回传均未协商成功，请检查设备音频输出和回传协议")
+		}
 		return errors.New("ONVIF 音频回传协商失败，请尝试独立 RTSP 连接，或在设备设置中选择适配的对讲方式")
 	}
 	return err

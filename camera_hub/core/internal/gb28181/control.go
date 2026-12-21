@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -50,6 +51,19 @@ func (s *Service) PTZ(ctx context.Context, id string, cmd model.PTZCommand) erro
 	return nil
 }
 
+var rejection = regexp.MustCompile("device rejected: status ([456][0-9]{2}) ")
+
+func talkRejection(err error) (string, bool) {
+	if strings.Contains(err.Error(), "no usable audio") {
+		return "设备未返回音频端口", true
+	}
+	if match := rejection.FindStringSubmatch(err.Error()); match != nil {
+		code := match[1]
+		return "设备拒绝音频邀请（SIP " + code + "）", code == "405" || code == "415" || code == "488" || code == "501" || code == "606"
+	}
+	return "音频邀请未成功，请检查 SIP 连接或手动选择语音广播", false
+}
+
 // Talk 通过独立的 SIP 音频会话传输 PCMA，视频预览不受启停影响。
 func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	if on {
@@ -79,7 +93,21 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 	if s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
-	if ctx.Value(model.TalkModeKey{}) == model.TalkBroadcast {
+	mode := ctx.Value(model.TalkModeKey{})
+	var directFailure string
+	if mode != model.TalkBroadcast {
+		if err := s.server.StartTalk(id, deviceID, id); err != nil {
+			reason, compatible := talkRejection(err)
+			if mode != model.TalkAuto || !compatible {
+				return errors.New("国标" + reason)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			directFailure = reason + "，"
+		}
+	}
+	if mode == model.TalkBroadcast || directFailure != "" {
 		channels := s.devices.Channels(deviceID)
 		if len(channels) != 1 || channels[0].ID != id {
 			return errors.New("设备级语音广播仅适用于单通道设备，请核对目录")
@@ -102,13 +130,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
-	}
-	if err := s.server.StartTalk(id, deviceID, id); err != nil {
-		if strings.Contains(err.Error(), "no usable audio") {
-			return errors.New("国标设备未返回可用音频端口，请尝试语音广播")
-		}
-		return errors.New("国标音频邀请未成功，请在对讲方式中尝试语音广播")
+		return errors.New(directFailure + "国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
 	}
 	if err := ctx.Err(); err != nil {
 		_ = s.server.StopTalk(id)

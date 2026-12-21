@@ -413,14 +413,25 @@ func TestLoopbackManualPTZAndTalk(t *testing.T) {
 }
 
 func TestBroadcastTalkLoopback(t *testing.T) {
+	for _, mode := range []string{model.TalkBroadcast, model.TalkAuto} {
+		t.Run(mode, func(t *testing.T) { broadcastLoopback(t, mode) })
+	}
+}
+func broadcastLoopback(t *testing.T, mode string) {
 	cam := loopback(t, "udp4")
 	cam.register()
 	cam.catalog()
 	audio := udpCameraSocket(t)
 	ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
-	ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+	ctx = context.WithValue(ctx, model.TalkModeKey{}, mode)
 	started := make(chan error, 1)
 	go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+	if mode == model.TalkAuto {
+		req := cam.wait("INVITE", "m=audio ")
+		reply := device.Build200OK(req, "application/sdp", strings.Replace(req.Body, "m=audio ", "m=video ", 1))
+		reply.Contact = "<sip:" + testChannel + "@" + cam.conn.LocalAddr().String() + ">"
+		cam.send(reply)
+	}
 	cam.wait("MESSAGE", "<CmdType>Broadcast</CmdType>")
 	invite := cam.request("INVITE")
 	invite.RequestURI = "sip:" + cam.svc.cfg.ServerID + "@" + cam.conn.RemoteAddr().String()
@@ -447,5 +458,14 @@ func TestBroadcastTalkLoopback(t *testing.T) {
 	}
 	if cam.svc.WriteTalkAudio(ctx, testChannel, voice) == nil {
 		t.Fatal("accepted audio after stop")
+	}
+}
+
+func TestTalkReject(t *testing.T) {
+	for code, want := range map[string]bool{"488": true, "403": false, "486": false, "415": true} {
+		msg, ok := talkRejection(errors.New("device rejected: status " + code + " (private)"))
+		if ok != want || strings.Contains(msg, "private") || !strings.Contains(msg, code) {
+			t.Fatal(msg)
+		}
 	}
 }

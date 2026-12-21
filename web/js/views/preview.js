@@ -101,8 +101,8 @@
           '<span class="small muted"> 控制锁说明</span></div>' +
       '</section>';
 
-    var mode = d.Protocol === 'gb28181' ? '<option value="">SIP 直连</option><option value="gb-broadcast">语音广播（单通道）</option>' :
-      d.Protocol === 'onvif' && d.TalkProtocol !== 'multitrans' ? '<option value="">标准回传</option><option value="rtsp-separate">独立 RTSP 连接</option>' : '';
+    var mode = d.Protocol === 'gb28181' ? '<option value="auto">自动（单通道可转广播）</option><option value="">SIP 直连</option><option value="gb-broadcast">语音广播（单通道）</option>' :
+      d.Protocol === 'onvif' && d.TalkProtocol !== 'multitrans' ? '<option value="auto">自动（标准或独立连接）</option><option value="">标准回传</option><option value="rtsp-separate">独立 RTSP 连接</option>' : '';
     var talkPanel =
       '<section class="card card-pad">' +
         '<div class="row-between"><h2 style="margin:0;font-size:15px">对讲</h2>' +
@@ -561,6 +561,7 @@
     view.player = CH.WebRTCPlayer.attach({
       container: stage,
       deviceId: view.id,
+      autoRecover: d.Protocol === 'xiaomi',
       profile: view.profile,
       onStatus: function (state) { playerStatus(view, state); }
     });
