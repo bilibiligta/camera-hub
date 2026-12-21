@@ -305,11 +305,11 @@
       onStatus('closed', '');
     }
 
-    function waitIceComplete(pc, done) {
+    function waitIceComplete(pc, done, active) {
       // non-trickle：等待 ICE 收集完成（约几百 ms），设上限防止个别环境不触发事件。
       var finished = false;
       function finish() {
-        if (finished) return;
+        if (finished || !active()) return;
         finished = true;
         if (iceTimer) { clearTimeout(iceTimer); iceTimer = null; }
         done();
@@ -318,7 +318,18 @@
       pc.addEventListener('icegatheringstatechange', function () {
         if (pc.iceGatheringState === 'complete') finish();
       });
-      iceTimer = setTimeout(finish, 2500); // 兜底：最多等 2.5s
+      // 首次协商已有本地候选时给其他网卡留短暂收集时间。重试仍使用完整预算。
+      var early = false;
+      function candidateReady() {
+        if (!active() || finished || early || retried || !pc.localDescription ||
+            !/^a=candidate:.* typ host\b/m.test(pc.localDescription.sdp)) return;
+        early = true;
+        clearTimeout(iceTimer);
+        iceTimer = setTimeout(finish, 300);
+      }
+      iceTimer = setTimeout(finish, 2500);
+      pc.addEventListener('icecandidate', candidateReady);
+      candidateReady(); // 兜底：最多等 2.5s
     }
 
     function connectionChanged() {
@@ -386,7 +397,7 @@
         await peer.setLocalDescription(offer);
         if (!active()) return;
         setStatus('connecting', '正在收集网络候选…');
-        await new Promise(function (resolve) { waitIceComplete(peer, resolve); });
+        await new Promise(function (resolve) { waitIceComplete(peer, resolve, active); });
         if (!active()) return;
         if (retried && !stillSelected()) { dispose(); return; }
         var sdp = peer.localDescription && peer.localDescription.sdp;

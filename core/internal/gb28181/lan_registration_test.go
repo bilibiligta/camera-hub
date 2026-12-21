@@ -319,12 +319,18 @@ func TestLANCatalogProofLoopback(t *testing.T) {
 	at := s.Devices()[0].RegisteredAt
 	check := func(want string, ambiguous bool) {
 		t.Helper()
-		ch, err := lanChannel(s, cfg, at)
-		if ch != want || (err != nil) != ambiguous {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if !awaitLAN(ctx, func() bool {
+			ch, err := lanChannel(s, cfg, at)
+			return ch == want && (err != nil) == ambiguous
+		}) {
 			t.Fatal("未能正确区分占位通道、真实目录与多通道")
 		}
 	}
 	check("", false)
+	// The registration placeholder and subsequent catalog must have distinct wall-clock stamps.
+	time.Sleep(time.Millisecond)
 	cam.message(manscdp.Catalog{CmdType: manscdp.CmdCatalog, SN: 1, DeviceID: testDevice, SumNum: 1,
 		Item: []manscdp.Item{{DeviceID: testDevice}}})
 	check(testDevice, false)

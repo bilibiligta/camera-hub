@@ -306,3 +306,17 @@ func TestResolveEmbedRecordingPathTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestReadGrantsDoNotAllowMediaControl(t *testing.T) {
+	s, m := newTestEmbedServer(t)
+	_, key := createTestToken(t, m, []string{EmbedFeatureAlgo, EmbedFeatureRecord}, []string{"127.0.0.1"}, []string{"cam-1"}, 0)
+	for _, route := range []string{"record_control", "analysis_control", "talk", "webrtc"} {
+		method := "PUT"
+		if route == "talk" || route == "webrtc" {
+			method = "POST"
+		}
+		if got := embedRequest(s, method, "/api/v1/embed/devices/cam-1/"+route, key, "127.0.0.1"); got.Code != 403 {
+			t.Fatalf("%s: %d", route, got.Code)
+		}
+	}
+}

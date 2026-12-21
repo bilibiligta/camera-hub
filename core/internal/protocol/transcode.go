@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -63,12 +64,12 @@ func (l *TranscodeLimiter) Used() int {
 
 // Preview 只在有播放请求时申请转码额度。转码始终读取注册过的内部流名，
 // 录像、检测、云台和对讲使用原始通道。容量不足时先回收无人观看的通道。
-func (l *TranscodeLimiter) Preview(ctx context.Context, client *Go2RTCClient, id string) (string, error) {
-	return l.preview(ctx, client, id, false)
+func (l *TranscodeLimiter) Preview(ctx context.Context, client *Go2RTCClient, id string, bitrate ...string) (string, error) {
+	return l.preview(ctx, client, id, false, bitrate...)
 }
 
 // 只允许由合法设备 ID 派生的内部源。低清和主流共享同一设备的转码额度。
-func (l *TranscodeLimiter) preview(ctx context.Context, client *Go2RTCClient, id string, onvifLow bool) (string, error) {
+func (l *TranscodeLimiter) preview(ctx context.Context, client *Go2RTCClient, id string, onvifLow bool, bitrate ...string) (string, error) {
 	if !streamIDPattern.MatchString(id) {
 		return "", errors.New("无法识别预览通道")
 	}
@@ -111,7 +112,14 @@ func (l *TranscodeLimiter) preview(ctx context.Context, client *Go2RTCClient, id
 			return source, nil
 		}
 	}
-	if err := relay.EnsureStream(ctx, name, "ffmpeg:"+source+"#video=h264#audio=opus"); err != nil {
+	spec := "ffmpeg:" + source + "#video=h264#audio=opus"
+	if os.Getenv("CAMERA_HUB_PREVIEW_VAAPI") == "1" {
+		spec += "#hardware=vaapi"
+	}
+	if len(bitrate) > 0 && len(bitrate[0]) == 1 && bitrate[0] >= "1" && bitrate[0] <= "8" {
+		spec += "#bitrate=" + bitrate[0] + "M"
+	}
+	if err := relay.EnsureStream(ctx, name, spec); err != nil {
 		if !registered {
 			l.Release()
 		}

@@ -35,8 +35,10 @@ type Config struct {
 // AlgorithmConfig 是算法配置。Action 只能是 notify（仅提醒），
 // 永不接受任何执行器动作，从结构层面杜绝算法驱动云台/对讲。
 type AlgorithmConfig struct {
+	Paused     string
 	Enabled    bool
-	Model      string  // 预留：模型标识，当前版本不加载任何模型
+	Model      string
+	Devices    string  // Comma-separated IDs for opt-in local analysis.
 	Confidence float64 // 置信度阈值，范围 (0,1]
 	Action     string  // 只允许 "notify"
 }
@@ -191,8 +193,12 @@ type DeviceConfig struct {
 	XMChannel  int
 
 	// ONVIF 专有字段。
-	ONVIFEndpoint string
-	ONVIFProfile  string
+	XiaomiSubtype  string
+	PreviewMode    string
+	PreviewBitrate string
+	ONVIFVideo     string
+	ONVIFEndpoint  string
+	ONVIFProfile   string
 	// 只为实时预览自动选择低分辨率配置，显式设置的主配置仍供录像与检测使用。
 	ONVIFLowPreview bool `json:"onvif_low_preview,omitempty"`
 	Username        string
@@ -488,6 +494,7 @@ func LoadConfig(path string) (*Config, error) {
 			SubStreamURL: getString(section, "sub_stream_url", ""),
 			RTSPURL:      getString(section, "rtsp_url", ""),
 			XMEndpoint:   getString(section, "xm_endpoint", ""), XMChannel: getInt(section, "xm_channel", 0),
+			XiaomiSubtype: getString(section, "xiaomi_subtype", ""), PreviewMode: getString(section, "preview_mode", ""), PreviewBitrate: getString(section, "preview_bitrate", ""), ONVIFVideo: getString(section, "onvif_video", ""),
 			ONVIFEndpoint:       getString(section, "onvif_endpoint", ""),
 			ONVIFProfile:        getString(section, "onvif_profile", ""),
 			ONVIFLowPreview:     getBool(section, "onvif_low_preview", false),

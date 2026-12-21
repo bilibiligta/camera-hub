@@ -3,8 +3,10 @@ package algorithm
 import (
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"camera-hub/internal/model"
@@ -83,7 +85,8 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 				events: in.Adapter, device: model.Device{Protocol: d.Protocol},
 			}
 		}
-		if local && in.Relay != nil && (cfg.Model == "local-motion" || cfg.Model == "local-sound" && d.Capabilities.Audio) {
+		selected := cfg.Devices == "" && cfg.Model != "local-cry" || strings.Contains(","+cfg.Devices+",", ","+id+",")
+		if local && selected && !strings.Contains(","+cfg.Paused+",", ","+id+",") && in.Relay != nil && (cfg.Model == "local-motion" || (cfg.Model == "local-sound" || cfg.Model == "local-cry" && os.Getenv("CAMERA_HUB_CRY_SOCKET") != "") && d.Capabilities.Audio) {
 			wanted[jobKey{kind: localAnalysis, id: id}] = jobSpec{adapter: in.Adapter, relay: in.Relay, cfg: cfg}
 		}
 	}

@@ -22,6 +22,10 @@
       Name: d.Name || d.name || '未命名设备',
       Protocol: protocol,
       TalkProtocol: protocol === 'rtsp' || protocol === 'onvif' ? talkProtocol : '',
+      XiaomiSubtype: d.XiaomiSubtype || d.xiaomi_subtype || '',
+      PreviewMode: d.PreviewMode || d.preview_mode || '',
+      PreviewBitrate: d.PreviewBitrate || d.preview_bitrate || '',
+      ONVIFVideo: d.ONVIFVideo || d.onvif_video || '',
       ONVIFLowPreview: protocol === 'onvif' && !!(d.ONVIFLowPreview || d.onvif_low_preview),
       TranscodeH264: !!(d.TranscodeH264 || d.transcode_h264),
       StreamURL: d.StreamURL || d.stream_url || '',
@@ -125,6 +129,8 @@
     if (typeof config.enabled === 'boolean') patch.algorithmEnabled = config.enabled;
     if (typeof config.model === 'string' && config.model) patch.algorithmModel = config.model;
     if (Number.isFinite(config.confidence)) patch.algorithmConfidence = config.confidence;
+    patch.algorithmDevices = config.devices || "";
+    patch.cryAvailable = !!config.cry_available;
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
     CH.store.updateSettings(patch);
   }

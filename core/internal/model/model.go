@@ -67,6 +67,10 @@ type Capabilities struct {
 // StreamURL 是平台侧流地址（通常由 go2rtc 生成）；原始源地址由协议适配器持有。
 type Device struct {
 	TalkProtocol    string       `json:"talk_protocol,omitempty"`
+	XiaomiSubtype   string       `json:"xiaomi_subtype,omitempty"`
+	PreviewMode     string       `json:"preview_mode,omitempty"`
+	PreviewBitrate  string       `json:"preview_bitrate,omitempty"`
+	ONVIFVideo      string       `json:"onvif_video,omitempty"`
 	ONVIFLowPreview bool         `json:"onvif_low_preview,omitempty"`
 	TranscodeH264   bool         `json:"transcode_h264"`
 	ID              string       `json:"id"`

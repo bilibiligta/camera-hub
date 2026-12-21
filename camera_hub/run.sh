@@ -151,5 +151,15 @@ if bashio::config.true 'go2rtc_enabled'; then
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
+HTTPS_ENABLED="$(bashio::config 'https_enabled')"
+if bashio::config.true 'https_enabled'; then
+  tls_dir="$(mktemp -d /run/camera-hub-tls.XXXXXX)"
+  cp /ssl/fullchain.pem "$tls_dir/cert.pem"
+  cp /ssl/privkey.pem "$tls_dir/key.pem"
+  chmod 600 "$tls_dir/"*.pem
+  chown abc "$tls_dir" "$tls_dir/"*.pem
+  export CAMERA_HUB_TLS_CERT="$tls_dir/cert.pem"
+  export CAMERA_HUB_TLS_KEY="$tls_dir/key.pem"
+fi
 unset SUPERVISOR_TOKEN HASSIO_TOKEN FFREPORT
 exec "${RUNAS[@]}" "${CORE_BIN}" -config "${CONF_DIR}/config.yaml" -web /opt/camera-hub/web "${PERSIST_ARGS[@]}"

@@ -256,7 +256,7 @@ test('拒绝权限、工作模块加载失败或设备拒绝时，启动流程�
   const reject = async () => { throw new Error('拒绝'); };
   for (const options of [{ permission: reject }, { addModule: reject }, { start: async () => ({ ok: false, error: '拒绝', status: 409 }) }]) {
     const { session, state } = browser(options);
-    await assert.rejects(session.start(), /拒绝/);
+    await assert.rejects(session.start(), options.addModule ? /模块加载失败/ : /拒绝/);
     assert.equal(state.closed, 1);
     assert.equal(state.stopped, options.start ? 1 : 0);
     assert.deepEqual(state.calls, options.start ? ['start'] : []);

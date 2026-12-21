@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+from homeassistant.components import websocket_api
 from datetime import timedelta
 from typing import Any
 
@@ -102,7 +104,7 @@ class CameraHubCoordinator(DataUpdateCoordinator):
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """YAML 配置兼容入口（集成只走 config flow，这里直接通过）。"""
+    websocket_api.async_register_command(hass, _media_command)
     return True
 
 
@@ -276,3 +278,30 @@ def _async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN, SERVICE_PLAY_RECORDINGS, _handle_play_recordings, schema=recordings_schema
     )
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "camera_hub/media",
+    vol.Required("device_id"): vol.All(str, vol.Length(min=1, max=128)),
+    vol.Required("session"): vol.Match(r"^[0-9a-f]{32}$"),
+    vol.Required("action"): vol.In(["offer", "start", "audio", "stop"]),
+    vol.Optional("recording", default=""): vol.All(str, vol.Length(max=255)),
+    vol.Optional("payload", default=""): vol.All(str, vol.Length(max=524288)),
+})
+@websocket_api.async_response
+async def _media_command(hass, connection, msg):
+    """仅允许管理员在当前连接内操作，音频不经过服务事件总线。"""
+    device = msg["device_id"]
+    runtime = _get_runtime_for_device(hass, device)
+    if not connection.user.is_admin or runtime is None:
+        connection.send_error(msg["id"], "unauthorized", "需要管理员权限和已配置的设备")
+        return
+    session = hashlib.sha256(
+        f"{connection.user.id}:{id(connection)}:{msg['session']}".encode()
+    ).hexdigest()[:32]
+    try:
+        result = await runtime.api.async_media(device, msg["action"], msg["payload"], session, msg["recording"])
+    except CameraHubApiError:
+        connection.send_error(msg["id"], "media_failed", "请检查设备、媒体服务和授权范围")
+        return
+    connection.send_result(msg["id"], result if msg["action"] == "offer" else None)

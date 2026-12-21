@@ -29,7 +29,8 @@
       { name: 'xm_channel', label: 'DVRIP 通道（从 0 开始）', type: 'number', placeholder: '默认 0' }
     ],
     onvif: [
-      { name: 'onvif_endpoint', label: 'ONVIF 地址', placeholder: '请输入 ONVIF 地址（部署时填写）', required: true },
+      { name: 'onvif_endpoint', label: 'ONVIF 地址', placeholder: 'IP、IP:端口 或完整的设备服务地址', required: true },
+      { name: 'rtsp_url', label: '独立 RTSP 主码流（可选）', placeholder: '可含独立 RTSP 凭据，不使用 ONVIF 密码' },
       { name: 'sub_stream_url', label: 'RTSP 子码流地址（可选）', placeholder: '留空保留原值' },
       { name: 'username', label: '用户名', placeholder: '留空表示不修改' },
       { name: 'password', label: '设备密码', placeholder: '编辑时留空保留原密码', type: 'password' },
@@ -345,17 +346,31 @@
       (f.required && !editing ? ' required' : '') + '></div>';
   }
 
+  function choice(name, label, values, selected) {
+    return '<div class="field mt-3"><label for="dev-' + name + '">' + label + '</label><select id="dev-' + name + '" name="' + name + '">' +
+      values.map(function (entry) { return '<option value="' + entry[0] + '"' + (selected === entry[0] ? ' selected' : '') + '>' + entry[1] + '</option>'; }).join('') + '</select></div>';
+  }
+
   function protocolFieldsHTML(protocol, d) {
     var html = PROTOCOL_FIELDS[protocol].map(function (f) {
       // 编辑时凭据字段一律留空，不回填（后端也不返回凭据）
       return fieldHTML(f, !!d);
     }).join('');
     if (protocol === 'onvif') {
-      html += '<label class="check-inline mt-3"><input name="onvif_low_preview" type="checkbox" aria-describedby="dev-low-preview-help"' +
+      html = '<button type="button" id="find-onvif" class="button">发现局域网 ONVIF 设备</button><div data-found aria-live="polite"></div>' +
+        '<details class="mt-3"><summary>厂商地址与异地接入</summary><p class="field-hint">海康、大华可先填 IP，默认路径 /onvif/device_service。水星、TP-Link 请核对设备设置里的 ONVIF 端口，填写 IP:端口。端口以实际型号为准。跨网段或异地组网收不到组播时请填写可路由的地址。ONVIF 账号可能需单独启用。</p></details>' +
+        choice('onvif_video', '视频来源', [['auto','由 ONVIF 获取'],['rtsp','独立 RTSP 地址，保留 ONVIF 控制和事件']], d && d.ONVIFVideo) + html;
+      html += '<label class="check-inline mt-3"><input name="onvif_low_preview"  type="checkbox" aria-describedby="dev-low-preview-help"' +
         (d && d.ONVIFLowPreview ? ' checked' : '') + '> 低清预览，录像和本地检测使用主码流</label>' +
         '<p id="dev-low-preview-help" class="field-hint">开启后，自动选择同一通道中分辨率最低的画面预览，最高的画面用于录像和检测。指定的主码流 Profile 优先，填入 @low 会使录像和检测也使用低清。</p>';
     }
     if (protocol === 'xm') html += '<p class="field-hint">预览和录像使用 RTSP。云台、对讲和设备事件需相机支持本地 DVRIP 服务。</p>';
+    if (protocol !== 'gb28181') html += choice('preview_mode','连接策略', [['demand','按需连接'],['balanced','均衡 · 打开后保持原始视频连接 90 秒'],['always','常驻 · 持续占用相机和网络带宽']], d && d.PreviewMode);
+    html += choice('preview_bitrate', '兼容转码目标码率（不改变原始画质）', [['auto','自动']].concat([1,2,3,4,5,6,7,8].map(function (n) { return [String(n),n + ' Mbps']; })), d && d.PreviewBitrate);
+    if (protocol === 'xiaomi') html += choice('xiaomi_subtype','小米原生画质（不同机型定义不同）',
+      [['','沿用当前配置或地址参数'],['auto','设备默认']].concat([0,1,2,3,4,5].map(function (n) { return [String(n),'subtype ' + n]; })), d && d.XiaomiSubtype);
+    html += '<details class="mt-3"><summary>高级配置 · YAML</summary><p class="field-hint">仅编辑当前设备的预览参数，每行一个键值。留空使用上方表单。不会读取或导出账号密码。</p>' +
+      '<textarea rows="4" data-advanced placeholder="preview_bitrate: 4&#10;transcode_h264: true"></textarea></details>';
     var transcode = d ? d.TranscodeH264 : protocol === 'xiaomi';
     html += '<label class="check-inline mt-3"><input name="transcode_h264" type="checkbox"' +
       (transcode ? ' checked' : '') + '> 主码流兼容预览（H.264 + Opus）</label>' +
@@ -410,6 +425,26 @@
         talk.addEventListener('change', updateTalk);
         updateTalk();
         function bindWizard() {
+          var find = modal.querySelector('#find-onvif');
+          if (find) find.addEventListener('click', async function () {
+            var out = modal.querySelector('[data-found]');
+            find.disabled = true;
+            out.textContent = '正在等待设备响应…';
+            try {
+              var result = await CH.api.discoverONVIF();
+              if (!find.isConnected) return;
+              if (!result.ok || !result.data) throw new Error();
+              var rows = result.data.addresses;
+              out.textContent = rows.length ? '选择地址填入表单，确认设备后再输入凭据。' : '未收到响应，请手动输入 IP 或设备服务地址。';
+              rows.forEach(function (addr) {
+                var b = document.createElement('button');
+                b.type = 'button'; b.className = 'button'; b.textContent = addr;
+                b.onclick = function () { modal.querySelector('#dev-onvif_endpoint').value = addr; };
+                out.appendChild(b);
+              });
+            } catch (_) { out.textContent = '发现失败，请检查权限与组播网络，或手动输入。'; }
+            finally { find.disabled = false; }
+          });
           var button = modal.querySelector('#xiaomi-login-btn');
           if (button) button.addEventListener('click', function () { openXiaomiLoginWizard(modal, button); });
         }
@@ -452,8 +487,32 @@
           }
         };
         if (editing) payload.id = d.ID;
+        ['preview_mode','preview_bitrate','xiaomi_subtype','onvif_video'].forEach(function (key) {
+          var field = modal.querySelector('#dev-' + key);
+          var previous = d && d[{preview_mode:'PreviewMode',preview_bitrate:'PreviewBitrate',xiaomi_subtype:'XiaomiSubtype',onvif_video:'ONVIFVideo'}[key]];
+          if (field && field.value && (field.value !== 'demand' || previous) && (field.value !== 'auto' || previous || key === 'xiaomi_subtype')) payload[key] = field.value;
+        });
         if (selectedProtocol === 'onvif') {
           payload.onvif_low_preview = modal.querySelector('[name="onvif_low_preview"]').checked;
+        }
+        var advanced = modal.querySelector('[data-advanced]');
+        if (advanced && advanced.value) {
+          var lines = advanced.value.split(/\r?\n/);
+          var seenKeys = new Set();
+          for (var n = 0; n < lines.length; n++) {
+            var line = lines[n].trim();
+            if (!line || line.startsWith('#')) continue;
+            var pair = /^([a-z_]+):\s*([a-z0-9]+)$/.exec(line);
+            if (!pair || seenKeys.has(pair[1])) return fail('高级配置第 ' + (n+1) + ' 行格式错误或键重复');
+            var key = pair[1], value = pair[2];
+            seenKeys.add(key);
+            if (key === 'transcode_h264' && /^(true|false)$/.test(value)) payload[key] = value === 'true';
+            else if ((key === 'preview_bitrate' && /^(auto|[1-8])$/.test(value)) ||
+              (key === 'preview_mode' && selectedProtocol !== 'gb28181' && /^(demand|balanced|always)$/.test(value)) ||
+              (key === 'xiaomi_subtype' && selectedProtocol === 'xiaomi' && /^(auto|[0-5])$/.test(value)) ||
+              (key === 'onvif_video' && selectedProtocol === 'onvif' && /^(auto|rtsp)$/.test(value))) payload[key] = value;
+            else return fail('高级配置第 ' + (n+1) + ' 行参数不支持');
+          }
         }
         if (canChooseTalk(selectedProtocol) && payload.capabilities.talk) {
           var method = modal.querySelector('[name="talk_protocol"]').value;

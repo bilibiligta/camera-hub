@@ -22,6 +22,7 @@ import (
 // ONVIFAdapter 从设备服务定位 Media、PTZ 和 Events，各服务可能使用不同的路径或端口。
 type ONVIFAdapter struct {
 	device   *model.Device
+	override string
 	endpoint *url.URL
 	username string
 	password string
@@ -72,6 +73,9 @@ func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTC
 		username: cfg.Username, password: cfg.Password,
 		profile: strings.TrimSpace(cfg.ONVIFProfile),
 		http:    client, go2rtc: go2rtc, talk: NewRelayTalk(go2rtc, cfg.ID),
+	}
+	if cfg.ONVIFVideo == "rtsp" {
+		a.override = RTSPWithCredentials(cfg.RTSPURL, "", "")
 	}
 	if cfg.TalkProtocol == model.TalkProtocolMultitrans {
 		a.talk.multitransSource = a.SourceURL
@@ -168,6 +172,9 @@ func (a *ONVIFAdapter) profileToken(ctx context.Context, media string) (string, 
 
 // SourceURL 仅供本机媒体管道使用，带凭据的地址不得写入设备模型或日志。
 func (a *ONVIFAdapter) SourceURL(ctx context.Context) (string, error) {
+	if a.override != "" {
+		return a.override, nil
+	}
 	services, err := a.resolveServices(ctx)
 	if err != nil {
 		return "", err
@@ -339,12 +346,15 @@ func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
 	seen := make(map[string]bool)
 	buffer := make([]byte, 65535)
 	for {
-		count, _, err := connection.ReadFromUDP(buffer)
+		count, peer, err := connection.ReadFromUDP(buffer)
 		if err != nil {
 			break
 		}
 		for _, address := range parseXAddrs(buffer[:count]) {
-			seen[address] = true
+			u, err := url.Parse(address)
+			if err == nil && net.ParseIP(u.Hostname()).Equal(peer.IP) && u.RawQuery == "" && u.Fragment == "" && len(seen) < 128 && len(address) < 512 {
+				seen[address] = true
+			}
 		}
 	}
 	out := make([]string, 0, len(seen))

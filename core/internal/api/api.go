@@ -13,14 +13,18 @@ import (
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
+	"sync/atomic"
 )
 
 // Server 提供 REST API 与 Web UI 静态资源。
 // 所有 /api/v1 接口强制鉴权；所有写操作额外要求管理员角色与人工会话上下文。
 type Server struct {
-	hub       *Hub
-	auth      *Authenticator
-	staticDir string
+	gbPrefs     *gbPreferences
+	discovering atomic.Bool
+	hub         *Hub
+	auth        *Authenticator
+	staticDir   string
 	// xiaomiPTZ 是小米云台代理；执行器只在人工会话下动作，复用与 PTZController 相同的安全约束。
 	xiaomiPTZ *XiaomiPTZProxy
 	// embedTokens 管理外部自动化（HA 等）使用的专用嵌入令牌。
@@ -54,6 +58,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/devices/", s.authRequired(s.handleDevice))
 	mux.HandleFunc("/api/v1/ptz/", s.authRequired(s.handlePTZ))
 	// 小米云台兼容入口；前端主路径仍走 /api/v1/devices/{id}/ptz（在 handleDevicePTZ 内分发）。
+	mux.HandleFunc("/api/v1/onvif/discover", s.authRequired(s.handleDiscovery))
 	mux.HandleFunc("/api/v1/xiaomi/ptz", s.authRequired(s.handleXiaomiPTZ))
 	// 小米登录向导：账号密码只在内存中转给本地 go2rtc，不落盘、不写日志。
 	mux.HandleFunc("/api/v1/xiaomi/login", s.authRequired(s.handleXiaomiLogin))
@@ -79,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/algorithms", s.authRequired(s.handleAlgorithms))
 	// 国标平台端只读快照与点流接口。点流只创建视频会话，不驱动任何执行器。
 	mux.HandleFunc("/api/v1/gb28181/devices", s.authRequired(s.handleGB28181Devices))
+	mux.HandleFunc("/api/v1/gb28181/config", s.authRequired(s.gbConfig))
 	mux.HandleFunc("/api/v1/gb28181/status", s.authRequired(s.handleGB28181Status))
 	mux.HandleFunc("/api/v1/gb28181/channels/", s.authRequired(s.handleGB28181Play))
 	// 嵌入令牌接口：/api/v1/embed/** 一律不使用 authRequired 全局包装。
@@ -907,6 +913,7 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Enabled    bool    `json:"enabled"`
 			Model      string  `json:"model"`
+			Devices    string  `json:"devices"`
 			Confidence float64 `json:"confidence"`
 			Action     string  `json:"action"`
 		}
@@ -921,6 +928,7 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 		cfg := model.AlgorithmConfig{
 			Enabled:    body.Enabled,
 			Model:      body.Model,
+			Devices:    body.Devices,
 			Confidence: body.Confidence,
 			Action:     body.Action,
 		}
@@ -955,4 +963,27 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		target = filepath.Join(target, "index.html")
 	}
 	http.ServeFile(w, r, target)
+}
+
+func (s *Server) handleDiscovery(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writeError(w, 405, errors.New("仅支持 POST"))
+		return
+	}
+	if err := requireAdmin(r); err != nil {
+		handleError(w, err)
+		return
+	}
+	if !s.discovering.CompareAndSwap(false, true) {
+		writeError(w, 409, errors.New("正在发现设备，请稍后重试"))
+		return
+	}
+	defer s.discovering.Store(false)
+	rows, err := protocol.Discover(r.Context(), 3*time.Second)
+	if err != nil {
+		writeError(w, 503, errors.New("组播发现不可用，请手动填写设备地址"))
+		return
+	}
+	writeJSON(w, 200, map[string]any{"addresses": rows})
 }

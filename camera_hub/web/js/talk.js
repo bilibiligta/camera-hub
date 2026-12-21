@@ -66,21 +66,28 @@
 
     async function connect() {
       if (CH.api.isDemo()) return true;
-      if (!global.isSecureContext || !navigator.mediaDevices || !global.AudioWorkletNode) {
-        throw new Error('请通过 HTTPS 或 localhost 打开，并允许使用麦克风');
-      }
+      if (!global.isSecureContext) throw new Error('当前页面不安全。请用受信任的 HTTPS 地址打开，远程电脑上的 localhost 指向电脑本身。');
+      var policy = document.permissionsPolicy || document.featurePolicy;
+      if (policy && policy.allowsFeature && !policy.allowsFeature('microphone')) throw new Error('嵌入页未获麦克风权限，请在新标签页打开 Camera Hub 的 HTTPS 地址');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('浏览器未提供麦克风接口，请检查系统隐私设置');
+      if (!global.AudioWorkletNode || !global.AudioContext) throw new Error('浏览器不支持音频处理，请使用支持 AudioWorklet 的浏览器');
       context = new AudioContext();
       await context.resume();
       if (closed) return false;
-      await context.audioWorklet.addModule(new URL('js/talk-worklet.js', document.baseURI));
+      try { await context.audioWorklet.addModule(new URL('js/talk-worklet.js', document.baseURI)); }
+      catch (_) { throw new Error('麦克风处理模块加载失败，请检查反向代理的静态资源路径'); }
       if (closed) return false;
       while (stopping.has(id)) {
         await stopping.get(id);
         if (closed) return false;
       }
-      mic = await navigator.mediaDevices.getUserMedia({
+      try { mic = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }, video: false
-      });
+      }); } catch (err) {
+        var reasons = { NotAllowedError: '麦克风权限被拒绝，请检查网站和操作系统的麦克风权限', NotFoundError: '未找到麦克风，请连接音频输入设备', NotReadableError: '无法读取麦克风，请检查设备占用或驱动', SecurityError: '当前页面的安全策略禁止麦克风' };
+        if (Object.hasOwn(reasons, err.name)) throw new Error(reasons[err.name]);
+        throw err;
+      }
       if (closed) { mic.getTracks().forEach(function (t) { t.stop(); }); return false; }
       mic.getAudioTracks()[0].onended = function () {
         if (!closed) { close(); failure('麦克风已断开'); }

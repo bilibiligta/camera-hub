@@ -1,0 +1,22 @@
+services:
+  camera-ai:
+    build: ./ai
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - inference:/ipc
+  camera-hub:
+    environment:
+      CAMERA_HUB_CRY_SOCKET: /ipc/cry.sock
+    volumes:
+      - type: volume
+        source: inference
+        target: /ipc
+        read_only: true
+        volume:
+          nocopy: true
+volumes:
+  inference:

@@ -91,6 +91,13 @@
         '</div>' +
       '</section>';
 
+    var grants = isAdmin ? '<section class="card"><div class="card-head"><h2>Home Assistant 接入</h2></div><div class="card-pad">' +
+      '<form id="ha-issue"><label class="field">HA 主机来源 IP<input name="host" required placeholder="填写 HA 访问 NAS 时的来源地址"></label>' +
+      '<label class="field">设备 ID（英文逗号分隔）<input name="devices" required></label><p>基础权限包含实时画面。按需勾选额外权限。</p>' +
+      [['ptz','云台'],['talk','对讲'],['alarm','事件'],['record','录像回放'],['record_control','控制录像'],['analysis_control','暂停或恢复本地分析']].map(function(v){
+        return '<label class="check-inline"><input type="checkbox" name="grant" value="' + v[0] + '"> ' + v[1] + '</label> ';
+      }).join('') + '<div class="row mt-3"><button class="button" type="submit">创建接入令牌</button><button type="button" id="ha-list" class="button">管理令牌</button></div></form>' +
+      '<div id="ha-grants"></div></div></section>' : '';
     var auth =
       '<section class="card">' +
         '<div class="card-head"><h2>账号与接入</h2><span class="sub">用户名密码登录</span></div>' +
@@ -113,7 +120,7 @@
       '</section>';
 
     return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
-      '<div class="stack" style="max-width:920px">' + safety + caps + storage + limits + auth +
+      '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + grants + auth +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
       ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
@@ -218,7 +225,73 @@
     }
   }
 
+  function gbPanel(data, panel) {
+    var f = data.form;
+    function field(key, title) {
+      return '<label class="field mt-3">' + title + '<input name="' + key + '" required value="' + CH.ui.esc(String(f[key])) + '"></label>';
+    }
+    panel.innerHTML = '<form class="settings-group"><p role="status">' + (data.running ? '运行中' : '未运行') +
+      (data.override ? ' · 网页配置优先' : ' · 使用部署配置') + (data.pending ? ' · 重启 Camera Hub 后生效' : '') + '</p>' +
+      '<p>注册密钥' + (data.has_key ? '已设置' : '未设置，请先在加载项或 Compose 环境中设置独立密码') + '。密钥不在网页保存或回显。</p>' +
+      '<label><input type="checkbox" name="Enabled"' + (f.Enabled ? ' checked' : '') + '> 启用国标服务器</label>' +
+      field('ServerID','SIP 服务器编号（20 位）') + field('Realm','认证域（10 位）') + field('Port','SIP 端口') +
+      field('PortRange','RTP 端口范围，如 30000-30050') + '<label class="field mt-3">媒体传输<select name="MediaTransport">' +
+      ['udp','tcp-passive','tcp-active'].map(function (v) { return '<option' + (v === f.MediaTransport ? ' selected' : '') + '>' + v + '</option>'; }).join('') +
+      '</select></label><label><input type="checkbox" name="AutoPlayOnRegister"' + (f.AutoPlayOnRegister ? ' checked' : '') + '> 注册后自动点播（会持续占用带宽）</label>' +
+      '<details><summary>如何接入摄像头</summary><p>在设备的平台接入页启用 GB28181。服务器地址填写运行 Camera Hub 的主机可达 IP。端口、平台编号、域和独立密码与这里及部署配置保持一致。每台设备使用唯一的 20 位设备编号，保留本地端口及通道编号。保存后在设备列表查看国标目录并添加通道。已有平台只有一个注册槽时，请先备份。</p></details>' +
+      '<div class="row"><button class="button" type="submit">保存，重启后生效</button><button class="button" type="button" data-reset>恢复部署配置</button></div></form>';
+    var form = panel.querySelector('form');
+    async function save(value) {
+      var result = await CH.api.saveGB(value);
+      if (!panel.isConnected) return;
+      if (!result.ok || !result.data) { CH.ui.toast(result.error || '保存失败', 'warn'); return; }
+      gbPanel(result.data, panel);
+    }
+    form.onsubmit = function (event) {
+      event.preventDefault();
+      var v = Object.fromEntries(new FormData(form));
+      v.Enabled = form.elements.Enabled.checked; v.AutoPlayOnRegister = form.elements.AutoPlayOnRegister.checked;
+      v.Port = Number(v.Port); save(v);
+    };
+    form.querySelector('[data-reset]').onclick = function () { if (window.confirm('移除网页覆盖项，下次启动改用部署配置？')) save(null); };
+  }
+
   function mount() {
+    var issue = document.getElementById('ha-issue');
+    if (issue && CH.auth.isAdmin()) {
+      var area = document.getElementById('ha-grants');
+      issue.onsubmit = async function (e) {
+        e.preventDefault();
+        var form = new FormData(issue);
+        var ids = form.get('devices').split(',').map(function(v){return v.trim();}).filter(Boolean);
+        if (!ids.length) return;
+        var result = await CH.api.issueHA({name:'Home Assistant',features:['live'].concat(form.getAll('grant')),device_ids:ids,ip_allowlist:[form.get('host').trim()]});
+        if (!area.isConnected) return;
+        if (!result.ok || !result.data) { area.textContent = result.error || '创建失败'; return; }
+        area.innerHTML = '<label class="field">仅本次可复制，请直接填入 HA 集成<input readonly type="password" autocomplete="off"></label><button class="button">清除</button>';
+        area.querySelector('input').value = result.data.token;
+        area.querySelector('input').onclick = function(){this.select();};
+        area.querySelector('button').onclick = function(){area.replaceChildren();};
+      };
+      document.getElementById('ha-list').onclick = async function () {
+        var rows = await CH.api.listHA();
+        if (!area.isConnected || !Array.isArray(rows)) return;
+        area.replaceChildren();
+        rows.forEach(function(row){
+          if (row.revoked) return;
+          var b = document.createElement('button');
+          b.className = 'button'; b.textContent = '撤销 ' + row.name + ' · ' + row.id;
+          b.onclick = async function(){if (window.confirm('撤销后，对应客户端将失去访问权限。继续？') && (await CH.api.revokeHA(row.id)).ok) b.remove();};
+          area.appendChild(b);
+        });
+      };
+    }
+    var load = document.getElementById('gb-load');
+    if (load && CH.auth.isAdmin()) load.onclick = async function () {
+      var panel = document.getElementById('gb-panel');
+      try { var data = await CH.api.gbConfig(); if (panel.isConnected && data) gbPanel(data, panel); }
+      catch (_) { CH.ui.toast('无法加载国标配置，请检查管理权限', 'warn'); }
+    };
     bindSwitch('set-talk', 'talkEnabled', '对讲');
     bindSwitch('set-record', 'recordEnabled', '本地录像');
     bindSwitch('set-automation', 'automationEnabled', '自动化与定时录像');
