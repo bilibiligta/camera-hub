@@ -176,3 +176,42 @@ func TestWebRTCSignalColdStartAndCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestXiaomiConfiguredQuality(t *testing.T) {
+	srv, auth, _ := newTestServer(t)
+	var preview, signaled, raw string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/streams":
+			if r.Method == http.MethodPatch && r.URL.Query().Get("name") == "xiaomi1" {
+				raw = r.URL.Query().Get("src")
+			}
+			if r.Method == http.MethodPatch && r.URL.Query().Get("src") == "ffmpeg:xiaomi1#video=h264#audio=opus#bitrate=4M" {
+				preview = r.URL.Query().Get("name")
+			}
+		case "/api/webrtc":
+			signaled = r.URL.Query().Get("src")
+			_, _ = io.WriteString(w, "v=0\r\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	srv.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: upstream.URL, HTTP: upstream.Client(), MemoryOnly: true}
+	defer srv.hub.Close()
+	cfg := model.DeviceConfig{ID: "xiaomi1", Protocol: model.ProtocolXiaomi, Enabled: true, XiaomiDeviceID: "xiaomi://camera.invalid?did=example", TranscodeH264: true, PreviewBitrate: "4", XiaomiSubtype: "2"}
+	if err := srv.hub.AddDevice(withAdmin(t.Context(), "admin"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	header := adminHeader(t, auth)
+	endpoint := "/api/v1/devices/xiaomi1/webrtc?src=other-camera"
+	offer := "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n"
+	denied := doRequest(t, srv, http.MethodPost, endpoint, header, strings.ReplaceAll(offer, "recvonly", "sendonly"))
+	if denied.Code != http.StatusBadRequest || signaled != "" {
+		t.Fatal("preview accepted a microphone track")
+	}
+	rec := doRequest(t, srv, http.MethodPost, endpoint, header, offer)
+	if !strings.Contains(raw, "subtype=2") || rec.Code != http.StatusOK || preview == "" || signaled != preview || preview == cfg.ID || preview == "other-camera" {
+		t.Fatal("WebRTC signaled the wrong stream")
+	}
+}

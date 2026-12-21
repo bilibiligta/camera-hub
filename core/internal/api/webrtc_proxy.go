@@ -160,7 +160,11 @@ func (h *Hub) previewStream(ctx context.Context, id, profile string) (string, st
 		return "", "", model.ErrDisabled
 	}
 	if profile == "sub" {
-		src := protocol.RTSPWithCredentials(cfg.SubStreamURL, cfg.Username, cfg.Password)
+		user, pass := cfg.Username, cfg.Password
+		if cfg.ONVIFVideo == "rtsp" {
+			user, pass = "", ""
+		}
+		src := protocol.RTSPWithCredentials(cfg.SubStreamURL, user, pass)
 		if src == "" {
 			return "", "", fmt.Errorf("%w: 未配置有效的 RTSP 子码流", model.ErrUnsupported)
 		}
@@ -177,10 +181,11 @@ func (h *Hub) previewStream(ctx context.Context, id, profile string) (string, st
 	if err != nil {
 		return "", "", err
 	}
+	h.keepWarm(id, true)
 	if preview, ok := a.(interface{ PreviewStreamName() string }); ok {
 		id = preview.PreviewStreamName()
 	} else if cfg.TranscodeH264 && h.transcode.Enabled {
-		id, err = h.transcodeLimiter.Preview(ctx, h.go2rtc, id)
+		id, err = h.transcodeLimiter.Preview(ctx, h.go2rtc, id, cfg.PreviewBitrate)
 		if err != nil {
 			return "", "", errors.New(sanitizeStreamError(err))
 		}

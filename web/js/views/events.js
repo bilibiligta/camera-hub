@@ -9,7 +9,7 @@
 
   function localDetection(e) {
     var detector = e.Data && e.Data.detector;
-    return (detector === 'local-motion' && e.Type === 'motion') ||
+    return (detector === 'local-cry' && e.Type === 'baby_cry') || (detector === 'local-motion' && e.Type === 'motion') ||
       (detector === 'local-sound' && e.Type === 'sound');
   }
 
@@ -17,17 +17,19 @@
     var data = e.Data || {};
     var parts = [];
     if (localDetection(e)) {
-      parts.push(e.Type === 'motion' ? '本地灰度帧差' : '本地音量检测');
+      parts.push(e.Type === 'baby_cry' ? '本地哭声分类 · 请人工查看确认' : e.Type === 'motion' ? '本地灰度帧差' : '本地音量检测');
       if (Number.isFinite(data.score) && data.score >= 0 && data.score <= 1) {
         parts.push('检测得分 ' + Math.round(data.score * 100) + '%');
       }
     } else if (e.Type === 'baby_cry') {
-      parts.push('外部提醒，非安全保证，不可无人值守依赖');
+      parts.push(data.source==='local-model'?'本地 YAMNet 分类，供人工复核':'外部哭声提醒，非安全保证，不可无人值守依赖');
     } else {
       if (e.Type === 'gb28181_alarm') {
         if (data.channel_id) parts.push('通道 ' + data.channel_id);
         if (data.priority) parts.push('优先级 ' + data.priority);
         if (data.method) parts.push('告警方式 ' + data.method);
+      } else if (data.source === 'onvif') {
+        parts.push('ONVIF 设备上报');
       } else if (data.source === 'xm') {
         parts.push('XM 设备上报');
         if (Number.isInteger(data.channel) && data.channel >= 0) parts.push('通道 ' + data.channel);

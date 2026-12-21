@@ -78,6 +78,7 @@ class CameraHubApi:
         *,
         json_body: dict[str, Any] | None = None,
         playback: bool = False,
+        offer: str | None = None,
     ) -> Any:
         """发起一次带令牌的请求，统一处理鉴权/超时/非 2xx。
 
@@ -95,7 +96,9 @@ class CameraHubApi:
                 self._url(path),
                 headers=headers,
                 json=json_body,
-                timeout=self._timeout,
+                data=offer,
+                allow_redirects=False,
+                timeout=self._timeout if offer is None else aiohttp.ClientTimeout(total=25),
             ) as resp:
                 if resp.status in (401, 403):
                     # 不打印响应正文，避免泄露后端内部信息；不重试。
@@ -112,6 +115,8 @@ class CameraHubApi:
                     raise CameraHubApiError(
                         f"camera-hub 返回 HTTP {resp.status}: {text[:200]}"
                     )
+                if offer is not None:
+                    return await resp.text()
                 try:
                     return await resp.json(content_type=None)
                 except (ValueError, aiohttp.ContentTypeError):
@@ -169,6 +174,27 @@ class CameraHubApi:
             endpoint_ptz(device_id),
             json_body={"direction": direction, "duration_ms": duration},
         )
+
+    async def async_control(self, device_id: str, kind: str, enabled: bool | None = None) -> bool:
+        if kind not in ("record_control", "analysis_control"):
+            raise ValueError("Unknown switch")
+        path = endpoint_stream(device_id).removesuffix("/stream") + "/" + kind
+        data = await self._request("GET", path) if enabled is None else await self._request(
+            "PUT", path, json_body={"enabled": enabled}
+        )
+        return data["enabled"]
+
+    async def async_media(self, device_id: str, action: str, payload: str, session: str, recording: str = "") -> Any:
+        if action == "offer":
+            path = endpoint_stream(device_id).removesuffix("/stream") + "/webrtc"
+            if recording:
+                from urllib.parse import quote
+                path = endpoint_stream(device_id).removesuffix("/stream") + "/recordings/" + quote(recording, safe="") + "/webrtc"
+            return await self._request("POST", path, offer=payload)
+        body = {"action": action, "session": session}
+        if action == "audio":
+            body["audio"] = payload
+        return await self._request("POST", endpoint_talk(device_id), json_body=body)
 
     async def async_talk(self, device_id: str, on: bool) -> Any:
         """对讲开/关（按压式，调用方负责按住/松开的配对）。"""

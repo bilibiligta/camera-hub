@@ -75,7 +75,13 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	if !c.control.TryAcquire() {
 		return model.ErrConflict
 	}
-	openCtx, cancel := context.WithTimeout(ctx, min(12*time.Second, c.config.TalkMaxDuration()))
+	var openCtx context.Context
+	var cancel context.CancelFunc
+	if maxDuration := c.config.TalkMaxDuration(); maxDuration > 0 {
+		openCtx, cancel = context.WithTimeout(ctx, min(12*time.Second, maxDuration))
+	} else {
+		openCtx, cancel = context.WithCancel(ctx)
+	}
 	state := &talkState{adapter: adapter, sessionID: session.SessionID, pending: true, cancel: cancel}
 	c.mu.Lock()
 	if !c.safety.TalkEnabled() || c.lookup(deviceID) != adapter {
@@ -104,8 +110,10 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 		return model.ErrDisabled
 	}
 	duration := c.config.TalkMaxDuration()
-	state.expiresAt = time.Now().Add(duration)
-	state.timer = time.AfterFunc(duration, func() { c.stopInternal(deviceID, state) })
+	if duration > 0 {
+		state.expiresAt = time.Now().Add(duration)
+		state.timer = time.AfterFunc(duration, func() { c.stopInternal(deviceID, state) })
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -123,7 +131,7 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st := c.active[id]
-	if st == nil || st.pending || time.Now().After(st.expiresAt) || !c.safety.TalkEnabled() {
+	if st == nil || st.pending || (!st.expiresAt.IsZero() && time.Now().After(st.expiresAt)) || !c.safety.TalkEnabled() {
 		return model.ErrDisabled
 	}
 	if session.SessionID != st.sessionID {
@@ -185,7 +193,9 @@ func (c *TalkController) stopInternal(id string, expected *talkState) {
 		return
 	}
 	delete(c.active, id)
-	st.timer.Stop()
+	if st.timer != nil {
+		st.timer.Stop()
+	}
 	c.mu.Unlock()
 	endTalk(st.adapter)
 	c.control.Release()

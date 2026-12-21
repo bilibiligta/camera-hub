@@ -138,3 +138,11 @@ func isLoopbackHost(host string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+// CheckServerSettings validates a draft without opening any sockets.
+func CheckServerSettings(c model.GB28181Config) error {
+	if !c.Enabled {
+		c.Password = "disabled"
+	}
+	return validateConfig(c)
+}

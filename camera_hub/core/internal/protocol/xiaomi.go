@@ -76,6 +76,11 @@ func (a *XiaomiAdapter) registerSource(ctx context.Context) error {
 	}
 	// xiaomi:// 没有 transcode 参数。清除旧版伪参数，转码由独立的 FFmpeg 源完成。
 	query.Del("transcode")
+	if v := a.device.XiaomiSubtype; v == "auto" {
+		query.Del("subtype")
+	} else if v != "" {
+		query.Set("subtype", v)
+	}
 	parsed.RawQuery = query.Encode()
 	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, parsed.String()); err != nil {
 		return err
@@ -120,7 +125,7 @@ func (a *XiaomiAdapter) StreamURL(ctx context.Context) (string, error) {
 	if !a.transcode {
 		return a.go2rtc.StreamURL(a.device.ID), nil
 	}
-	name, err := a.limiter.Preview(ctx, a.go2rtc, a.device.ID)
+	name, err := a.limiter.Preview(ctx, a.go2rtc, a.device.ID, a.device.PreviewBitrate)
 	if err != nil {
 		return "", err
 	}

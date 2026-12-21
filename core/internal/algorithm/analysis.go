@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -84,6 +85,8 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 	switch detector {
 	case "local-motion":
 		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf", "fps=2,scale=160:90,format=gray", "-threads", "1", "-f", "rawvideo", "pipe:1"), nil
+	case "local-cry":
+		return append(args, "audio", "-i", src, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"), nil
 	case "local-sound":
 		return append(args, "audio", "-i", src, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"), nil
 	default:
@@ -99,6 +102,8 @@ func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmCo
 		size, kind = 160*90, model.EventMotion
 	case "local-sound":
 		size, kind = 8000, model.EventSound
+	case "local-cry":
+		size, kind = 31200, model.EventBabyCry
 	default:
 		return model.ErrUnsupported
 	}
@@ -146,6 +151,12 @@ func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmCo
 			}
 			score = math.Min(1, float64(changed)/(0.2*float64(size)))
 			previous, current = current, previous
+		case model.EventBabyCry:
+			var err error
+			score, err = cryScore(ctx, current)
+			if err != nil {
+				return err
+			}
 		case model.EventSound:
 			var sum float64
 			for i := 0; i < size; i += 2 {
@@ -164,4 +175,38 @@ func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmCo
 			return ctx.Err()
 		}
 	}
+}
+
+func CryAvailable() bool {
+	info, err := os.Stat(os.Getenv("CAMERA_HUB_CRY_SOCKET"))
+	return err == nil && info.Mode()&os.ModeSocket != 0
+}
+
+func cryScore(ctx context.Context, pcm []byte) (float64, error) {
+	if len(pcm) != 31200 {
+		return 0, model.ErrUnsupported
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	d := net.Dialer{Deadline: deadline}
+	conn, err := d.DialContext(ctx, "unix", os.Getenv("CAMERA_HUB_CRY_SOCKET"))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	if err = conn.SetDeadline(deadline); err != nil {
+		return 0, err
+	}
+	if _, err = conn.Write(pcm); err != nil {
+		return 0, err
+	}
+	var score float32
+	if err = binary.Read(conn, binary.LittleEndian, &score); err != nil {
+		return 0, err
+	}
+	if !(score >= 0 && score <= 1) {
+		return 0, model.ErrUnsupported
+	}
+	return float64(score), nil
 }

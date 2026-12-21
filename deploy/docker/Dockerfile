@@ -25,6 +25,8 @@ RUN apk add --no-cache ca-certificates tzdata ffmpeg \
 
 # 与 HAOS 加载项共用 go2rtc 构建及网络配置。首个 -c 是用户配置的写入目标。
 FROM base AS relay
+ARG INTEL_VIDEO=0
+RUN if [ "$INTEL_VIDEO" = 1 ]; then apk add --no-cache intel-media-driver libva-utils; fi
 ARG TARGETARCH
 COPY --chmod=0755 camera_hub/bin/go2rtc-${TARGETARCH} /usr/local/bin/go2rtc
 COPY camera_hub/go2rtc.sha256 /etc/camera-hub/go2rtc.sha256

@@ -135,7 +135,7 @@ func (a *ONVIFAdapter) StreamURL(ctx context.Context) (string, error) {
 		return "", err
 	}
 	low := false
-	if a.device.ONVIFLowPreview {
+	if a.override == "" && a.device.ONVIFLowPreview {
 		services, err := a.resolveServices(ctx)
 		if err != nil {
 			return "", err
@@ -156,7 +156,7 @@ func (a *ONVIFAdapter) StreamURL(ctx context.Context) (string, error) {
 			}
 		}
 	}
-	name, err := a.limiter.preview(ctx, a.go2rtc, a.device.ID, low)
+	name, err := a.limiter.preview(ctx, a.go2rtc, a.device.ID, low, a.device.PreviewBitrate)
 	if err != nil {
 		return "", err
 	}

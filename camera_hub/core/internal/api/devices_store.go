@@ -53,6 +53,10 @@ type devicePayload struct {
 	StreamURL           string             `json:"stream_url,omitempty"`
 	SubStreamURL        string             `json:"sub_stream_url,omitempty"`
 	RTSPURL             string             `json:"rtsp_url,omitempty"`
+	XiaomiSubtype       string             `json:"xiaomi_subtype,omitempty"`
+	PreviewMode         string             `json:"preview_mode,omitempty"`
+	PreviewBitrate      string             `json:"preview_bitrate,omitempty"`
+	ONVIFVideo          string             `json:"onvif_video,omitempty"`
 	ONVIFEndpoint       string             `json:"onvif_endpoint,omitempty"`
 	ONVIFProfile        string             `json:"onvif_profile,omitempty"`
 	ONVIFLowPreview     lowPreviewField    `json:"onvif_low_preview"`
@@ -96,13 +100,14 @@ func (p devicePayload) toConfig(create bool) model.DeviceConfig {
 	return model.DeviceConfig{
 		TalkProtocol: talk,
 		XMEndpoint:   p.XMEndpoint, XMChannel: channel,
-		ID:                  strings.TrimSpace(p.ID),
-		Name:                strings.TrimSpace(p.Name),
-		Protocol:            p.Protocol,
-		Enabled:             p.Enabled,
-		StreamURL:           p.StreamURL,
-		SubStreamURL:        p.SubStreamURL,
-		RTSPURL:             p.RTSPURL,
+		ID:            strings.TrimSpace(p.ID),
+		Name:          strings.TrimSpace(p.Name),
+		Protocol:      p.Protocol,
+		Enabled:       p.Enabled,
+		StreamURL:     p.StreamURL,
+		SubStreamURL:  p.SubStreamURL,
+		RTSPURL:       p.RTSPURL,
+		XiaomiSubtype: p.XiaomiSubtype, PreviewMode: p.PreviewMode, PreviewBitrate: p.PreviewBitrate, ONVIFVideo: p.ONVIFVideo,
 		ONVIFEndpoint:       p.ONVIFEndpoint,
 		ONVIFProfile:        p.ONVIFProfile,
 		ONVIFLowPreview:     p.ONVIFLowPreview.value,

@@ -83,11 +83,12 @@ async function test(){
  token=(await api('POST','/auth/session',user)).token
  assert(token)
  const id='synthetic-hub'
- await api('POST','/devices',{id,name:'Generated test camera',protocol:'rtsp',rtsp_url:rtspSource,enabled:true,capabilities:{record:true,audio:true,events:true}})
+ await api('POST','/devices',{id,name:'Generated test camera',protocol:'rtsp',rtsp_url:rtspSource,preview_mode:'always',enabled:true,capabilities:{record:true,audio:true,events:true}})
  const devices=await api('GET','/devices')
  assert.equal(devices.length,1)
  assert.equal(devices[0].stream_ready,true,devices[0].stream_error)
- console.log('PASS account, device registration and RTSP source')
+ await check(async()=> (await (await fetch(relayBase+'/api/streams')).json())[id]?.consumers?.length)
+ console.log('PASS account, device registration, RTSP source and warm video consumer')
  const mute=spawnSync(process.execPath,[path.resolve(root,'../../qa/player.test.cjs')],{cwd:run,env,windowsHide:true,encoding:'utf8'})
  assert.equal(mute.status,0,mute.stderr)
  console.log('PASS muted-by-default and local unmute (mock player)')

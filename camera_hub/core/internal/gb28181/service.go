@@ -414,6 +414,10 @@ func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
 	s.playMu.Lock()
 	state := s.plays[channelID]
 	s.playMu.Unlock()
+	if state != nil && state.deviceID == deviceID && s.sessions.GetReceiver(channelID) != nil {
+		state.feed.requested()
+		return s.registrarURL(state.streamName), nil
+	}
 	if state != nil {
 		if state.deviceID == deviceID && s.live(channelID, state) {
 			state.feed.requested()

@@ -7,13 +7,14 @@
   var subscriptions = [];
   var MODELS = [
     { key: 'local-motion', label: '移动侦测 · 灰度帧差' },
+    { key: 'local-cry', label: '婴儿哭声 · 本地 YAMNet' },
     { key: 'local-sound', label: '声音检测 · 音量变化' }
   ];
 
   function resultList() {
     var events = CH.store.state.events;
     var local = events.filter(CH.localDetection);
-    var cries = events.filter(function (e) { return e.Type === 'baby_cry'; });
+    var cries = events.filter(function (e) { return e.Type === 'baby_cry' && !CH.localDetection(e); });
     return '<section class="card"><div class="card-head"><h2>本地检测结果</h2><span class="sub">' +
       local.length + ' 条</span></div><div class="event-feed">' +
       (local.length ? local.map(CH.eventItem).join('') :
@@ -31,10 +32,11 @@
     else if (settings.algorithmEnabled) {
       if (CH.safety.stopped()) status = '平台已停用，检测暂停';
       else if (!settings.automationEnabled) status = '已启用检测，需在设置中开启自动化';
+      else if (settings.algorithmModel === 'local-cry' && !settings.cryAvailable) status = '本地哭声服务不可用，请检查 camera-ai';
       else if (!model) status = '请选择支持的检测方式';
       else {
         var count = s.devices.filter(function (d) {
-          return d.Enabled && (model.key === 'local-motion' || d.Capabilities.Audio);
+          return (!settings.algorithmDevices || settings.algorithmDevices.split(',').includes(d.ID)) && d.Enabled && (model.key === 'local-motion' || d.Capabilities.Audio);
         }).length;
         status = model.label + ' · ' + count + ' 台设备符合条件';
       }
@@ -53,6 +55,10 @@
       return '<option value="' + m.key + '"' + (m.key === s.algorithmModel ? ' selected' : '') + '>' + m.label + '</option>';
     }).join('');
     var pct = Math.max(1, Math.min(100, Math.round((Number(s.algorithmConfidence) || 0.7) * 100)));
+    var selected = (s.algorithmDevices || '').split(',');
+    var cameras = CH.store.state.devices.filter(function(d){return d.Enabled;}).map(function(d){
+      return '<label><input type="checkbox" name="analysis-camera" value="' + u.esc(d.ID) + '"' + (selected.includes(d.ID) ? ' checked' : '') + (disabled ? ' disabled' : '') + '> ' + u.esc(d.Name || d.ID) + '</label>';
+    }).join(' ');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
     var config = '<section class="card"><div class="card-head"><h2>算法配置</h2>' +
       (admin ? '<a class="button button-sm" href="#/settings">自动化设置</a>' :
@@ -64,6 +70,8 @@
       u.switchHTML('algo-enabled', '启用', s.algorithmEnabled, '', disabled) + '</div>' +
       '<div class="field mt-3"><label for="algo-model">检测方式</label>' +
       '<select id="algo-model"' + (disabled ? ' disabled' : '') + '>' + options + '</select></div>' +
+      '<div class="field mt-3">分析设备（哭声检测必选，其余留空表示全部）<div>' + cameras + '</div></div>' +
+      '<p class="field-hint">哭声分类需要 NAS 启用 camera-ai，仅处理所选设备的音轨。' + (s.cryAvailable ? '已找到服务接口。' : '未检测到服务接口。') + '</p>' +
       '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="algo-confidence">触发阈值</label>' +
       '<span class="mono" id="algo-confidence-value">' + pct + '%</span></div>' +
       '<input id="algo-confidence" type="range" min="1" max="100" step="1" value="' + pct + '"' +
@@ -77,7 +85,7 @@
     return u.pageHead('本地分析', '本地按帧差或音量检测，不保存分析用的音视频。', head) +
       '<div class="event-layout"><div id="algo-results">' + resultList() + '</div><div>' + config +
       '<section class="card card-pad mt-4"><strong>仅提醒 · 非安全保证 · 不可无人值守依赖。</strong>' +
-      '<p>声音检测无法识别哭声。外部哭声提醒可能误报或漏报，请人工查看确认，定期主动检查。</p>' +
+      '<p>声音检测无法识别哭声。本地分类和外部哭声提醒可能误报或漏报，请人工查看确认，定期主动检查。</p>' +
       '<p>检测不会自动转动云台、发起对讲或发声。开启录像和移动提醒规则后，移动事件可触发联动录像。</p></section></div></div>';
   }
 
@@ -90,12 +98,15 @@
     var slider = document.getElementById('algo-confidence');
     var fields = [button, enabled, model, slider];
     var config = {enabled: enabled.checked, model: model.value, confidence: Number(slider.value) / 100, action: 'notify'};
+    var ids = document.querySelectorAll ? Array.from(document.querySelectorAll('input[name="analysis-camera"]:checked'), function(el){return el.value;}) : [];
+    if (ids.length) config.devices = ids.join(',');
+    if (config.enabled && config.model === 'local-cry' && !ids.length) { u.toast('请选择有音轨的设备', 'warn'); return; }
     var token = CH.api.getToken();
     fields.forEach(function (el) { el.disabled = true; });
     try {
       var res = await CH.api.saveAlgorithm(config);
       if (token !== CH.api.getToken()) return;
-      if (!res.ok) throw new Error();
+      if (!res.ok) { u.toast(res.error || '算法配置保存失败', 'error'); return; }
       CH.applyAlgorithm(Object.assign({}, config, res.data));
       u.toast((res.demo ? '演示模式下' : '') + (config.enabled ? '算法配置已保存' : '本地分析已关闭'), 'ok');
     } catch (_) {

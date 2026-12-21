@@ -77,7 +77,8 @@ safety:
   ptz_max_x: 1.0
   ptz_min_y: -1.0
   ptz_max_y: 1.0
-  talk_max_duration_ms: 30000
+  # 0 表示不设自动截断，由用户松开按钮结束对讲。
+  talk_max_duration_ms: 0
   # 出站默认拒绝 + 白名单（IP 或 CIDR）。默认已内置环回与私网段，这里可追加。
   egress_allowlist: []
 

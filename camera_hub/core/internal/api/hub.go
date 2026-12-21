@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"camera-hub/internal/algorithm"
 	"camera-hub/internal/control"
@@ -20,6 +21,8 @@ const recentEventLimit = 200
 
 // Hub 组装所有子系统，是 REST 层与底层协议/控制/录像/算法之间的唯一中介。
 type Hub struct {
+	warmMu     sync.Mutex
+	warm       map[string]*warmJob
 	config     *model.Config
 	editMu     sync.RWMutex
 	settingsMu sync.Mutex
@@ -163,6 +166,7 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 			return nil, fmt.Errorf("设备标识无效或重复")
 		}
 		view := h.deviceView(adapter, deviceConfig)
+		view.PreviewMode, view.PreviewBitrate, view.XiaomiSubtype, view.ONVIFVideo = deviceConfig.PreviewMode, deviceConfig.PreviewBitrate, deviceConfig.XiaomiSubtype, deviceConfig.ONVIFVideo
 		h.devices[deviceConfig.ID] = &view
 		h.adapters[deviceConfig.ID] = adapter
 		h.configs[deviceConfig.ID] = deviceConfig
@@ -201,18 +205,63 @@ func (h *Hub) Start(ctx context.Context) {
 				return
 			}
 			if dev.Enabled && !dev.StreamReady && dev.Protocol != model.ProtocolGB28181 {
-				_, _ = h.RefreshStream(ctx, dev.ID)
+				if _, err := h.RefreshStream(ctx, dev.ID); err == nil {
+					h.editMu.RLock()
+					h.keepWarm(dev.ID, false)
+					h.editMu.RUnlock()
+				}
 			}
 		}
 	}()
 }
 
 func (h *Hub) eventLoop(ctx context.Context) {
+	// Filter repeat device notifications before fan-out, preserving distinct channels.
+	type signature struct {
+		id      string
+		kind    model.EventType
+		channel string
+	}
+	recent := make(map[signature]time.Time)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case event := <-h.events:
+			if event.Type == model.EventBabyCry {
+				if event.Data == nil {
+					event.Data = map[string]any{}
+				}
+				if event.Data["detector"] == "local-cry" {
+					event.Data["source"] = "local-model"
+				}
+			}
+			if event.Type == model.EventBabyCry {
+				if event.Data == nil {
+					event.Data = map[string]any{}
+				}
+				if event.Data["detector"] == "local-cry" {
+					event.Data["source"] = "local-model"
+				}
+			}
+			if event.Type == model.EventMotion || event.Type == model.EventSound || event.Type == model.EventHuman || event.Type == model.EventAreaIntrusion || event.Type == model.EventLineCross || event.Type == model.EventLoiter {
+				k := signature{event.DeviceID, event.Type, fmt.Sprint(event.Data["channel"])}
+				now := time.Now()
+				if now.Sub(recent[k]) < 3*time.Second {
+					continue
+				}
+				if len(recent) >= 4096 {
+					clear(recent)
+				}
+				recent[k] = now
+				if event.Data == nil {
+					h.mu.RLock()
+					if cfg, ok := h.configs[event.DeviceID]; ok && cfg.Protocol == model.ProtocolONVIF {
+						event.Data = map[string]any{"source": "onvif"}
+					}
+					h.mu.RUnlock()
+				}
+			}
 			h.rememberEvent(event)
 			h.emit(event)
 			if h.safety.AutomationEnabled() && h.ruleEnabled(event.Type) {
@@ -430,6 +479,7 @@ func (h *Hub) replaceDevice(ctx context.Context, cfg model.DeviceConfig) error {
 	}
 	h.detach(cfg.ID)
 	view := h.deviceView(adapter, cfg)
+	view.PreviewMode, view.PreviewBitrate, view.XiaomiSubtype, view.ONVIFVideo = cfg.PreviewMode, cfg.PreviewBitrate, cfg.XiaomiSubtype, cfg.ONVIFVideo
 	h.mu.Lock()
 	if gb, ok := adapter.(*protocol.GB28181Adapter); ok {
 		gb.SetPlatform(h.gbPlatform)
@@ -442,13 +492,16 @@ func (h *Hub) replaceDevice(ctx context.Context, cfg model.DeviceConfig) error {
 		h.recorder.SetPlan(model.RecordingPlan{DeviceID: cfg.ID, Enabled: true, RetentionDays: cfg.RetentionDays, MaxBytes: cfg.MaxBytes})
 	}
 	if cfg.Enabled && (cfg.Protocol != model.ProtocolGB28181 || cfg.MediaServerURL != "") {
-		_, _ = h.refreshStream(ctx, cfg.ID, false)
+		if _, err := h.refreshStream(ctx, cfg.ID, false); err == nil {
+			h.keepWarm(cfg.ID, false)
+		}
 	}
 	h.syncAlgorithms()
 	return nil
 }
 
 func (h *Hub) detach(id string) {
+	h.endWarm(id)
 	h.mu.RLock()
 	a := h.adapters[id]
 	hadSub := h.configs[id].SubStreamURL != ""
@@ -566,6 +619,18 @@ func (h *Hub) updateDevice(ctx context.Context, id string, cfg model.DeviceConfi
 	}
 	if cfg.RTSPURL == "" {
 		cfg.RTSPURL = old.RTSPURL
+	}
+	if cfg.XiaomiSubtype == "" {
+		cfg.XiaomiSubtype = old.XiaomiSubtype
+	}
+	if cfg.PreviewMode == "" {
+		cfg.PreviewMode = old.PreviewMode
+	}
+	if cfg.PreviewBitrate == "" {
+		cfg.PreviewBitrate = old.PreviewBitrate
+	}
+	if cfg.ONVIFVideo == "" {
+		cfg.ONVIFVideo = old.ONVIFVideo
 	}
 	if cfg.ONVIFEndpoint == "" {
 		cfg.ONVIFEndpoint = old.ONVIFEndpoint
@@ -711,7 +776,8 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 		"model":      cfg.Model,
 		"confidence": cfg.Confidence,
 		"scheduled":  h.algorithms.Scheduled(),
-		"action":     cfg.Action,
+		"devices":    cfg.Devices, "cry_available": algorithm.CryAvailable(),
+		"action": cfg.Action,
 	}
 }
 
@@ -770,12 +836,29 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		return fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作")
 	}
 	cfg = model.NormalizeAlgorithm(cfg)
-	if cfg.Enabled && cfg.Model != "local-motion" && cfg.Model != "local-sound" {
-		return fmt.Errorf("%w: 请选择本地移动或声音检测", model.ErrUnsupported)
+	if cfg.Enabled && cfg.Model != "local-motion" && cfg.Model != "local-sound" && cfg.Model != "local-cry" {
+		return fmt.Errorf("%w: 请选择支持的本地检测方式", model.ErrUnsupported)
 	}
 	h.settingsMu.Lock()
 	defer h.settingsMu.Unlock()
 	next := h.settingsSnapshot()
+	if cfg.Enabled && cfg.Model == "local-cry" && (cfg.Devices == "" || !algorithm.CryAvailable()) {
+		return fmt.Errorf("%w: 请先启动本地哭声服务并选择设备", model.ErrUnsupported)
+	}
+	if cfg.Enabled && cfg.Devices != "" {
+		seen := map[string]bool{}
+		h.mu.RLock()
+		for _, id := range strings.Split(cfg.Devices, ",") {
+			device, ok := h.configs[id]
+			if id == "" || seen[id] || !ok || !device.Enabled || (cfg.Model != "local-motion" && !device.Capabilities.Audio) {
+				h.mu.RUnlock()
+				return fmt.Errorf("%w: 请仅选择已启用且符合能力要求的设备", model.ErrUnsupported)
+			}
+			seen[id] = true
+		}
+		h.mu.RUnlock()
+	}
+	cfg.Paused = next.Algorithms.Paused
 	next.Algorithms = cfg
 	if err := h.settingsStore.save(next); err != nil {
 		return fmt.Errorf("无法保存检测设置，请检查配置目录权限和可用空间")
@@ -845,6 +928,7 @@ func (h *Hub) Close() error {
 	if h.cancel != nil {
 		h.cancel()
 	}
+	h.endWarm("")
 	h.algorithms.CloseAll()
 	if h.xiaomiPTZ != nil {
 		h.xiaomiPTZ.ForceStopAll()

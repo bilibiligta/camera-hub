@@ -300,7 +300,7 @@
   function renderTalk() {
     return '<p class="muted small" style="margin:0 0 12px">按住说话、松开结束；系统不会自动发起对讲，也不会因事件自动发声。</p>' +
       '<button class="ptt-button" type="button" data-embed-ptt>' + icon('mic') + '<span>按住说话（Push to Talk）</span></button>' +
-      '<div class="ptt-status mt-3" data-embed-ptt-status>对讲待命 · 松开即结束，最长 15 秒</div>' +
+      '<div class="ptt-status mt-3" data-embed-ptt-status>对讲待命 · 松开即结束</div>' +
       '<div class="mt-3">' + infoHint('对讲默认不录制；夜间请降低音量。会话关闭或页面失焦时自动结束对讲。', 'warn', '对讲说明') +
         '<span class="small muted"> 对讲说明</span></div>';
   }
@@ -430,7 +430,7 @@
       if (labelEl) labelEl.textContent = on ? '对讲中…松开结束' : '按住说话（Push to Talk）';
       if (statusEl) {
         statusEl.classList.toggle('is-live', on);
-        statusEl.textContent = on ? '对讲中 · 松开即结束，最长 15 秒'
+        statusEl.textContent = on ? '对讲中 · 松开即结束'
           : '对讲已结束 · 音频链路已释放' + (reason ? '（' + reason + '）' : '');
       }
     }
@@ -442,8 +442,6 @@
         if (err && err.status === 403) { hideBlock('talk'); return; }
         setTalking(false, '开启失败');
       });
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(function () { stop('超时'); }, 15000);
     }
     function stop(reason) {
       if (!talking) return;

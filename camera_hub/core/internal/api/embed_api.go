@@ -16,6 +16,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -217,6 +218,14 @@ func (s *Server) handleEmbedDevice(w http.ResponseWriter, r *http.Request) {
 	id := parts[0]
 	if len(parts) == 2 {
 		switch parts[1] {
+		case "record_control", "analysis_control":
+			s.embedControl(w, r, id, parts[1])
+			return
+		case "webrtc":
+			if _, ok := s.authorizeEmbed(w, r, []string{EmbedFeatureLive}, id); ok {
+				s.handleWebRTCSignal(w, r, id)
+			}
+			return
 		case "stream":
 			if r.Method != http.MethodGet {
 				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
@@ -265,6 +274,14 @@ func (s *Server) handleEmbedDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	// 录像回放：GET /api/v1/embed/devices/{id}/recordings/{name}/play。
 	// name 是录像文件名（可含多个点，如 20260101_120000.mp4），故用 parts[3] 判断 /play 后缀。
+	if len(parts) == 4 && parts[1] == "recordings" && parts[3] == "webrtc" && r.Method == http.MethodPost {
+		token, ok := s.authorizeEmbed(w, r, []string{EmbedFeatureRecord}, id)
+		if !ok {
+			return
+		}
+		s.handleEmbedRecordingPlay(w, r, id, parts[2], token)
+		return
+	}
 	if len(parts) == 4 && parts[1] == "recordings" && parts[3] == "play" {
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
@@ -366,6 +383,8 @@ func (s *Server) handleEmbedPTZ(w http.ResponseWriter, r *http.Request, id, toke
 // 会话有硬超时（TalkMaxDuration）自动结束并释放音频链路，避免残留拾音。
 func (s *Server) handleEmbedTalk(w http.ResponseWriter, r *http.Request, id, tokenID string) {
 	var body struct {
+		Audio    string `json:"audio"`
+		Session  string `json:"session"`
 		DeviceID string `json:"device_id"`
 		ID       string `json:"id"`
 		Action   string `json:"action"`
@@ -380,7 +399,39 @@ func (s *Server) handleEmbedTalk(w http.ResponseWriter, r *http.Request, id, tok
 	_ = body.DeviceID
 	_ = body.ID
 	// 路径 id 为权威，不信任请求体中的设备标识。
+	if body.Session != "" {
+		if len(body.Session) != 32 {
+			writeError(w, 400, model.ErrUnsupported)
+			return
+		}
+		if _, err := hex.DecodeString(body.Session); err != nil {
+			writeError(w, 400, model.ErrUnsupported)
+			return
+		}
+		tokenID += ":" + body.Session
+	}
 	ctx := embedSessionContext(r, tokenID)
+	if body.Action == "audio" || body.Audio != "" {
+		if body.Action != "audio" || len(body.Audio) > 2136 || body.On != nil || body.Session == "" {
+			writeError(w, 400, model.ErrUnsupported)
+			return
+		}
+		audio, err := base64.StdEncoding.DecodeString(body.Audio)
+		if err != nil || len(audio) == 0 || len(audio) > 1600 || len(audio)%160 != 0 {
+			writeError(w, 400, model.ErrUnsupported)
+			return
+		}
+		if err := s.hub.Talk().WriteAudio(ctx, id, audio); err != nil {
+			handleError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if body.On == nil && body.Action != "start" && body.Action != "stop" && body.Action != "end" && body.Action != "off" {
+		writeError(w, 400, model.ErrUnsupported)
+		return
+	}
 	start := body.Action != "stop" && body.Action != "end" && body.Action != "off"
 	if body.On != nil {
 		start = *body.On
@@ -503,11 +554,22 @@ func (s *Server) handleEmbedRecordingPlay(w http.ResponseWriter, r *http.Request
 	// go2rtc 从本地文件读流；绝对路径由录像根目录与已校验的文件名拼装而来。
 	// 使用 ffmpeg 源并 -re 语义由 go2rtc 内部处理，仅复制视频/音频编码，不另起平台侧 ffmpeg 进程。
 	source := "ffmpeg:" + filepath.ToSlash(target)
+	if r.Method == http.MethodPost {
+		if strings.ContainsAny(source, "#\r\n") || !strings.EqualFold(filepath.Ext(target), ".mp4") {
+			handleError(w, model.ErrUnsupported)
+			return
+		}
+		source += "#video=copy#audio=opus"
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	if err := s.hub.go2rtc.EnsureStream(ctx, streamName, source); err != nil {
 		// 错误信息不含源地址，避免本地路径/凭据进入日志。
 		writeError(w, http.StatusBadGateway, fmt.Errorf("注册录像回放流失败: %w", err))
+		return
+	}
+	if r.Method == http.MethodPost {
+		s.signalStream(w, r, streamName)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{

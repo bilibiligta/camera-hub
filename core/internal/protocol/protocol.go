@@ -48,6 +48,34 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 	if err := cfg.NormalizeTalkProtocol(); err != nil {
 		return nil, err
 	}
+	switch cfg.PreviewMode {
+	case "", "demand", "balanced", "always":
+	default:
+		return nil, model.ErrUnsupported
+	}
+	switch cfg.PreviewBitrate {
+	case "", "auto", "1", "2", "3", "4", "5", "6", "7", "8":
+	default:
+		return nil, fmt.Errorf("%w: 预览码率无效", model.ErrUnsupported)
+	}
+	switch cfg.XiaomiSubtype {
+	case "", "auto":
+	case "0", "1", "2", "3", "4", "5":
+		if cfg.Protocol != model.ProtocolXiaomi {
+			return nil, model.ErrUnsupported
+		}
+	default:
+		return nil, fmt.Errorf("%w: 小米画质参数无效", model.ErrUnsupported)
+	}
+	switch cfg.ONVIFVideo {
+	case "", "auto":
+	case "rtsp":
+		if cfg.Protocol != model.ProtocolONVIF || RTSPWithCredentials(cfg.RTSPURL, "", "") == "" {
+			return nil, fmt.Errorf("%w: 请填写 RTSP 主码流地址", model.ErrUnsupported)
+		}
+	default:
+		return nil, model.ErrUnsupported
+	}
 	if cfg.ONVIFLowPreview && cfg.Protocol != model.ProtocolONVIF {
 		return nil, fmt.Errorf("%w: 仅 ONVIF 设备可设置低清预览", model.ErrUnsupported)
 	}
@@ -81,8 +109,9 @@ func newDevice(cfg model.DeviceConfig) *model.Device {
 		Name:     cfg.Name,
 		Protocol: cfg.Protocol,
 
-		Enabled:         cfg.Enabled,
-		Capabilities:    cfg.Capabilities,
+		Enabled:       cfg.Enabled,
+		Capabilities:  cfg.Capabilities,
+		XiaomiSubtype: cfg.XiaomiSubtype, PreviewMode: cfg.PreviewMode, PreviewBitrate: cfg.PreviewBitrate, ONVIFVideo: cfg.ONVIFVideo,
 		TranscodeH264:   cfg.TranscodeH264,
 		ONVIFLowPreview: cfg.ONVIFLowPreview,
 		TalkProtocol:    cfg.TalkProtocol,

@@ -31,17 +31,19 @@ import (
 
 // 功能白名单取值。前端卡片按这些名称决定展示哪些能力块。
 const (
-	EmbedFeatureLive   = "live"   // 实时画面（设备列表 / 流地址）
-	EmbedFeaturePTZ    = "ptz"    // 云台转动
-	EmbedFeatureTalk   = "talk"   // 对讲
-	EmbedFeatureRecord = "record" // 录像列表查看
-	EmbedFeatureAlgo   = "algo"   // 算法事件
-	EmbedFeatureAlarm  = "alarm"  // 告警事件
+	EmbedFeatureRecordControl   = "record_control"
+	EmbedFeatureAnalysisControl = "analysis_control"
+	EmbedFeatureLive            = "live"   // 实时画面（设备列表 / 流地址）
+	EmbedFeaturePTZ             = "ptz"    // 云台转动
+	EmbedFeatureTalk            = "talk"   // 对讲
+	EmbedFeatureRecord          = "record" // 录像列表查看
+	EmbedFeatureAlgo            = "algo"   // 算法事件
+	EmbedFeatureAlarm           = "alarm"  // 告警事件
 )
 
 // validEmbedFeatures 是允许写入令牌的功能集合。未知功能一律拒绝，防止拼写错误变成"全放行"。
 var validEmbedFeatures = map[string]struct{}{
-	EmbedFeatureLive: {}, EmbedFeaturePTZ: {}, EmbedFeatureTalk: {},
+	EmbedFeatureRecordControl: {}, EmbedFeatureAnalysisControl: {}, EmbedFeatureLive: {}, EmbedFeaturePTZ: {}, EmbedFeatureTalk: {},
 	EmbedFeatureRecord: {}, EmbedFeatureAlgo: {}, EmbedFeatureAlarm: {},
 }
 

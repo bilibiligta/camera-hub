@@ -284,6 +284,7 @@
           promise: write('POST', ENDPOINTS.algorithms, {
             enabled: !!value,
             model: s.algorithmModel || 'local-motion',
+            devices: s.algorithmDevices || undefined,
             confidence: Number(s.algorithmConfidence) || 0.7,
             action: 'notify'
           })
@@ -330,6 +331,7 @@
     return write('POST', ENDPOINTS.algorithms, {
       enabled: !!config.enabled,
       model: config.model || 'local-motion',
+      devices: config.devices || undefined,
       confidence: Math.max(0, Math.min(1, Number(config.confidence) || 0)),
       action: 'notify'
     });
@@ -379,6 +381,12 @@
           return { ok: false, status: err.status || 0, needCaptcha: err.status === 401, detail: detail, error: err.message };
         });
       },
+      issueHA: function (body) { return write('POST', PREFIX + '/embed/tokens', body); },
+      revokeHA: function (id) { return write('DELETE', PREFIX + '/embed/tokens/' + encodeURIComponent(id)); },
+      listHA: function () { return read(PREFIX + '/embed/tokens'); },
+      gbConfig: function () { return read(PREFIX + '/gb28181/config'); },
+      saveGB: function (data) { return write(data ? 'PUT' : 'DELETE', PREFIX + '/gb28181/config', data); },
+      discoverONVIF: function () { return write('POST', PREFIX + '/onvif/discover', {}, null, {timeoutMs: 7000}); },
       xiaomiDevices: function (region, signal) {
         var q = region ? ('?region=' + encodeURIComponent(region)) : '';
         return read(ENDPOINTS.xiaomiDevices + q, {signal:signal, timeoutMs:25000});

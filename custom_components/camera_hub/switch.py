@@ -1,0 +1,64 @@
+"""Device-scoped switches, enabled only with explicit control grants."""
+from datetime import timedelta
+
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
+
+from .api import CameraHubApiError
+from .const import DOMAIN
+
+SCAN_INTERVAL = timedelta(seconds=30)
+
+
+async def async_setup_entry(hass, entry, async_add_entities):
+    runtime = entry.runtime_data
+    known = set()
+
+    def sync():
+        entities = []
+        for device in (runtime.coordinator.data or {}).get("devices", []):
+            key = device.get("id")
+            if not key or key in known:
+                continue
+            known.add(key)
+            for kind, label in (("analysis_control", "本地分析"), ("record_control", "手动录像")):
+                if kind == "record_control" and not device.get("capabilities", {}).get("record"):
+                    continue
+                entities.append(HubSwitch(runtime.api, device, kind, label))
+        if entities:
+            async_add_entities(entities, True)
+
+    sync()
+    entry.async_on_unload(runtime.coordinator.async_add_listener(sync))
+
+
+class HubSwitch(SwitchEntity):
+    _attr_has_entity_name = True
+
+    def __init__(self, api, device, kind, label):
+        self.api = api
+        self.key = device["id"]
+        self.kind = kind
+        self._attr_name = label
+        self._attr_unique_id = f"{DOMAIN}_{kind}_{self.key}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, self.key)})
+        self._attr_extra_state_attributes = {"device_id": self.key, "camera_hub_kind": kind}
+
+    async def _sync(self, enabled=None):
+        try:
+            self._attr_is_on = await self.api.async_control(self.key, self.kind, enabled)
+            self._attr_available = True
+        except CameraHubApiError as exc:
+            self._attr_available = False
+            if enabled is not None:
+                raise HomeAssistantError("请检查授权、设备能力与平台总开关") from exc
+
+    async def async_update(self):
+        await self._sync()
+
+    async def async_turn_on(self, **kwargs):
+        await self._sync(True)
+
+    async def async_turn_off(self, **kwargs):
+        await self._sync(False)
