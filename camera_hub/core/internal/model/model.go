@@ -66,20 +66,21 @@ type Capabilities struct {
 // Device 是统一设备模型。
 // StreamURL 是平台侧流地址（通常由 go2rtc 生成）；原始源地址由协议适配器持有。
 type Device struct {
-	TalkProtocol    string       `json:"talk_protocol,omitempty"`
-	XiaomiSubtype   string       `json:"xiaomi_subtype,omitempty"`
-	PreviewMode     string       `json:"preview_mode,omitempty"`
-	PreviewBitrate  string       `json:"preview_bitrate,omitempty"`
-	ONVIFVideo      string       `json:"onvif_video,omitempty"`
-	ONVIFLowPreview bool         `json:"onvif_low_preview,omitempty"`
-	TranscodeH264   bool         `json:"transcode_h264"`
-	ID              string       `json:"id"`
-	Name            string       `json:"name"`
-	Protocol        Protocol     `json:"protocol"`
-	StreamURL       string       `json:"stream_url"`
-	SubStreamURL    string       `json:"sub_stream_url,omitempty"`
-	Enabled         bool         `json:"enabled"`
-	Capabilities    Capabilities `json:"capabilities"`
+	TalkProtocol        string       `json:"talk_protocol,omitempty"`
+	XiaomiSubtype       string       `json:"xiaomi_subtype,omitempty"`
+	PreviewMode         string       `json:"preview_mode,omitempty"`
+	PreviewBitrate      string       `json:"preview_bitrate,omitempty"`
+	ONVIFVideo          string       `json:"onvif_video,omitempty"`
+	ONVIFLowPreview     bool         `json:"onvif_low_preview,omitempty"`
+	TranscodeH264       bool         `json:"transcode_h264"`
+	PreferredMediaRoute string       `json:"preferred_media_route,omitempty"`
+	ID                  string       `json:"id"`
+	Name                string       `json:"name"`
+	Protocol            Protocol     `json:"protocol"`
+	StreamURL           string       `json:"stream_url"`
+	SubStreamURL        string       `json:"sub_stream_url,omitempty"`
+	Enabled             bool         `json:"enabled"`
+	Capabilities        Capabilities `json:"capabilities"`
 	// StreamReady 表示流是否已在 go2rtc 成功注册并可尝试播放。
 	// 它取代前端"无 Online 字段就默认在线"的假象：只有真正注册成功才为 true。
 	StreamReady bool `json:"stream_ready"`

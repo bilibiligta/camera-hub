@@ -60,3 +60,24 @@ func TestCustomAdapterFactoryRejectsBuiltInAndDuplicate(t *testing.T) {
 		t.Fatal("duplicate protocol was accepted")
 	}
 }
+
+func TestPreferredMediaRoute(t *testing.T) {
+	cases := []struct {
+		protocol model.Protocol
+		mediaURL string
+		want     MediaRoute
+	}{
+		{model.ProtocolXiaomi, "", MediaRouteGo2RTC},
+		{model.ProtocolRTSP, "", MediaRouteNativeRTSP},
+		{model.ProtocolONVIF, "", MediaRouteNativeRTSP},
+		{model.ProtocolXM, "", MediaRouteNativeRTSP},
+		{model.ProtocolGB28181, "", MediaRouteNativeGB},
+		{model.ProtocolGB28181, "http://media.example", MediaRouteNativeRTSP},
+	}
+	for _, tc := range cases {
+		got := PreferredMediaRoute(model.DeviceConfig{Protocol: tc.protocol, MediaServerURL: tc.mediaURL})
+		if got != tc.want {
+			t.Errorf("%s route = %s, want %s", tc.protocol, got, tc.want)
+		}
+	}
+}

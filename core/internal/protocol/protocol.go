@@ -167,9 +167,10 @@ func newDevice(cfg model.DeviceConfig) *model.Device {
 		Enabled:       cfg.Enabled,
 		Capabilities:  cfg.Capabilities,
 		XiaomiSubtype: cfg.XiaomiSubtype, PreviewMode: cfg.PreviewMode, PreviewBitrate: cfg.PreviewBitrate, ONVIFVideo: cfg.ONVIFVideo,
-		TranscodeH264:   cfg.TranscodeH264,
-		ONVIFLowPreview: cfg.ONVIFLowPreview,
-		TalkProtocol:    cfg.TalkProtocol,
+		TranscodeH264:       cfg.TranscodeH264,
+		ONVIFLowPreview:     cfg.ONVIFLowPreview,
+		TalkProtocol:        cfg.TalkProtocol,
+		PreferredMediaRoute: string(PreferredMediaRoute(cfg)),
 	}
 }
 

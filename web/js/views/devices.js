@@ -6,6 +6,15 @@
   var filter = 'all';
   var keyword = '';
 
+  // 常见厂商的 ONVIF 服务路径模板。端口和账号仍由用户确认，模板只填地址。
+  var ONVIF_TEMPLATES = [
+    ['generic', '通用（IP:端口）', ''],
+    ['hikvision', '海康威视', '/onvif/device_service'],
+    ['dahua', '大华', '/onvif/device_service'],
+    ['mercury', '水星/TP-Link', '/onvif/device_service'],
+    ['uniview', '宇视', '/onvif/device_service']
+  ];
+
   // 协议动态字段：仅字段定义，不含任何真实地址或凭据
   var PROTOCOL_FIELDS = {
     gb28181: [
@@ -354,6 +363,9 @@
     }).join('');
     if (protocol === 'onvif') {
       html = '<button type="button" id="find-onvif" class="button">发现局域网 ONVIF 设备</button><div data-found aria-live="polite"></div>' +
+        '<div class="field mt-3"><label for="dev-onvif-template">厂商地址模板</label><select id="dev-onvif-template" name="onvif_template">' +
+        ONVIF_TEMPLATES.map(function (entry) { return '<option value="' + entry[0] + '">' + entry[1] + '</option>'; }).join('') +
+        '</select><p class="field-hint">模板只补全常见服务路径，不会猜测设备端口。异地组网设备请手动填写可路由地址。</p></div>' +
         '<details class="mt-3"><summary>厂商地址与异地接入</summary><p class="field-hint">海康、大华可先填 IP，默认路径 /onvif/device_service。水星、TP-Link 请核对设备设置里的 ONVIF 端口，填写 IP:端口。端口以实际型号为准。跨网段或异地组网收不到组播时请填写可路由的地址。ONVIF 账号可能需单独启用。</p></details>' +
         choice('onvif_video', '视频来源', [['auto','由 ONVIF 获取'],['rtsp','独立 RTSP 地址，保留 ONVIF 控制和事件']], d && d.ONVIFVideo) + html;
       html += '<label class="check-inline mt-3"><input name="onvif_low_preview"  type="checkbox" aria-describedby="dev-low-preview-help"' +
@@ -443,6 +455,20 @@
           });
           var button = modal.querySelector('#xiaomi-login-btn');
           if (button) button.addEventListener('click', function () { openXiaomiLoginWizard(modal, button); });
+          var template = modal.querySelector('#dev-onvif-template');
+          var endpoint = modal.querySelector('#dev-onvif_endpoint');
+          if (template && endpoint && (!template.dataset || !template.dataset.bound)) {
+            if (template.dataset) template.dataset.bound = '1';
+            template.addEventListener('change', function () {
+              var value = (endpoint.value || '').trim();
+              if (!value) return;
+              try {
+                var parsed = new URL(value.indexOf('://') < 0 ? 'http://' + value : value);
+                var suffix = ONVIF_TEMPLATES.find(function (entry) { return entry[0] === template.value; })[2];
+                if (suffix && (!parsed.pathname || parsed.pathname === '/')) endpoint.value = parsed.origin + suffix;
+              } catch (_) {}
+            });
+          }
         }
         bindWizard();
         if (editing) return;
