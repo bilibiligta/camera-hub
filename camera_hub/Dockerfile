@@ -26,13 +26,14 @@ FROM ${BUILD_FROM}
 COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 COPY --from=package /out/ /opt/camera-hub/bin/
 RUN set -eu; \
-    apk add --no-cache ffmpeg ca-certificates tzdata; \
+    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng; \
     mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
       getent group abc >/dev/null || addgroup -S -g 1000 abc; \
       adduser -u 1000 -G abc -S -D -H abc; \
     fi
 
+RUN set -eu; for voice in cmn en-us; do printf '你好 hello' | espeak-ng -v "$voice" -b 1 --stdin --stdout | ffmpeg -v error -i pipe:0 -f null -; done
 COPY relay-local.yaml /opt/camera-hub/relay-local.yaml
 COPY run.sh /opt/camera-hub/run.sh
 COPY web/ /opt/camera-hub/web/

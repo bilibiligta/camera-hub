@@ -23,6 +23,7 @@ import (
 type Server struct {
 	gbPrefs     *gbPreferences
 	discovering atomic.Bool
+	speaking    atomic.Bool
 	hub         *Hub
 	auth        *Authenticator
 	staticDir   string
@@ -68,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/xiaomi/devices", s.authRequired(s.handleXiaomiDevices))
 	mux.HandleFunc("/api/v1/audio/", s.authRequired(s.handleAudio))
 	mux.HandleFunc("/api/v1/audio", s.authRequired(s.handleAudioAlias))
+	mux.HandleFunc("/api/v1/broadcast/speech", s.authRequired(s.handleSpeech))
 	mux.HandleFunc("/api/v1/talk/", s.authRequired(s.handleTalk))
 	mux.HandleFunc("/api/v1/talk", s.authRequired(s.handleTalkAlias))
 	mux.HandleFunc("/api/v1/record/", s.authRequired(s.handleRecord))

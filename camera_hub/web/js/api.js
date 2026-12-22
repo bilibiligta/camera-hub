@@ -111,7 +111,7 @@
   function request(method, path, body, options) {
     var url;
     try { url = apiURL(path); } catch (err) { return Promise.reject(err); }
-    var opts = { method: method, mode: 'same-origin', redirect: 'error', cache: 'no-store', headers: { 'Accept': 'application/json' }, credentials: 'same-origin' };
+    var opts = { method: method, mode: 'same-origin', redirect: 'error', cache: 'no-store', headers: { 'Accept': options && options.audio ? 'audio/wav' : 'application/json' }, credentials: 'same-origin' };
     var token = getToken();
     if (token) opts.headers['Authorization'] = 'Bearer ' + token;
     if (body !== undefined) {
@@ -148,6 +148,7 @@
           });
         }
         if (res.status === 204) return null;
+        if (options && options.audio) return res.blob();
         return res.json();
       })
       .catch(function (err) {
@@ -431,6 +432,10 @@
       talk: function (id, on, mode, source) {
         var start = on === true || on === 'start' || on === 'on';
         return write('POST', ENDPOINTS.talk, { device_id: id, on: start, mode: mode || undefined, source: source || 'web_ui_manual' }, null, {timeoutMs: 12000});
+      },
+      speech: function (text, voice, signal) {
+        if (demo || !getToken()) return Promise.reject(apiError('请先登录真实设备平台', 401));
+        return request('POST', PREFIX + '/broadcast/speech', {text: text, voice: voice}, {audio: true, timeoutMs: 16000, signal: signal});
       },
       sendAudio: async function (id, frame, signal) {
         var token = getToken();

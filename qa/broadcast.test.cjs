@@ -54,3 +54,20 @@ test('broadcast starts both devices before audio, isolates errors and appends fi
  assert.deepEqual(calls.filter(c=>c.endsWith('stop')).sort(),['astop','bstop']);
  assert.match(elements['broadcast-status'].textContent,/1\/2.*offline/);
 });
+
+test('offline speech adds a clip without sending to a camera',async()=>{
+ const elements={},requests=[];
+ const document={getElementById(id){return elements[id]??={addEventListener(event,cb){this[event]=cb}}}};
+ const hub={router:{register(n,v){this.view=v}},ui:{esc:String,fmtSize:String},auth:{requireAdmin:()=>true},
+  api:{async speech(text,voice){requests.push([text,voice]);return new Blob(['audio'])}}};
+ vm.runInNewContext(fs.readFileSync('web/js/views/broadcast.js','utf8'),{window:{CH:hub},AbortController,document,File:require('node:buffer').File});
+ hub.router.view.mount();
+ document.getElementById('broadcast-text').value='  你好  ';
+ document.getElementById('broadcast-voice').value='cmn';
+ await elements['broadcast-speech'].click();
+ assert.deepEqual(requests,[['你好','cmn']]);
+ assert.match(elements['broadcast-segments'].innerHTML,/文字广播-1.wav/);
+ assert.equal(elements['broadcast-text'].value,'');
+ await elements['broadcast-speech'].click();
+ assert.equal(requests.length,1);
+});
