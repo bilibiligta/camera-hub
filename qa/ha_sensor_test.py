@@ -46,9 +46,11 @@ cry_data = {"events": [
     {"device_id":"yard","type":"baby_cry","timestamp":"2026-01-03","data":{"source":"external"}},
 ]}
 cry = scope["CameraHubBabyCryBinarySensor"](SimpleNamespace(data=cry_data))
-assert cry.is_on and cry.extra_state_attributes["event_count"] == 2
+assert cry.available and cry.is_on and cry.extra_state_attributes["event_count"] == 2
 assert cry.extra_state_attributes["last_event"]["device_id"] == "yard"
 assert "人工查看确认" in cry.extra_state_attributes["disclaimer"]
 cry_data["events"] = [{"type":"motion"}]
 assert not cry.is_on and cry.extra_state_attributes["event_count"] == 0
+cry_data["events_available"] = False
+assert not cry.available
 print("Sensor isolation and availability checks passed")

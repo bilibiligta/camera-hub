@@ -42,6 +42,11 @@ class CameraHubBabyCryBinarySensor(CoordinatorEntity, BinarySensorEntity):
                 if str(event.get("type") or event.get("event_type")) == "baby_cry"]
 
     @property
+    def available(self) -> bool:
+        data = self.coordinator.data or {}
+        return super().available and data.get("events_available", True)
+
+    @property
     def is_on(self) -> bool:
         return _latest(self._matching()) is not None
 
