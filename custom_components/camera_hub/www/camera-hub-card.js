@@ -427,10 +427,11 @@ class CameraHubCardEditor extends HTMLElement {
     field('摄像头',selector);
     for (const [key,label,def,max] of [['name','显示名称',''],['talk_volume','对讲音量 (%)',50],['talk_timeout','对讲秒数 (0 不限)',0,3600]]) {
       const input = document.createElement('input');
-      input.type = max ? 'number' : 'text';
-      if (max !== undefined) { input.min = 0; input.max = max; input.required = true; }
+      const numeric = typeof def === 'number';
+      input.type = numeric ? 'number' : 'text';
+      if (numeric) { input.min = 0; if (max !== undefined) input.max = max; input.required = true; }
       input.value = cfg[key] ?? def;
-      input.onchange = () => { if (input.reportValidity()) this._change(key,max ? Number(input.value) : input.value); };
+      input.onchange = () => { if (input.reportValidity()) this._change(key,numeric ? Number(input.value) : input.value); };
       field(label,input);
     }
     const labels = ['实时画面','云台','语音对讲','录像','算法','告警'];

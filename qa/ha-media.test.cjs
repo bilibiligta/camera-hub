@@ -69,6 +69,11 @@ test('HA 可视化编辑器按实际相机选择设备，卡片只读同设备�
   }};
   editor.hass=hass;
   editor.setConfig({device_id:'yard',duration_ms:250});
+  const talkVolume = editor.children.find(row => row.children[0] === '对讲音量 (%)').children[1];
+  assert.equal(talkVolume.type,'number');
+  assert.equal(talkVolume.max,undefined);
+  talkVolume.value='250'; talkVolume.onchange();
+  assert.equal(editor.change.detail.config.talk_volume,250);
   const select=editor.children[0].children[1];
   assert.equal(select.children[1].text,'前门');
   select.value='front'; select.onchange();
