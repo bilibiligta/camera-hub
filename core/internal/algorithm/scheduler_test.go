@@ -3,6 +3,8 @@ package algorithm
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,11 +14,12 @@ import (
 )
 
 type fakeSource struct {
+	mu            sync.Mutex
+	exited        atomic.Int64
 	device        model.Device
 	events        chan model.Event
 	subscriptions []context.Context
 	registrations []context.Context
-	exited        int
 }
 
 func camera(id string, p model.Protocol) *fakeSource {
@@ -28,7 +31,9 @@ func camera(id string, p model.Protocol) *fakeSource {
 
 func (s *fakeSource) Device() *model.Device { return &s.device }
 func (s *fakeSource) Events(ctx context.Context) (<-chan model.Event, error) {
+	s.mu.Lock()
 	s.subscriptions = append(s.subscriptions, ctx)
+	s.mu.Unlock()
 	return s.events, nil
 }
 
@@ -37,11 +42,40 @@ func (s *fakeSource) RelayURL(id string) (string, error) {
 }
 
 func (s *fakeSource) StreamURL(ctx context.Context) (string, error) {
+	s.mu.Lock()
 	s.registrations = append(s.registrations, ctx)
+	s.mu.Unlock()
 	<-ctx.Done()
-	s.exited++
+	s.exited.Add(1)
 	return "", ctx.Err()
 }
+
+func (s *fakeSource) subscriptionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.subscriptions)
+}
+func (s *fakeSource) subscription(index int) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.subscriptions[index]
+}
+func (s *fakeSource) subscriptionSnapshot() []context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]context.Context(nil), s.subscriptions...)
+}
+func (s *fakeSource) registrationCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.registrations)
+}
+func (s *fakeSource) registration(index int) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.registrations[index]
+}
+func (s *fakeSource) exitCount() int { return int(s.exited.Load()) }
 
 func inputsFor(sources ...*fakeSource) map[string]Input {
 	in := make(map[string]Input)
@@ -76,7 +110,7 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		}
 		syncJobs()
 		syncJobs()
-		if r.Scheduled() != 2 || len(one.subscriptions) != 1 || len(two.subscriptions) != 1 {
+		if r.Scheduled() != 2 || one.subscriptionCount() != 1 || two.subscriptionCount() != 1 {
 			t.Fatal("duplicate or missing device subscription")
 		}
 		one.events <- model.Event{DeviceID: "b", Type: model.EventMotion}
@@ -100,7 +134,7 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		replacement := camera("a", model.ProtocolONVIF)
 		in = inputsFor(replacement, two)
 		syncJobs()
-		if one.subscriptions[0].Err() == nil || len(replacement.subscriptions) != 1 || two.subscriptions[0].Err() != nil {
+		if one.subscription(0).Err() == nil || replacement.subscriptionCount() != 1 || two.subscription(0).Err() != nil {
 			t.Fatal("replacement must affect only the changed device")
 		}
 		one.events <- model.Event{Type: model.EventMotion}
@@ -112,7 +146,7 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		two.device.Enabled = false
 		delete(in, "a")
 		syncJobs()
-		if r.Scheduled() != 0 || two.subscriptions[0].Err() == nil || replacement.subscriptions[0].Err() == nil {
+		if r.Scheduled() != 0 || two.subscription(0).Err() == nil || replacement.subscription(0).Err() == nil {
 			t.Fatal("disabled or deleted device still active")
 		}
 	})
@@ -132,13 +166,13 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 		syncJobs()
 		close(s.events)
 		synctest.Wait()
-		if s.subscriptions[0].Err() == nil {
+		if s.subscription(0).Err() == nil {
 			t.Fatal("previous attempt not released")
 		}
 		s.events = make(chan model.Event, 1)
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if len(s.subscriptions) != 2 {
+		if s.subscriptionCount() != 2 {
 			t.Fatal("closed event source did not reconnect")
 		}
 		s.events <- model.Event{Type: model.EventHuman}
@@ -147,7 +181,7 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		syncJobs()
-		if r.Scheduled() != 0 || s.subscriptions[1].Err() == nil {
+		if r.Scheduled() != 0 || s.subscription(1).Err() == nil {
 			t.Fatal("automation off did not stop forwarding")
 		}
 		if err := r.safety.SetAutomation(admin, true); err != nil {
@@ -156,25 +190,25 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 		syncJobs()
 		cancel()
 		synctest.Wait()
-		if r.Scheduled() != 0 || len(s.subscriptions) != 3 || s.subscriptions[2].Err() == nil {
+		if r.Scheduled() != 0 || s.subscriptionCount() != 3 || s.subscription(2).Err() == nil {
 			t.Fatal("parent shutdown leaked task")
 		}
 		ctx = t.Context()
 		syncJobs()
 		out = make(chan model.Event, 1)
 		syncJobs()
-		if len(s.subscriptions) != 5 || s.subscriptions[3].Err() == nil {
+		if s.subscriptionCount() != 5 || s.subscription(3).Err() == nil {
 			t.Fatal("replaced output was not reattached")
 		}
 		r.CloseAll()
 		r.CloseAll()
 		syncJobs()
-		if len(s.subscriptions) != 6 || r.Scheduled() != 1 {
+		if s.subscriptionCount() != 6 || r.Scheduled() != 1 {
 			t.Fatal("could not restart after stop")
 		}
 		r.safety.StopAll()
 		syncJobs()
-		if r.Scheduled() != 0 || s.subscriptions[5].Err() == nil {
+		if r.Scheduled() != 0 || s.subscription(5).Err() == nil {
 			t.Fatal("safety stop ignored")
 		}
 	})
@@ -196,30 +230,30 @@ func TestAnalysisReconfiguration(t *testing.T) {
 			synctest.Wait()
 		}
 		syncJobs()
-		if r.Scheduled() != 1 || len(s.registrations) != 0 {
+		if r.Scheduled() != 1 || s.registrationCount() != 0 {
 			t.Fatal("sound analysis started on silent camera")
 		}
 		s.device.Capabilities.Audio = true
 		syncJobs()
 		syncJobs()
-		if r.Scheduled() != 2 || len(s.registrations) != 1 {
+		if r.Scheduled() != 2 || s.registrationCount() != 1 {
 			t.Fatal("analysis was duplicated")
 		}
 		cfg.Confidence = 0.9
 		syncJobs()
-		if s.exited != 1 || len(s.registrations) != 2 || len(s.subscriptions) != 1 {
+		if s.exitCount() != 1 || s.registrationCount() != 2 || s.subscriptionCount() != 1 {
 			t.Fatal("threshold change restarted unrelated work")
 		}
 		original := s
 		s = camera("test", model.ProtocolONVIF)
 		syncJobs()
-		if original.exited != 2 || original.subscriptions[0].Err() == nil || len(s.registrations) != 1 {
+		if original.exitCount() != 2 || original.subscription(0).Err() == nil || s.registrationCount() != 1 {
 			t.Fatal("device replaced before old registration finished")
 		}
 		if err := r.SetEnabled(admin, false); err != nil {
 			t.Fatal(err)
 		}
-		if s.exited != 1 || r.Scheduled() != 1 || s.subscriptions[0].Err() != nil {
+		if s.exitCount() != 1 || r.Scheduled() != 1 || s.subscription(0).Err() != nil {
 			t.Fatal("local toggle should only stop local work")
 		}
 		if err := r.SetEnabled(admin, true); err != nil {
@@ -233,7 +267,7 @@ func TestAnalysisReconfiguration(t *testing.T) {
 		cfg.Model = "local-motion"
 		syncJobs()
 		r.CloseAll()
-		if s.exited != 2 || r.Scheduled() != 0 {
+		if s.exitCount() != 2 || r.Scheduled() != 0 {
 			t.Fatal("close returned with registration pending")
 		}
 	})
@@ -256,7 +290,7 @@ func TestRegisteredONVIFDetectorLifecycle(t *testing.T) {
 			}
 			synctest.Wait()
 		}
-		if len(one.subscriptions) != 1 || len(two.subscriptions) != 1 || r.Scheduled() != 2 {
+		if one.subscriptionCount() != 1 || two.subscriptionCount() != 1 || r.Scheduled() != 2 {
 			t.Fatal("per-device plugin filtering failed")
 		}
 		one.events <- model.Event{Type: model.EventMotion}
@@ -269,11 +303,11 @@ func TestRegisteredONVIFDetectorLifecycle(t *testing.T) {
 		one.events = make(chan model.Event, 1)
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if len(one.subscriptions) != 2 || len(two.subscriptions) != 1 {
+		if one.subscriptionCount() != 2 || two.subscriptionCount() != 1 {
 			t.Fatal("plugin did not reconnect independently")
 		}
 		r.SetEnabledInternal(false)
-		if one.subscriptions[1].Err() == nil || two.subscriptions[0].Err() == nil || r.Scheduled() != 0 {
+		if one.subscription(1).Err() == nil || two.subscription(0).Err() == nil || r.Scheduled() != 0 {
 			t.Fatal("plugin tasks leaked")
 		}
 	})
@@ -295,10 +329,10 @@ func TestConcurrentSyncClose(t *testing.T) {
 		}
 		synctest.Wait()
 		r.CloseAll()
-		if r.Scheduled() != 0 || s.exited != len(s.registrations) {
+		if r.Scheduled() != 0 || s.exitCount() != s.registrationCount() {
 			t.Fatal("concurrent close leaked stream registration")
 		}
-		for _, sub := range s.subscriptions {
+		for _, sub := range s.subscriptionSnapshot() {
 			if sub.Err() == nil {
 				t.Fatal("concurrent close leaked subscription")
 			}

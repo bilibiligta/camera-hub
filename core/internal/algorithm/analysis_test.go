@@ -145,16 +145,16 @@ func TestAnalysisRetriesStalledRegistration(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(analysisRegistrationTimeout)
 		synctest.Wait()
-		if len(s.registrations) != 1 || !errors.Is(s.registrations[0].Err(), context.DeadlineExceeded) || s.exited != 1 {
+		if s.registrationCount() != 1 || !errors.Is(s.registration(0).Err(), context.DeadlineExceeded) || s.exitCount() != 1 {
 			t.Fatal("registration did not time out")
 		}
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if len(s.registrations) != 2 || s.registrations[1].Err() != nil {
+		if s.registrationCount() != 2 || s.registration(1).Err() != nil {
 			t.Fatal("detector did not retry its stream registration")
 		}
 		r.CloseAll()
-		if s.exited != 2 || r.Scheduled() != 0 {
+		if s.exitCount() != 2 || r.Scheduled() != 0 {
 			t.Fatal("registration survived shutdown")
 		}
 	})

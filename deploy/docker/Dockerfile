@@ -7,6 +7,7 @@ COPY core/go.mod core/go.sum ./
 RUN go mod download
 COPY core/cmd/ ./cmd/
 COPY core/internal/ ./internal/
+COPY core/third_party/ ./third_party/
 ARG MAIN_PKG=./cmd/camera-hub
 ARG TARGETARCH
 RUN case "${TARGETARCH}" in amd64|arm64) ;; *) echo "unsupported architecture"; exit 1 ;; esac && \

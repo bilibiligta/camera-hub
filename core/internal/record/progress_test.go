@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,8 +20,8 @@ func TestVideoProgressRequiresNewFrames(t *testing.T) {
 		rd, wr := io.Pipe()
 		defer rd.Close()
 		defer wr.Close()
-		var ready, stalled int
-		go watchVideoProgress(rd, func() { ready++ }, func() { stalled++ })
+		var ready, stalled atomic.Int32
+		go watchVideoProgress(rd, func() { ready.Add(1) }, func() { stalled.Add(1) })
 		send := func(data string) {
 			t.Helper()
 			if _, err := io.WriteString(wr, data); err != nil {
@@ -29,7 +30,7 @@ func TestVideoProgressRequiresNewFrames(t *testing.T) {
 			synctest.Wait()
 		}
 		send("frame=0\nframe=invalid\nout_time_ms=500000\n")
-		if ready != 0 {
+		if ready.Load() != 0 {
 			t.Fatal("audio or malformed data started a video recording")
 		}
 		send("frame= 1\n")
@@ -37,21 +38,21 @@ func TestVideoProgressRequiresNewFrames(t *testing.T) {
 		send("frame= 2\n")
 		time.Sleep(recordVideoTimeout - time.Second)
 		send("frame= 2\nout_time_ms=6000000\nprogress=continue\nframe=1\n")
-		if ready != 1 || stalled != 0 {
+		if ready.Load() != 1 || stalled.Load() != 0 {
 			t.Fatal("positive frame counts must keep one recording alive")
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if stalled != 1 {
+		if stalled.Load() != 1 {
 			t.Fatal("audio kept the stalled recording alive")
 		}
 	})
 	synctest.Test(t, func(t *testing.T) {
-		var stalled bool
-		watchVideoProgress(strings.NewReader("frame=4\nprogress=end\n"), func() {}, func() { stalled = true })
+		var stalled atomic.Bool
+		watchVideoProgress(strings.NewReader("frame=4\nprogress=end\n"), func() {}, func() { stalled.Store(true) })
 		time.Sleep(recordVideoTimeout)
 		synctest.Wait()
-		if stalled {
+		if stalled.Load() {
 			t.Fatal("a completed recording retained its watchdog")
 		}
 	})

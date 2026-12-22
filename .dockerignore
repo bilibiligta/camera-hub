@@ -7,6 +7,9 @@
 !core/go.sum
 !core/cmd/**/*.go
 !core/internal/**/*.go
+!core/third_party/
+!core/third_party/gb28181-go/
+!core/third_party/gb28181-go/**
 core/**/*_test.go
 !web/index.html
 !web/embed.html

@@ -29,3 +29,5 @@ require (
 	golang.org/x/term v0.45.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
+
+replace github.com/mickeyzzc/gb28181-go => ./third_party/gb28181-go

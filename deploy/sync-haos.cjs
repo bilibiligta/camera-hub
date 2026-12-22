@@ -19,10 +19,10 @@ const legacy = new Set([
 ])
 
 function allowed(file) {
-  if (/^(?:core\/go\.(?:mod|sum)|web\/(?:index\.html|embed(?:-demo)?\.html|camera-hub-card\.js))$/.test(file)) return true
+  if (/^(?:core\/go\.(?:mod|sum)|core\/third_party\/gb28181-go\/(?:go\.(?:mod|sum)|LICENSE|UPSTREAM\.md)|web\/(?:index\.html|embed(?:-demo)?\.html|camera-hub-card\.js))$/.test(file)) return true
   if (/\/(?:tests?|backups?|tmp|logs?|secrets?|credentials|config|data)\//i.test(file)) return false
   if (/\/(?:config|tokens?|credentials?|secrets?|passwords?)\.js$|_test\.(?:js|go)$/i.test(file)) return false
-  return /^core\/(?:cmd|internal)\/(?:[\w-]+\/)*[\w-]+\.go$/.test(file) ||
+  return /^core\/(?:cmd|internal|third_party\/gb28181-go)\/(?:[\w-]+\/)*[\w-]+\.go$/.test(file) ||
     /^web\/(?:css\/[\w-]+\.css|js\/(?:[\w-]+\/)*[\w-]+\.js)$/.test(file)
 }
 
@@ -50,7 +50,7 @@ function *files(base, rel, source = false) {
     const key = rel + '/' + name
     if (source && (name.startsWith('.') || /^(?:tests?|backups?|tmp|logs?|secrets?|credentials|config|data)$/i.test(name))) continue
     if (stat(path.join(base, key)).isDirectory()) {
-      if (source && rel === 'core' && !['cmd', 'internal'].includes(name)) continue
+      if (source && rel === 'core' && !['cmd', 'internal', 'third_party'].includes(name)) continue
       if (source && rel === 'web' && !['css', 'js'].includes(name)) continue
       yield *files(base, key, source)
     } else if (!source || allowed(key)) yield key
