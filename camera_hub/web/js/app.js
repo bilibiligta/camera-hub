@@ -132,6 +132,7 @@
     patch.algorithmDevices = config.devices || "";
     patch.cryAvailable = !!config.cry_available;
     patch.eventSubscriptions = config.subscriptions || {};
+    patch.eventTopics = config.event_topics || {};
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
     CH.store.updateSettings(patch);
   }
@@ -349,9 +350,9 @@
     if (CH.auth.state.role !== 'event' && page === 'events') {
       tasks.push(api.loadAlgorithms().then(function (data) {
         if (!current() || CH.router.currentView() !== page || !data) return;
-        var statuses = data.subscriptions || {};
-        if (JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
-          CH.store.updateSettings({eventSubscriptions: statuses});
+        var statuses = data.subscriptions || {}, topics = data.event_topics || {};
+        if (JSON.stringify(topics) !== JSON.stringify(CH.store.state.settings.eventTopics || {}) || JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
+          CH.store.updateSettings({eventSubscriptions: statuses, eventTopics: topics});
         }
       }));
     }

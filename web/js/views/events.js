@@ -70,11 +70,13 @@
       state.events.forEach(function (e) {
         if (e.DeviceID === device.ID && origin(e) === 'native') kinds.add(CH.store.eventType(e.Type)?.label || e.Type);
       });
+      var topics = (state.settings.eventTopics || {})[device.ID];
+      var declared = Array.isArray(topics) ? topics.map(function (kind) { return CH.store.eventType(kind)?.label; }).filter(Boolean) : [];
       var status = (state.settings.eventSubscriptions || {})[device.ID];
       var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[status];
       var text = kinds.size ? '已收到 ' + Array.from(kinds).join('、')
         : device.Capabilities?.Events ? '已配置事件，近期无上报' : '近期无上报';
-      return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + text) + '</span></div>';
+      return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + (declared.length ? '设备声明 ' + declared.join('、') + ' · ' : '') + text) + '</span></div>';
     }).join('');
   }
 
@@ -123,19 +125,20 @@
     var eventOnly = CH.auth.state.role === 'event';
     var status = s.rulesUnavailable ? '提醒规则加载失败，请重新加载页面。'
       : stopped ? '已停用，恢复安全默认后可修改规则。'
-      : s.settings.automationEnabled ? '自动化已开启。' : '自动化已关闭，开启后提醒规则生效。';
+      : s.settings.automationEnabled ? '自动化已开启。' : '自动化已关闭。请在录像管理中开启自动化联动，设备订阅与提醒规则才会生效。';
     var settingsCard = eventOnly ? '<section class="card card-pad">当前账号仅可查看事件。</section>' :
       '<section class="card"><div class="card-head"><h2>提醒规则</h2>' +
         (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad" style="padding-top:8px"><div class="event-rule-list">' + rules + '</div></div>' +
       '<div class="card-foot">' + status + '关闭规则后仍可查看收到的事件。同设备、同通道、同来源的同类提醒间隔至少 30 秒。移动和人形联动录像还需启用本地录像及对应设备的录像策略。</div></section>';
     var actions = u.infoHint('收到事件后请人工查看确认，平台不会自动转动云台或发起对讲。', 'warn', '事件安全说明') +
+      (isAdmin && !s.settings.automationEnabled ? '<a class="button" href="#/recording">前往开启自动化联动</a>' : '') +
       (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '本地分析</a>');
     return u.pageHead('事件中心', '', actions) +
       '<div class="event-layout"><div>' + filters(s) + '<div class="row" style="margin-bottom:12px;flex-wrap:wrap">' + chips + '</div>' +
       '<section class="card"><div class="event-feed" id="events-feed">' + feed() + '</div></section>' +
       '</div><div>' + (eventOnly || !s.devices.length ? '' :
-        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">仅统计最近事件。未收到上报时，无法判断设备是否支持该算法。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
+        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">设备声明来自 ONVIF 事件主题，不代表检测已开启。已收到仅统计近期实际告警。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
   }
 
   function mount() {

@@ -31,7 +31,7 @@
     if (settings.algorithmUnavailable) status = '未能读取算法配置，请重新加载页面';
     else if (settings.algorithmEnabled) {
       if (CH.safety.stopped()) status = '平台已停用，检测暂停';
-      else if (!settings.automationEnabled) status = '已启用检测，需在设置中开启自动化';
+      else if (!settings.automationEnabled) status = '已启用检测，需在录像管理中开启自动化联动';
       else if (settings.algorithmModel === 'local-cry' && !settings.cryAvailable) status = '本地哭声服务不可用，请检查 camera-ai';
       else if (!model) status = '请选择支持的检测方式';
       else {
@@ -61,7 +61,7 @@
     }).join(' ');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
     var config = '<section class="card"><div class="card-head"><h2>算法配置</h2>' +
-      (admin ? '<a class="button button-sm" href="#/settings">自动化设置</a>' :
+      (admin ? '<a class="button button-sm" href="#/recording">自动化联动</a>' :
         '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad">' +
       '<div id="algo-status" role="status">' + statusHTML() + '</div>' +

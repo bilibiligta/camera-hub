@@ -236,6 +236,8 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		switch {
 		case r.URL.Path == "/device":
 			respondONVIF(w, `<GetCapabilitiesResponse><Capabilities><Events><XAddr>/event</XAddr></Events></Capabilities></GetCapabilitiesResponse>`)
+		case r.URL.Path == "/event" && strings.Contains(body, getEventProperties):
+			respondONVIF(w, `<GetEventPropertiesResponse><TopicSet><RuleEngine><LineDetector><Crossed/></LineDetector><CellMotionDetector><Motion><MessageDescription><Person/></MessageDescription></Motion></CellMotionDetector></RuleEngine></TopicSet></GetEventPropertiesResponse>`)
 		case r.URL.Path == "/event" && strings.Contains(body, createPullPoint):
 			subscriptions.Add(1)
 			respondONVIF(w, `<CreatePullPointSubscriptionResponse><SubscriptionReference><Address>/pull</Address><ReferenceParameters><other:SubscriptionId>ref&amp;id</other:SubscriptionId></ReferenceParameters></SubscriptionReference><CurrentTime>2020-01-01T00:00:00Z</CurrentTime><TerminationTime>2020-01-01T00:00:00.5Z</TerminationTime></CreatePullPointSubscriptionResponse>`)
@@ -275,6 +277,9 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	event, open := <-events
+	if topics := adapter.EventTopics(); len(topics) != 2 || topics[0] != model.EventLineCross || topics[1] != model.EventMotion {
+		t.Fatalf("unexpected topics %v", topics)
+	}
 	if adapter.EventStatus() != "subscribed" {
 		t.Fatal("missing ONVIF subscription state")
 	}
@@ -295,5 +300,44 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 	}
 	if subscriptions.Load() != 2 || releases.Load() != 2 || renewals.Load() != 1 || pulls.Load() != 3 {
 		t.Errorf("unexpected subscription lifecycle (%d, %d, %d, %d)", subscriptions.Load(), releases.Load(), renewals.Load(), pulls.Load())
+	}
+}
+
+func TestONVIFUnsupportedTopicsStillReceivesEvents(t *testing.T) {
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path == "/device":
+			respondONVIF(w, `<GetCapabilitiesResponse><Capabilities><Events><XAddr>/event</XAddr></Events></Capabilities></GetCapabilitiesResponse>`)
+		case strings.Contains(string(body), getEventProperties):
+			probes.Add(1)
+			w.WriteHeader(501)
+		case strings.Contains(string(body), createPullPoint):
+			respondONVIF(w, `<CreatePullPointSubscriptionResponse><SubscriptionReference><Address>/pull</Address></SubscriptionReference></CreatePullPointSubscriptionResponse>`)
+		case strings.Contains(string(body), pullMessages):
+			respondONVIF(w, `<PullMessagesResponse><NotificationMessage><Topic>VideoSource/MotionAlarm</Topic><Message><Message><Data><SimpleItem Name="State" Value="true"/></Data></Message></Message></NotificationMessage></PullMessagesResponse>`)
+		default:
+			respondONVIF(w, `<UnsubscribeResponse/>`)
+		}
+	}))
+	defer server.Close()
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "sample", ONVIFEndpoint: server.URL + "/device"}, server.Client(), nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	events, err := a.Events(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		if event.Type != model.EventMotion || len(a.EventTopics()) != 0 || probes.Load() != 1 {
+			t.Fatal("unexpected fallback")
+		}
+	case <-ctx.Done():
+		t.Fatal("subscription blocked by unsupported topic discovery")
+	}
+	cancel()
+	for range events {
 	}
 }

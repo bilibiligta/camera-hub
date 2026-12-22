@@ -38,6 +38,7 @@ type onvifProfile struct {
 // 按元素本地名解析，兼容不同厂商使用的前缀。
 type onvifResponse struct {
 	XMLName  xml.Name
+	TopicSet eventTopics
 	Media    string `xml:"Capabilities>Media>XAddr"`
 	PTZ      string `xml:"Capabilities>PTZ>XAddr"`
 	Events   string `xml:"Capabilities>Events>XAddr"`

@@ -468,3 +468,12 @@ test('设备订阅状态独立刷新，不打断已选筛选条件', async () =>
   }
   assert.equal(b.renders,count);
 });
+
+test('ONVIF 声明的主题与已收到的事件分开展示', async () => {
+  const b = await browser('events',{events:[event('motion',{source:'onvif'})]});
+  b.algorithm.event_topics = {one:['human','unknown']};
+  await b.poll();
+  const card = b.el('events-observed').innerHTML;
+  assert.match(card,/设备声明 人形识别 · 已收到 移动侦测/);
+  assert.doesNotMatch(card,/unknown/);
+});

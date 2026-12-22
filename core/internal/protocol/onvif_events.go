@@ -66,6 +66,9 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 	if err != nil {
 		return false
 	}
+	if attempt.queried.CompareAndSwap(false, true) {
+		a.discoverEventTopics(ctx, services.events, attempt)
+	}
 	subscription, err := a.soap(ctx, services.events, createPullPoint,
 		`<tev:CreatePullPointSubscription><tev:InitialTerminationTime>PT60S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>`)
 	if err != nil {

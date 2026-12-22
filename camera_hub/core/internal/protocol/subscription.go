@@ -6,7 +6,11 @@ import "sync/atomic"
 type subscriptionStatus struct {
 	current atomic.Pointer[subscriptionAttempt]
 }
-type subscriptionAttempt struct{ phase atomic.Uint32 }
+type subscriptionAttempt struct {
+	phase   atomic.Uint32
+	topics  atomic.Pointer[eventTopics]
+	queried atomic.Bool
+}
 
 const (
 	subscribing uint32 = iota
