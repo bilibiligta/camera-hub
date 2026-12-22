@@ -87,7 +87,7 @@ func (c *TalkController) start(ctx context.Context, deviceID string, continuous 
 	}
 
 	// 与云台共享控制锁，杜绝多控制源并发冲突。
-	if !c.control.TryAcquire() {
+	if !c.control.acquireTalk(deviceID, session.SessionID, continuous) {
 		return model.ErrConflict
 	}
 	var openCtx context.Context
@@ -102,7 +102,7 @@ func (c *TalkController) start(ctx context.Context, deviceID string, continuous 
 	if !c.safety.TalkEnabled() || c.lookup(deviceID) != adapter {
 		c.mu.Unlock()
 		cancel()
-		c.control.Release()
+		c.control.releaseTalk(deviceID, continuous)
 		return model.ErrDisabled
 	}
 	c.active[deviceID] = state
@@ -118,7 +118,7 @@ func (c *TalkController) start(ctx context.Context, deviceID string, continuous 
 		delete(c.active, deviceID)
 		c.mu.Unlock()
 		endTalk(adapter)
-		c.control.Release()
+		c.control.releaseTalk(deviceID, continuous)
 		if err != nil {
 			diagnostics.Record("talk", "error", "设备 "+deviceID+" 对讲启动失败: "+err.Error())
 			return err
@@ -251,7 +251,7 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 	st.writeMu.Lock()
 	defer st.writeMu.Unlock()
 	endTalk(st.adapter)
-	c.control.Release()
+	c.control.releaseTalk(id, st.continuous)
 }
 
 func (c *TalkController) CancelDevice(id string) { c.stopInternal(id, nil) }
@@ -271,12 +271,14 @@ func (c *TalkController) ForceStopAll() {
 // CancelSession 在登出时只结束该登录发起的对讲，包括仍在建立中的连接。
 func (c *TalkController) CancelSession(owner string) {
 	c.mu.Lock()
+	states := make(map[string]*talkState)
 	for id, st := range c.active {
 		if st.sessionID == owner {
-			c.mu.Unlock()
-			c.stopInternal(id, st)
-			return
+			states[id] = st
 		}
 	}
 	c.mu.Unlock()
+	for id, st := range states {
+		c.stopInternal(id, st)
+	}
 }

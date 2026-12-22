@@ -224,3 +224,28 @@ func TestBroadcastTalkUsesIdleWatchdogInsteadOfUserTalkLimit(t *testing.T) {
 		t.Fatal("broadcast did not release device")
 	}
 }
+
+func TestBroadcastGroupIsolation(t *testing.T) {
+	ctx, a, talk, _ := liveControls(t, 0)
+	b := &liveAdapter{stubAdapter: &stubAdapter{device: &model.Device{ID: "b", Enabled: true, Capabilities: model.Capabilities{Talk: true}}}}
+	talk.SetLookup(func(id string) protocol.Adapter {
+		if id == "test" {
+			return a
+		}
+		return b
+	})
+	other := WithAuthenticatedSession(t.Context(), "operator", model.RoleAdmin, "other")
+	if talk.StartBroadcast(ctx, "test") != nil || talk.StartBroadcast(other, "b") != model.ErrConflict || talk.StartBroadcast(ctx, "test") != model.ErrConflict || talk.StartBroadcast(ctx, "b") != nil {
+		t.Fatal("unexpected group membership")
+	}
+	if talk.Stop(ctx, "test") != nil || talk.Start(ctx, "test") != model.ErrConflict || !talk.Status("b").Active {
+		t.Fatal("released group too early")
+	}
+	if talk.StartBroadcast(ctx, "test") != nil {
+		t.Fatal("cannot rejoin")
+	}
+	talk.CancelSession(SessionID("synthetic-A"))
+	if a.ends.Load() != 2 || b.ends.Load() != 1 || talk.Start(other, "test") != nil {
+		t.Fatal("logout leaked a group member or lock")
+	}
+}
