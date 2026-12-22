@@ -49,3 +49,5 @@ auth_users.json
 embed_tokens.json
 go2rtc.yaml
 *.recording.json
+
+/docs/PROJECT_MEMORY.md

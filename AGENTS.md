@@ -2,9 +2,9 @@
 
 ## 工作区与权限
 
-- 当前唯一工作区是 `D:\Agent-data\codex\camera_hub`。新会话应先检查此文件、`git status`、`docs/PROJECT_MEMORY.md` 和 `docs/REQUIREMENTS.md`。
+- 以当前项目根目录为工作区。本机记忆文件不提交，新会话应先检查此文件、`git status`、`docs/PROJECT_MEMORY.md` 和 `docs/REQUIREMENTS.md`。
 - 只读写 Camera Hub 项目和本文件明确提到的 Go 工具链/代理配置。不得整理、删除或改动其他电脑文件。
-- `.tools/`、构建缓存、测试日志和临时 HAOS staging 不迁移、不提交。它们可从源代码重建。用户已有非项目文件保持原样。
+- `.tools/`、构建缓存、测试日志和临时 HAOS staging 不提交，迁移时保留离线模块缓存。它们可从源代码重建。用户已有非项目文件保持原样。
 - 不在对话、提交信息、日志或文档中展示设备密码、令牌、私有地址凭据或流 URL。文档中只记路径、流程和变量名，不写秘密值。
 
 ## 多 Agent 并发协作
@@ -19,8 +19,8 @@
 
 ## 构建与发布
 
-- Go 1.26.6 工具链位于 `D:\Agent-data\workbuddy\ha\.tools\go126\golang.org\toolchain@v0.0.1-go1.26.6.windows-amd64\bin`。
-- Go 环境使用 `GOPATH=D:\Agent-data\workbuddy\ha\.tools\go`、`GOCACHE=D:\Agent-data\workbuddy\ha\.tools\gocache`、`GOTOOLCHAIN=local`。设置应限于当前构建进程。
+- Go 1.26.6 工具链位置见本地 docs/PROJECT_MEMORY.md。
+- `deploy/sync-haos.cjs` 固定使用当前仓库 `.tools/go` 和 `.tools/gocache` 离线构建，需先设置上面的 Go `PATH`。当前工作区已迁入必需 Go module cache，且 `--check` 通过。直接运行 Go 测试时，`GOPATH` 可设置为当前仓库 `.tools/go`，`GOCACHE` 可设置为当前仓库 `.tools/gocache`，并设 `GOTOOLCHAIN=local`。设置应限于当前构建进程。
 - 修改 Go、前端或加载项时，按需运行测试，并用 `node deploy/sync-haos.cjs --write` 同步 HAOS，再用 `node deploy/sync-haos.cjs --check` 验证双架构与资源一致性。
 - 用户已授权直接更新 `main`，发布 GitHub Release，并同步 HAOS。发布前检查工作树和差异，确认版本号/变更日志/HAOS 副本一致。发布后核验 `main`、tag 和非草稿 Release。
 - GitHub push 直连失败时，按 `docs/PROJECT_MEMORY.md` 使用用户电脑已有本地代理链路重试。代理凭据仅可通过本机已有安全配置读取，禁止写入仓库或输出到日志。
