@@ -395,7 +395,7 @@
       listHA: function () { return read(PREFIX + '/embed/tokens'); },
       gbConfig: function () { return read(PREFIX + '/gb28181/config'); },
       saveGB: function (data) { return write(data ? 'PUT' : 'DELETE', PREFIX + '/gb28181/config', data); },
-      discoverONVIF: function () { return write('POST', PREFIX + '/onvif/discover', {}, null, {timeoutMs: 7000}); },
+      discoverONVIF: function (target) { var path = PREFIX + '/onvif/discover'; if (target) path += '?target=' + encodeURIComponent(target); return write('POST', path, {}, null, {timeoutMs: 7000}); },
       xiaomiDevices: function (region, signal) {
         var q = region ? ('?region=' + encodeURIComponent(region)) : '';
         return read(ENDPOINTS.xiaomiDevices + q, {signal:signal, timeoutMs:25000});

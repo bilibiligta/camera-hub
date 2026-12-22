@@ -1061,7 +1061,7 @@ func (s *Server) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.discovering.Store(false)
-	rows, err := protocol.Discover(r.Context(), 3*time.Second)
+	rows, err := protocol.DiscoverAt(r.Context(), r.URL.Query().Get("target"), 3*time.Second)
 	if err != nil {
 		writeError(w, 503, errors.New("组播发现不可用，请手动填写设备地址"))
 		return
