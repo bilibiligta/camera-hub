@@ -33,8 +33,8 @@ data["events_available"] = True
 data["devices"] = []
 assert not sensor.available
 tree = ast.parse((root / "binary_sensor.py").read_text(encoding="utf-8"))
-tree.body = [item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))
-             and item.name == "CameraHubBabyCryBinarySensor"]
+tree.body = [item for item in tree.body if isinstance(item, (ast.Assign, ast.FunctionDef, ast.ClassDef))
+             and (not isinstance(item, ast.ClassDef) or item.name in {"CameraHubBabyCryBinarySensor", "CameraHubDeviceAlertBinarySensor"})]
 scope = dict(CoordinatorEntity=Coordinator, BinarySensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict,
              _events=lambda coordinator: coordinator.data.get("events", []),
              _latest=lambda events: max(events, key=lambda e: str(e.get("timestamp", ""))) if events else None,
@@ -53,4 +53,8 @@ cry_data["events"] = [{"type":"motion"}]
 assert not cry.is_on and cry.extra_state_attributes["event_count"] == 0
 cry_data["events_available"] = False
 assert not cry.available
+alert = scope["CameraHubDeviceAlertBinarySensor"](SimpleNamespace(data={"devices":[{"id":"front"}], "events_available":True, "events":[{"device_id":"front","type":"motion","timestamp":"2026-01-04"}]}), "entry", "front", "motion")
+assert alert.available and alert.is_on and alert.extra_state_attributes["alert_type"] == "motion"
 print("Sensor isolation and availability checks passed")
+
+
