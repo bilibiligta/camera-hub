@@ -93,7 +93,7 @@
 
     var diagnostics = isAdmin ?
       '<section class="card" id="diagnostics-card">' +
-        '<div class="card-head"><h2>运行日志</h2><div class="row"><button class="button" type="button" id="diagnostics-refresh">刷新</button><button class="button" type="button" id="diagnostics-clear">清空</button></div></div>' +
+        '<div class="card-head"><h2>运行日志</h2><div class="row"><button class="button" type="button" id="diagnostics-refresh">刷新</button><button class="button" type="button" id="diagnostics-export">导出</button><button class="button" type="button" id="diagnostics-clear">清空</button></div></div>' +
         '<div class="card-pad"><p class="small muted">仅保留最近 300 条本机诊断摘要，不记录账号、密码、地址、SDP 或音频内容。</p>' +
         '<div id="diagnostics-list" class="diagnostics-list"><span class="muted">正在加载…</span></div></div>' +
       '</section>' : '';
@@ -276,6 +276,17 @@
     };
     var diagnosticRefresh = document.getElementById('diagnostics-refresh');
     if (diagnosticRefresh) diagnosticRefresh.addEventListener('click', loadDiagnostics);
+    var diagnosticExport = document.getElementById('diagnostics-export');
+    if (diagnosticExport) diagnosticExport.addEventListener('click', async function () {
+      if (!CH.auth.requireAdmin('导出运行日志')) return;
+      try {
+        var data = await CH.api.loadDiagnostics();
+        var blob = new Blob([JSON.stringify(data || {entries: []}, null, 2)], {type: 'application/json'});
+        var link = document.createElement('a'); link.href = URL.createObjectURL(blob);
+        link.download = 'camera-hub-diagnostics-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+        link.click(); URL.revokeObjectURL(link.href); u.toast('诊断日志已导出', 'ok');
+      } catch (_) { u.toast('导出诊断日志失败', 'warn'); }
+    });
     var diagnosticClear = document.getElementById('diagnostics-clear');
     if (diagnosticClear) diagnosticClear.addEventListener('click', async function () {
       if (!CH.auth.requireAdmin('清空运行日志')) return;
