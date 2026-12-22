@@ -42,12 +42,10 @@ test('broadcast starts both devices before audio, isolates errors and appends fi
    async talk(id,cmd){calls.push(id+cmd);return {ok:true}},
    async sendAudio(id){calls.push(id+'audio');if(id==='a')throw Error('offline')}
   }};
- vm.runInNewContext(fs.readFileSync('web/js/views/broadcast.js','utf8'),{window:{CH:hub,AudioContext},AudioContext,AbortController,document});
+ vm.runInNewContext(fs.readFileSync('web/js/views/broadcast.js','utf8'),{window:{CH:hub,AudioContext},AudioContext,AbortController,document,setTimeout,clearTimeout});
  hub.router.view.mount();
  const input=elements['broadcast-files'];
- for(const name of ['intro','body']){
-  input.files=[{name,size:10,arrayBuffer:async()=>new ArrayBuffer(10)}];input.change();
- }
+ input.files=['intro','body'].map(name=>({name,size:10,arrayBuffer:async()=>new ArrayBuffer(10)}));input.change();
  await elements['broadcast-start'].click();
  assert.deepEqual(calls.slice(0,2),['astart','bstart']);
  assert.equal(calls.filter(c=>c==='baudio').length,2);

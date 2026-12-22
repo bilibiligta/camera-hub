@@ -250,6 +250,15 @@
 .setting-text p { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); max-width: 560px; }
 .setting-row .switch { flex: none; }
 .setting-row.is-disabled { opacity: .55; }
+
+/* 广播页面使用紧凑栅格，避免音频片段和设备列表占据过多空白。 */
+.broadcast-card .broadcast-pad { padding: 16px 20px; }
+.broadcast-card .field { margin-bottom: 10px; }
+.broadcast-card .mt-3 { margin-top: 10px; }
+.broadcast-device-grid { gap: 6px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.broadcast-device-row { min-height: 42px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.broadcast-actions { margin-top: 12px; gap: 8px; align-items: end; }
+.broadcast-status { margin-top: 8px; min-height: 1.4em; }
 .placeholder-box {
   padding: 12px 14px;
   border: 1px dashed var(--border-strong);

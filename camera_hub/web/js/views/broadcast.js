@@ -29,29 +29,39 @@
   function render(){
     var devices=CH.store.state.devices.filter(function(d){return d.Enabled&&d.Capabilities?.Talk;});
     return '<section class="page-head"><div><h1>广播中心</h1><p>选择音频片段和设备，同时向所选设备按片段顺序播送。</p></div></section>'+
-      '<section class="card"><div class="card-head"><h2>播送内容</h2></div><div class="card-pad">'+
+      '<section class="card broadcast-card"><div class="card-head"><h2>播送内容</h2></div><div class="card-pad broadcast-pad">'+
       '<label class="field">音频片段（按选择顺序播放）<input type="file" id="broadcast-files" accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac" multiple></label>'+
       '<div class="row mt-3"><button class="button" type="button" id="broadcast-record">录音</button><span id="broadcast-record-status" class="muted">可录制一段即时音频并加入片段</span></div>'+
       '<label class="field mt-3">文字广播<textarea id="broadcast-text" rows="3" maxlength="200" placeholder="输入最多 200 字，由 Camera Hub 主机离线合成"></textarea></label>'+
       '<div class="row mt-3"><select id="broadcast-voice" aria-label="合成语言"><option value="cmn">普通话</option><option value="en-us">英语</option></select><button class="button" type="button" id="broadcast-speech">生成并追加语音</button><span role="status" id="speech-status"></span></div>'+
       '<div id="broadcast-segments" class="event-feed mt-3">'+segmentHTML()+'</div>'+
       '<p class="field-hint">文字发送至本机服务合成，不使用云端语音。音频在浏览器中解码。录音可直接加入片段，定时发送保持页面打开即可。</p></div></section>'+
-      '<section class="card mt-4"><div class="card-head"><h2>接收设备</h2></div><div class="card-pad">'+
-      (devices.length?'<div class="form-grid">'+devices.map(function(d){return '<label class="setting-row"><input type="checkbox" name="broadcast-device" value="'+u.esc(d.ID)+'"><strong>'+u.esc(d.Name||d.ID)+'</strong><span class="badge">'+u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]||d.Protocol)+'</span></label>';}).join('')+'</div>':u.emptyState('没有可用设备','请先添加并启用支持对讲的设备。','camera'))+
-      '<div class="row mt-4"><label class="field-inline">发送时间 <input id="broadcast-at" type="datetime-local"></label><button class="button button-primary" type="button" id="broadcast-start"'+(devices.length?'':' disabled')+'>开始播送</button><button class="button" type="button" id="broadcast-stop" hidden>停止</button></div><div class="mt-2" id="broadcast-status" role="status" aria-live="polite">准备就绪</div></div></section>';
+      '<section class="card broadcast-card mt-3"><div class="card-head"><h2>接收设备</h2></div><div class="card-pad broadcast-pad">'+
+      (devices.length?'<div class="form-grid broadcast-device-grid">'+devices.map(function(d){return '<label class="setting-row broadcast-device-row"><input type="checkbox" name="broadcast-device" value="'+u.esc(d.ID)+'"><strong>'+u.esc(d.Name||d.ID)+'</strong><span class="badge">'+u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]||d.Protocol)+'</span></label>';}).join('')+'</div>':u.emptyState('没有可用设备','请先添加并启用支持对讲的设备。','camera'))+
+      '<div class="row broadcast-actions"><label class="field-inline">发送时间 <input id="broadcast-at" type="datetime-local"></label><button class="button button-primary" type="button" id="broadcast-start"'+(devices.length?'':' disabled')+'>开始播送</button><button class="button" type="button" id="broadcast-stop" hidden>停止</button></div><div class="broadcast-status" id="broadcast-status" role="status" aria-live="polite">准备就绪</div></div></section>';
   }
   function segmentHTML(){return files.length?files.map(function(f,i){return '<div class="event-item"><span class="event-icon">'+(i+1)+'</span><div class="event-main"><strong>'+u.esc(f.name)+'</strong><div class="event-desc">'+u.fmtSize(f.size/1048576)+'</div></div><button type="button" class="button button-sm" data-remove-segment="'+i+'" aria-label="移除 '+u.esc(f.name)+'">移除</button></div>';}).join(''):'<div class="muted">尚未选择音频</div>';}
   function chunks(bytes){var list=[];for(var i=0;i<bytes.length;i+=1600){var end=Math.min(bytes.length,i+1600),part=bytes.slice(i,end);if(part.length%160){var pad=new Uint8Array(Math.ceil(part.length/160)*160);pad.fill(0xd5);pad.set(part);part=pad;}list.push(part);}return list;}
+  function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
   async function sendDevice(id,segments,signal,progress){
     if(signal.aborted)return;
-    var result=await CH.api.talk(id,'start',undefined,'web_ui_broadcast');
+    var device=CH.store.state.devices.find(function(d){return d.ID===id;});
+    var mode=device&&device.Protocol==='gb28181'?'gb-broadcast':undefined;
+    var result=await CH.api.talk(id,'start',mode,'web_ui_broadcast');
+    if(!result.ok&&device&&device.Protocol==='gb28181'){
+      result=await CH.api.talk(id,'start','', 'web_ui_broadcast');
+    }
     if(!result.ok)throw new Error(result.error||'无法建立音频通道');
     try{
       for(var i=0;i<segments.length;i++){
         for(var packet of segments[i]){
-          if(signal.aborted)return;
-          await CH.api.sendAudio(id,packet,signal);
-          progress();
+          for(var offset=0;offset<packet.length;offset+=160){
+            if(signal.aborted)return;
+            await CH.api.sendAudio(id,packet.slice(offset,offset+160),signal);
+            progress();
+            // PCMA 每 160 字节对应 20ms。按实时节奏发送，避免设备缓冲区被突发数据冲垮而丢字。
+            await sleep(20);
+          }
         }
       }
     }finally{
@@ -108,7 +118,7 @@
         if(signal.aborted)return;
         var packets=chunks(encode(buffer,buffer.sampleRate));
         segments.push(packets);
-        total+=packets.length*ids.length;
+        total+=packets.reduce(function(sum,packet){return sum+packet.length/160;},0)*ids.length;
       }
       status.textContent='正在连接 '+ids.length+' 台设备…';
       function progress(){
