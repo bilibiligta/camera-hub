@@ -456,6 +456,9 @@
       saveRecordPolicy: function (id, policy) {
         return write('PUT', ENDPOINTS.recordPolicy(id), {
           enabled: policy.enabled === undefined ? undefined : !!policy.enabled,
+          audio: policy.audio,
+          event_recording: policy.eventRecording,
+          schedule: policy.schedule,
           retention_days: Number(policy.retentionDays) || 0,
           max_bytes: (Number(policy.quotaMB) || 0) * 1024 * 1024
         });

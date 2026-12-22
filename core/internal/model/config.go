@@ -390,6 +390,10 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Record.Audio = getBool(section, "audio", cfg.Record.Audio)
 		cfg.Record.MotionRecordSeconds = getInt(section, "motion_record_seconds", cfg.Record.MotionRecordSeconds)
 	}
+	// 加载项不会覆盖已有 YAML，环境变量允许升级后显式启用录音。
+	if v, ok := os.LookupEnv("CAMERA_HUB_RECORD_AUDIO"); ok {
+		cfg.Record.Audio = v == "true"
+	}
 	// record.dir 支持 ${CAMERA_HUB_RECORD_PATH} 环境变量（部署层挂载 NAS 后的本地路径）。
 	// 环境变量未设置时 ExpandEnv 会得到空串；未替换的示例占位符也要回退，保证开箱可用。
 	if cfg.Record.Dir == "" || strings.HasPrefix(cfg.Record.Dir, "<") {

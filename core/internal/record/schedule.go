@@ -208,7 +208,7 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 	if schedule != nil {
 		delete(r.pausedUntil, id)
 	}
-	if item := r.active[id]; item != nil && (!plan.Enabled || (old.Audio && !plan.Audio) || (item.kind == "schedule" && !r.schedules[id].active(time.Now()))) {
+	if item := r.active[id]; item != nil && (!plan.Enabled || (item.kind == "motion" && plan.DisableEvents) || (old.Audio && !plan.Audio) || (item.kind == "schedule" && !r.schedules[id].active(time.Now()))) {
 		item.cancel()
 		r.mu.Unlock()
 		<-item.done

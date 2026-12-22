@@ -130,6 +130,9 @@ func (r *Recorder) allowedLocked(id, kind string, now time.Time) bool {
 	if plan, ok := r.plans[id]; ok && !plan.Enabled {
 		return false
 	}
+	if kind == "motion" && r.plans[id].DisableEvents {
+		return false
+	}
 	if kind == "manual" {
 		return true
 	}

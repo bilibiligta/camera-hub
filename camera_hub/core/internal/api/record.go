@@ -15,13 +15,14 @@ import (
 
 // 保留原有策略字段，附加定时时段和真实的进程状态。轻量轮询走 /record/status。
 type recordPolicyView struct {
-	DeviceID      string          `json:"deviceId"`
-	Enabled       bool            `json:"enabled"`
-	Audio         bool            `json:"audio"`
-	RetentionDays int             `json:"retention_days"`
-	MaxBytes      int64           `json:"max_bytes"`
-	UsedBytes     int64           `json:"used_bytes"`
-	Schedule      record.Schedule `json:"schedule"`
+	EventRecording bool            `json:"event_recording"`
+	DeviceID       string          `json:"deviceId"`
+	Enabled        bool            `json:"enabled"`
+	Audio          bool            `json:"audio"`
+	RetentionDays  int             `json:"retention_days"`
+	MaxBytes       int64           `json:"max_bytes"`
+	UsedBytes      int64           `json:"used_bytes"`
+	Schedule       record.Schedule `json:"schedule"`
 	record.Status
 }
 
@@ -34,7 +35,7 @@ func (s *Server) policyView(plan model.RecordingPlan) recordPolicyView {
 	if plan.MaxBytes <= 0 {
 		plan.MaxBytes = int64(cfg.MaxGB) * 1024 * 1024 * 1024
 	}
-	return recordPolicyView{DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
+	return recordPolicyView{EventRecording: !plan.DisableEvents, DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
 		RetentionDays: plan.RetentionDays, MaxBytes: plan.MaxBytes, UsedBytes: recorder.DeviceUsage(plan.DeviceID).UsedBytes,
 		Schedule: recorder.Schedule(plan.DeviceID), Status: recorder.Status(plan.DeviceID)}
 }
@@ -50,11 +51,12 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	var body struct {
-		Enabled       *bool            `json:"enabled"`
-		RetentionDays int              `json:"retention_days"`
-		MaxBytes      int64            `json:"max_bytes"`
-		Audio         *bool            `json:"audio"`
-		Schedule      *record.Schedule `json:"schedule"`
+		Enabled        *bool            `json:"enabled"`
+		RetentionDays  int              `json:"retention_days"`
+		MaxBytes       int64            `json:"max_bytes"`
+		EventRecording *bool            `json:"event_recording"`
+		Audio          *bool            `json:"audio"`
+		Schedule       *record.Schedule `json:"schedule"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -72,6 +74,9 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 	}
 	if body.MaxBytes > 0 {
 		plan.MaxBytes = body.MaxBytes
+	}
+	if body.EventRecording != nil {
+		plan.DisableEvents = !*body.EventRecording
 	}
 	if body.Audio != nil {
 		plan.Audio = *body.Audio

@@ -82,13 +82,13 @@ func TestRecordingSettings(t *testing.T) {
 	if w := doRequest(t, server, "PUT", path, header, bad); w.Code != 400 {
 		t.Fatalf("非法时段应被拒绝 %d", w.Code)
 	}
-	good := `{"enabled":true,"max_bytes":4194304,"retention_days":12,"schedule":{"enabled":true,"days":[1,2],"start":"18:00","end":"05:00"}}`
+	good := `{"enabled":true,"event_recording":false,"max_bytes":4194304,"retention_days":12,"schedule":{"enabled":true,"days":[1,2],"start":"18:00","end":"05:00"}}`
 	if w := doRequest(t, server, "PUT", path, header, good); w.Code != 200 {
 		t.Fatalf("保存时段失败 %d %s", w.Code, w.Body.String())
 	}
 	var view recordPolicyView
 	w := doRequest(t, server, "GET", path, header, "")
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.Schedule.Start != "18:00" || view.MaxBytes != 4194304 || view.Status.Active {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.EventRecording || view.Schedule.Start != "18:00" || view.MaxBytes != 4194304 || view.Status.Active {
 		t.Fatalf("读取时段失败 %s", w.Body.String())
 	}
 	cfg := model.DefaultConfig()
@@ -99,6 +99,9 @@ func TestRecordingSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hub.Close()
+	if plan, ok := hub.Recorder().Plan("cam-1"); !ok || !plan.DisableEvents {
+		t.Fatal("event preference lost after reload")
+	}
 	if !hub.Recorder().Schedule("cam-1").Enabled || hub.Safety().RecordEnabled() {
 		t.Fatal("时段应在重启后保留，总开关保持关闭")
 	}

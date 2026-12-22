@@ -35,6 +35,7 @@ export CAMERA_HUB_MQTT_USER="${MQTT_USER}"
 export CAMERA_HUB_MQTT_PASS="${MQTT_PASS}"
 export CAMERA_HUB_TOPIC_PREFIX="${TOPIC_PREFIX}"
 # 核心录像根路径只认一个本地路径：recording_path（部署层负责把 NAS 挂到该路径）
+export CAMERA_HUB_RECORD_AUDIO="$(bashio::config 'record_audio' 'false')"
 export CAMERA_HUB_RECORD_PATH="${RECORDING_PATH}"
 export CAMERA_HUB_GO2RTC_URL="http://127.0.0.1:1984"
 export CAMERA_HUB_LOG_LEVEL="${LOG_LEVEL}"

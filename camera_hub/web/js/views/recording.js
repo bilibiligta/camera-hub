@@ -34,6 +34,14 @@
     };
   }
 
+  var modeLabels = {manual:'仅手动', event:'事件录像', continuous:'持续录像', schedule:'定时录像', both:'定时及事件'};
+  function recordingMode(p) {
+    var plan = scheduleFor(p);
+    if (!plan.enabled) return p.eventRecording === false ? 'manual' : 'event';
+    if (p.eventRecording !== false) return 'both';
+    return plan.days.length === 7 && plan.start === plan.end ? 'continuous' : 'schedule';
+  }
+
   function scheduleLabel(s) {
     if (!s.enabled) return '未开启定时录像';
     var days = s.days.length === 7 ? '每天' : '周' + s.days.map(function (n) { return weekdays[n]; }).join('、');
@@ -52,7 +60,7 @@
       : !p.enabled ? '策略已停用' : !CH.store.state.settings.recordEnabled ? '录像总开关已关闭'
       : p.error || '待机';
     if (active) {
-      var kind = ({ manual: '手动', motion: '事件', schedule: '定时' })[p.kind] || '';
+      var kind = ({ manual: '手动', motion: '事件', schedule: recordingMode(p) === 'continuous' ? '持续' : '定时' })[p.kind] || '';
       detail = p.starting ? '正在等待首帧' : kind + '录像中';
     }
     return button('capture', device.ID, active ? '停止录像' : '开始录像', locked || (!active && !enabled),
@@ -70,7 +78,7 @@
       '<td><div class="small nowrap">' + fmtSize(p.usedMB) + ' / ' + (p.quotaMB ? fmtSize(p.quotaMB) : '未设置') + '</div>' +
         '<div class="progress' + (pct >= 90 ? ' is-danger' : pct >= 75 ? ' is-warn' : '') + '" style="margin-top:6px">' +
         '<span style="width:' + Math.min(100, pct) + '%"></span></div>' +
-        '<div class="field-hint">' + p.retentionDays + ' 天 · ' + (p.audio ? '含音频' : '仅视频') + '</div>' +
+        '<div class="field-hint">' + modeLabels[recordingMode(p)] + ' · ' + p.retentionDays + ' 天 · ' + (p.audio ? '含音频' : '仅视频') + '</div>' +
         button('policy', device.ID, '录像策略', locked) + '</td>' +
       '<td><div class="small">' + u.esc(scheduleLabel(scheduleFor(p))) + '</div>' +
         button('schedule', device.ID, '设置时段', locked) + '</td></tr>';
@@ -163,10 +171,19 @@
 
   function editPolicy(d, p) {
     if (!CH.auth.requireAdmin('修改录像策略')) return;
+    var canRecordAudio = !!CH.store.state.settings.audioRecord;
+    var mode = recordingMode(p);
     var gb = p.quotaMB >= 1024 && p.quotaMB % 1024 === 0;
     u.openModal({
       title: '录像策略', subtitle: d.Name, tone: 'info', icon: 'camera', danger: false, confirmText: '保存',
       body: u.switchHTML('policy-enabled', '启用该设备录像', p.enabled, '关闭后停止该设备的所有录像') +
+        '<label class="field mt-3">录像方式<select id="policy-mode">' +
+        Object.keys(modeLabels).map(function (key) {
+          return '<option value="' + key + '"' + (key === mode ? ' selected' : '') + '>' + modeLabels[key] + '</option>';
+        }).join('') + '</select></label>' +
+        '<p class="field-hint">自动录像需开启自动化联动。事件录像响应移动和人形提醒。定时模式请先在设置时段中安排日期和时间。</p>' +
+        u.switchHTML('policy-audio', '录制声音', canRecordAudio && p.audio,
+          canRecordAudio ? '新录像生效，摄像头需提供音轨' : '请先启用加载项 record_audio 或 Docker 的 record.audio', !canRecordAudio) +
         '<label class="field mt-3">保留天数<input type="number" min="1" max="365" required id="policy-days" value="' +
           Number(p.retentionDays) + '"></label>' +
         '<div class="field-inline mt-3"><label>容量上限 <input type="number" min="1" required id="policy-quota" value="' +
@@ -181,6 +198,23 @@
         if (!days.reportValidity() || !quota.reportValidity()) return true;
         if (!Number.isSafeInteger(mb * 1048576)) { u.toast('容量超出支持范围', 'error'); return true; }
         var patch = { enabled: modal.querySelector('#policy-enabled').checked, retentionDays: Number(days.value), quotaMB: mb };
+        var selectedMode = modal.querySelector('#policy-mode').value;
+        if (canRecordAudio) patch.audio = modal.querySelector('#policy-audio').checked;
+        else if (p.audio) patch.audio = false;
+        patch.eventRecording = selectedMode === 'event' || selectedMode === 'both';
+        if (selectedMode !== mode) {
+          var schedule = scheduleFor(p);
+          if (selectedMode === 'continuous') {
+            schedule = {enabled:true,days:[0,1,2,3,4,5,6],start:'00:00',end:'00:00'};
+          } else {
+            schedule.enabled = selectedMode === 'schedule' || selectedMode === 'both';
+            if (schedule.enabled && (!p.schedule?.days?.length || !p.schedule.start || !p.schedule.end)) {
+              u.toast('请先用设置时段保存日期和时间', 'warn');
+              return true;
+            }
+          }
+          patch.schedule = schedule;
+        }
         return CH.api.saveRecordPolicy(d.ID, patch).then(function (res) {
           if (!res.ok) { u.toast('保存失败，' + res.error, 'error'); return true; }
           Object.assign(p, res.demo ? patch : CH.normalizeRecordPolicy(res.data));

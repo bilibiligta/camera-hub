@@ -375,3 +375,33 @@ func TestRetentionUsesCurrentSettingsAndProtectsActiveFile(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordingModeSwitches(t *testing.T) {
+	r, _, ctx := testRecorder(t)
+	if err := r.safety.SetAutomation(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	plan, _ := r.Plan("test")
+	all := Schedule{Enabled: true, Days: []int{0, 1, 2, 3, 4, 5, 6}, Start: "00:00", End: "00:00"}
+	for _, tc := range []struct{ scheduled, events bool }{{true, false}, {false, true}, {false, false}, {true, true}} {
+		plan.DisableEvents = !tc.events
+		all.Enabled = tc.scheduled
+		if err := r.SavePlan(plan, &all); err != nil {
+			t.Fatal(err)
+		}
+		for day := 0; day < 7; day++ {
+			now := time.Date(2026, 1, 4+day, 0, 0, 0, 0, time.UTC)
+			if r.allowedLocked("test", "motion", now) != tc.events || r.allowedLocked("test", "schedule", now) != tc.scheduled || !r.allowedLocked("test", "manual", now) {
+				t.Fatal("wrong recording trigger", tc, day)
+			}
+		}
+	}
+	plan.Audio = true
+	if err := r.SavePlan(plan, nil); err == nil {
+		t.Fatal("recording audio should require global consent")
+	}
+	r.config.Audio = true
+	if err := r.SavePlan(plan, nil); err != nil {
+		t.Fatal(err)
+	}
+}

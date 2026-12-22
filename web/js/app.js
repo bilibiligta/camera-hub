@@ -80,7 +80,7 @@
     return {
       deviceId: p.device_id || p.deviceId || p.DeviceID,
       enabled: !!p.enabled, schedule: p.schedule, recording: !!p.recording, starting: !!p.starting,
-      kind: p.kind, error: p.error, audio: !!p.audio,
+      kind: p.kind, error: p.error, audio: !!p.audio, eventRecording: p.event_recording !== false,
       retentionDays: Number(p.retention_days || p.retentionDays) || CH.store.state.settings.retentionDays,
       quotaMB: p.max_bytes !== undefined ? Number(p.max_bytes) / 1048576 : Number(p.quotaMB || 0),
       usedMB: p.used_bytes !== undefined ? Number(p.used_bytes) / 1048576 : Number(p.usedMB || 0)
@@ -217,6 +217,7 @@
         CH.store.state.settings = CH.store.defaultSettings();
         // 后端字段 recording_path -> 前端 recordingPath
         if (settings.recording_path) CH.store.state.settings.recordingPath = settings.recording_path;
+        if (settings.record) CH.store.state.settings.audioRecord = !!settings.record.audio;
         if (settings.record && settings.record.days) CH.store.state.settings.retentionDays = settings.record.days;
         if (settings.record && settings.record.max_gb) CH.store.state.settings.storageQuotaGB = settings.record.max_gb;
         api.setBase(CH.store.state.settings.apiBase || '');
