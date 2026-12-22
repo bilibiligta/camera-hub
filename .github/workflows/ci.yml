@@ -29,6 +29,11 @@ jobs:
         run: node --test qa/*.test.cjs
       - name: Offline cry health probe tests
         run: python3 -B qa/ai_health_test.py
+      - name: Prefetch modules for isolated HAOS build
+        working-directory: core
+        env:
+          GOPATH: ${{ github.workspace }}/.tools/go
+        run: go mod download
       - name: HAOS package parity
         run: node deploy/sync-haos.cjs --check
       - name: Docker Compose configuration checks
