@@ -314,12 +314,12 @@ test('设置不提供伪通知或 API 地址选项，对讲限值按数字处理
   const path = b.el('recording-path');
   path.value = '/unsaved';
   assert.doesNotMatch(b.html, /set-max-day|set-max-night/);
-  b.CH.store.saveTalkLimits({talkVolume: 100});
+  b.CH.store.saveTalkLimits({talkVolume: 275});
   const timeout = b.el('set-timeout');
   timeout.value = '45';
   assert.equal(b.CH.store.state.settings.talkTimeoutSec, 0);
   b.el('save-talk-limits').fire('click');
-  assert.equal(b.CH.store.defaultSettings().talkVolume, 100);
+  assert.equal(b.CH.store.defaultSettings().talkVolume, 275);
   assert.equal(b.CH.store.defaultSettings().talkTimeoutSec, 45);
   timeout.value = '0';
   b.el('save-talk-limits').fire('click');

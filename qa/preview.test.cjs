@@ -156,6 +156,12 @@ test('首帧前和只读会话不启动执行器，开关声音与音量刷新�
   await flush();
   assert.equal(b.store.state.settings.talkVolume, 25);
   assert.match(b.el('talk-volume-label').textContent, /25%/);
+  assert.equal(b.el('talk-volume').getAttribute('max'), undefined);
+  b.el('talk-volume').value = '250';
+  b.el('talk-volume').fire('input');
+  b.el('talk-volume').fire('change');
+  await flush();
+  assert.equal(b.store.state.settings.talkVolume, 250);
   b.el('main').fire('click');
   assert.equal(b.players.length, 1);
   b.admin = false;
