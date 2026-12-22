@@ -12,7 +12,12 @@
     ['hikvision', '海康威视', '/onvif/device_service'],
     ['dahua', '大华', '/onvif/device_service'],
     ['mercury', '水星/TP-Link', '/onvif/device_service'],
-    ['uniview', '宇视', '/onvif/device_service']
+    ['uniview', '宇视', '/onvif/device_service'],
+    ['amcrest', 'Amcrest', '/onvif/device_service'],
+    ['reolink', 'Reolink', '/onvif/device_service'],
+    ['axis', 'Axis', '/onvif/device_service'],
+    ['foscam', 'Foscam', '/onvif/device_service'],
+    ['annke', 'Annke', '/onvif/device_service']
   ];
 
   // 协议动态字段：仅字段定义，不含任何真实地址或凭据

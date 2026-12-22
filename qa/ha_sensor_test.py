@@ -15,7 +15,7 @@ class Coordinator:
 
 tree = ast.parse((root / "sensor.py").read_text(encoding="utf-8"))
 tree.body = [item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))
-             and item.name in {"_summary", "_events", "_latest", "CameraHubDeviceEventSensor"}]
+             and item.name in {"_summary", "_events", "_latest", "CameraHubDeviceEventSensor", "_BaseEventSensor", "CameraHubBabyCrySensor"}]
 scope = dict(CoordinatorEntity=Coordinator, SensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict)
 exec(compile(tree, "sensor.py", "exec"), scope)
 data = {"devices": [{"id":"front"}], "events": [
@@ -32,4 +32,20 @@ assert not sensor.available
 data["events_available"] = True
 data["devices"] = []
 assert not sensor.available
+tree = ast.parse((root / "sensor.py").read_text(encoding="utf-8"))
+tree.body = [item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))
+             and item.name in {"_summary", "_events", "_latest", "_BaseEventSensor", "CameraHubBabyCrySensor"}]
+scope = dict(CoordinatorEntity=Coordinator, SensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict)
+exec(compile(tree, "sensor.py", "exec"), scope)
+cry_data = {"events": [
+    {"device_id":"front","type":"motion","timestamp":"2026-01-01"},
+    {"device_id":"front","type":"baby_cry","timestamp":"2026-01-02","data":{"source":"local-model"}},
+    {"device_id":"yard","type":"baby_cry","timestamp":"2026-01-03","data":{"source":"external"}},
+]}
+cry = scope["CameraHubBabyCrySensor"](SimpleNamespace(data=cry_data))
+assert cry.native_value == "on" and cry.extra_state_attributes["event_count"] == 2
+assert cry.extra_state_attributes["last_event"]["device_id"] == "yard"
+assert "人工查看确认" in cry.extra_state_attributes["disclaimer"]
+cry_data["events"] = [{"type":"motion"}]
+assert cry.native_value == "off" and cry.extra_state_attributes["event_count"] == 0
 print("Sensor isolation and availability checks passed")
