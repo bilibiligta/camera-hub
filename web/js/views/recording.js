@@ -185,13 +185,26 @@
       var body = index.count ? '<p>设备报告 ' + Number(index.count) + ' 个录像通道</p>' : '<p>设备未返回录像。</p>';
       if (index.from || index.until) body += '<p>总范围 ' + range(index) + '</p>';
       (index.windows || []).forEach(function (item) {
-        body += '<p>通道 ' + Number(item.index) + ' · ' + range(item) + '</p>';
+        body += '<div class="row-between mt-2"><span>通道 ' + Number(item.index) + ' · ' + range(item) + '</span>' +
+          (index.replay_service ? '<button type="button" class="button button-sm" data-archive-replay="' + Number(item.index) + '">播放</button>' : '') + '</div>';
       });
       if (index.count > 8) body += '<p>最多展示前 8 个通道。</p>';
       body += '<p class="field-hint">时间按浏览器时区显示，范围内可能有空档。设备存储可能是 SD 卡或录像机。' +
         (index.replay_service ? '设备声明支持回放，尚未验证播放。' : '设备未声明回放服务。') + '</p>';
       u.openModal({title:'设备存储',subtitle:CH.store.state.devices.find(function(d){return d.ID===id;})?.Name,
-        tone:'info', icon:'camera', body:body, danger:false, confirmText:'关闭'});
+        tone:'info', icon:'camera', body:body, danger:false, confirmText:'关闭', onOpen:function(modal){
+          modal.querySelectorAll('[data-archive-replay]').forEach(function(play){
+            play.addEventListener('click', async function(){
+              play.disabled=true; play.textContent='连接中…';
+              try {
+                var result=await CH.api.replayDeviceArchive(id, play.dataset.archiveReplay);
+                if(result && result.url) window.open(result.url, '_blank', 'noopener,noreferrer');
+                else u.toast('设备未返回可播放地址','warn');
+              } catch (_) { u.toast('设备存储回放失败，请检查 ONVIF Replay 服务','warn'); }
+              finally { play.disabled=false; play.textContent='播放'; }
+            });
+          });
+        }});
     } catch (err) {
       u.toast(err.status === 400 ? '设备未提供可用的 ONVIF 录像查询服务' : '设备存储读取失败，请检查连接和录像查询权限', 'warn');
     } finally { btn.disabled=false; btn.textContent='设备存储'; }
