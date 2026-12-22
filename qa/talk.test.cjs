@@ -356,3 +356,17 @@ test('等待上一轮结束期间已松手，不会在上一轮结束后重新�
   assert.equal(state.closed, 2);
   assert.deepEqual(state.calls, ['start', 'stop']);
 });
+
+test('对讲中麦克风增益跟随滑块，结束后不再改变', async () => {
+  const {session, gain} = browser();
+  session.setVolume(90);
+  await session.start();
+  assert.equal(gain.gain.value, .9);
+  session.setVolume(100);
+  assert.equal(gain.gain.value, 1);
+  session.setVolume(0);
+  assert.equal(gain.gain.value, 0);
+  session.close();
+  session.setVolume(75);
+  assert.equal(gain.gain.value, 0);
+});

@@ -128,7 +128,7 @@
       '<section class="card"><div class="card-head"><h2>提醒规则</h2>' +
         (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad" style="padding-top:8px"><div class="event-rule-list">' + rules + '</div></div>' +
-      '<div class="card-foot">' + status + '关闭规则后仍可查看收到的事件。同一设备同类提醒间隔至少 30 秒。移动和人形联动录像还需启用本地录像及对应设备的录像策略。</div></section>';
+      '<div class="card-foot">' + status + '关闭规则后仍可查看收到的事件。同设备、同通道、同来源的同类提醒间隔至少 30 秒。移动和人形联动录像还需启用本地录像及对应设备的录像策略。</div></section>';
     var actions = u.infoHint('收到事件后请人工查看确认，平台不会自动转动云台或发起对讲。', 'warn', '事件安全说明') +
       (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '本地分析</a>');
     return u.pageHead('事件中心', '', actions) +

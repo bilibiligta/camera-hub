@@ -229,7 +229,7 @@
       CH.ui.toast(message, 'error');
     }
     try {
-      session.handle = CH.Talk.open(view.id, Math.min(settings.talkVolume, CH.store.effectiveMaxVolume()), failed, document.getElementById('talk-mode')?.value);
+      session.handle = CH.Talk.open(view.id, settings.talkVolume, failed, document.getElementById('talk-mode')?.value);
     } catch (_) {
       CH.ui.toast('无法创建对讲，请检查浏览器和麦克风权限', 'error');
       return false;
@@ -433,7 +433,19 @@
 
   function bindVolume(view) {
     var vol = document.getElementById('talk-volume'); if (!vol) return;
-    vol.addEventListener('change', async function () { if (!current(view)) return; var value=Math.max(0,Math.min(100,Number(vol.value)||0)); var res=await CH.api.saveSettings({talkVolume:value}); if(res.ok) CH.store.updateSettings({talkVolume:value}); var label=document.getElementById('talk-volume-label'); if(label) label.textContent=value+'%'; });
+    function adjust(save) {
+      if (!current(view) || !CH.auth.isAdmin()) return;
+      var value = Math.max(0, Math.min(100, Math.round(Number(vol.value) || 0)));
+      var label = document.getElementById('talk-volume-label');
+      if (label) label.textContent = value + '%';
+      if (talkSession?.view === view) talkSession.handle.setVolume?.(value);
+      if (save) {
+        try { CH.store.saveTalkLimits({talkVolume: value}); }
+        catch (_) { CH.store.updateSettings({talkVolume: value}); }
+      }
+    }
+    vol.addEventListener('input', function () { adjust(false); });
+    vol.addEventListener('change', function () { adjust(true); });
   }
 
   function mount() {

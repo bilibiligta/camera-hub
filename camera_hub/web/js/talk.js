@@ -93,7 +93,7 @@
         if (!closed) { close(); failure('麦克风已断开'); }
       };
       gain = context.createGain();
-      gain.gain.value = Math.max(0, Math.min(100, volume)) / 100;
+      setVolume(volume);
       processor = new AudioWorkletNode(context, 'camera-talk', {numberOfInputs: 1, numberOfOutputs: 0});
       processor.onprocessorerror = function () {
         if (!closed) { close(); failure('麦克风音频处理已中断'); }
@@ -120,7 +120,12 @@
       context.createMediaStreamSource(mic).connect(gain).connect(processor);
       return true;
     }
-    return { start: start, close: close };
+    function setVolume(value) {
+      if (closed || !Number.isFinite(value)) return;
+      volume = Math.max(0, Math.min(100, value));
+      if (gain) gain.gain.value = volume / 100;
+    }
+    return { start: start, close: close, setVolume: setVolume };
   }
   CH.Talk = { open: open };
 })(window);

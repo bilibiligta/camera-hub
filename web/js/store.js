@@ -89,15 +89,13 @@
 
   const limitsKey = 'camera-hub.ptt.v1';
   function talkLimits(v) {
-    const {talkTimeoutSec, talkMaxDay, talkMaxNight, nightStart, nightEnd} = v;
+    const {talkTimeoutSec, talkVolume = 35} = v;
     if (!Number.isInteger(talkTimeoutSec) || talkTimeoutSec < 0 || talkTimeoutSec > 3600 ||
-        !Number.isInteger(talkMaxDay) || talkMaxDay < 10 || talkMaxDay > 80 ||
-        !Number.isInteger(talkMaxNight) || talkMaxNight < 5 || talkMaxNight > Math.min(60, talkMaxDay) ||
-        ![nightStart, nightEnd].every(t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))) throw Error('invalid');
-    return {talkTimeoutSec, talkMaxDay, talkMaxNight, nightStart, nightEnd};
+        !Number.isInteger(talkVolume) || talkVolume < 0 || talkVolume > 100) throw Error('invalid');
+    return {talkTimeoutSec, talkVolume};
   }
   function saveTalkLimits(values) {
-    const patch = talkLimits(values);
+    const patch = talkLimits(Object.assign({}, state.settings, values));
     global.localStorage.setItem(limitsKey, JSON.stringify(patch));
     updateSettings(patch);
   }
@@ -117,8 +115,7 @@
       ptzMaxDurationMs: 800,
       ptzCooldownMs: 1000,
       talkVolume: 35,
-      talkMaxDay: 70,
-      talkMaxNight: 40,
+
       audioEnabled: false,
       talkTimeoutSec: 0,
       audioRecord: false,
@@ -216,10 +213,6 @@
     return a > b ? (mins >= a || mins < b) : (mins >= a && mins < b);
   }
 
-  function effectiveMaxVolume() {
-    var s = state.settings;
-    return isNight() ? Math.min(s.talkMaxNight, s.talkMaxDay) : s.talkMaxDay;
-  }
 
   function eventType(key) {
     return EVENT_TYPES.find(function (t) { return t.key === key; }) || null;
@@ -238,7 +231,7 @@
     updateSettings: updateSettings,
     selectedDevice: selectedDevice,
     isNight: isNight,
-    effectiveMaxVolume: effectiveMaxVolume,
+
     eventType: eventType
   };
 })(window);

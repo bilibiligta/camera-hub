@@ -334,7 +334,7 @@ test('对讲按压后立即松手，晚到的麦克风授权不会恢复对讲',
   b.live();
   const ptt = b.el('ptt-button');
   ptt.fire('pointerdown');
-  assert.equal(b.sessions[0].volume, 40);
+  assert.equal(b.sessions[0].volume, 60);
   b.players[0].onStatus('live');
   assert.match(b.el('talkStatus').textContent, /正在连接/);
   ptt.fire('pointerup');

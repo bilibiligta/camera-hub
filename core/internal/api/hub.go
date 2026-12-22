@@ -217,13 +217,7 @@ func (h *Hub) Start(ctx context.Context) {
 
 func (h *Hub) eventLoop(ctx context.Context) {
 	// Filter repeat device notifications before fan-out, preserving distinct channels.
-	type signature struct {
-		id      string
-		kind    model.EventType
-		channel string
-		source  string
-	}
-	recent := make(map[signature]time.Time)
+	recent := make(map[model.EventKey]time.Time)
 	for {
 		select {
 		case <-ctx.Done():
@@ -245,7 +239,7 @@ func (h *Hub) eventLoop(ctx context.Context) {
 					}
 					h.mu.RUnlock()
 				}
-				k := signature{event.DeviceID, event.Type, fmt.Sprint(event.Data["channel"]), fmt.Sprint(event.Data["source"], "/", event.Data["detector"])}
+				k := event.Key()
 				now := time.Now()
 				if now.Sub(recent[k]) < 3*time.Second {
 					continue

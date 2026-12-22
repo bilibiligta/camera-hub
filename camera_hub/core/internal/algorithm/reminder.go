@@ -36,14 +36,14 @@ type EventRouter struct {
 	sink ReminderSink
 
 	mu     sync.Mutex
-	lastAt map[string]time.Time
+	lastAt map[model.EventKey]time.Time
 }
 
 // NewEventRouter 构造事件路由器。
 func NewEventRouter(sink ReminderSink) *EventRouter {
 	return &EventRouter{
 		sink:   sink,
-		lastAt: make(map[string]time.Time),
+		lastAt: make(map[model.EventKey]time.Time),
 	}
 }
 
@@ -68,12 +68,29 @@ func (r *EventRouter) Route(ctx context.Context, event model.Event) error {
 	if r.sink == nil {
 		return fmt.Errorf("提醒输出未配置")
 	}
-	key := event.DeviceID + "|" + string(event.Type)
+	key := event.Key()
 	now := time.Now()
 	r.mu.Lock()
 	if last, exists := r.lastAt[key]; exists && now.Sub(last) < CooldownWindow() {
 		r.mu.Unlock()
 		return nil // 限流，避免通知轰炸
+	}
+	if len(r.lastAt) >= 4096 {
+		// 容量用尽时淘汰最早的冷却记录，不能因此丢弃新通道的首次提醒。
+		var oldest model.EventKey
+		var first time.Time
+		for k, at := range r.lastAt {
+			if now.Sub(at) >= CooldownWindow() {
+				delete(r.lastAt, k)
+				continue
+			}
+			if first.IsZero() || at.Before(first) {
+				oldest, first = k, at
+			}
+		}
+		if len(r.lastAt) >= 4096 {
+			delete(r.lastAt, oldest)
+		}
 	}
 	r.lastAt[key] = now
 	r.mu.Unlock()

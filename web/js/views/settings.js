@@ -15,7 +15,7 @@
     var s = CH.store.state;
     var isAdmin = CH.auth.isAdmin();
     var stopped = CH.safety.stopped();
-    var night = CH.store.isNight();
+
     var caps = '';
 
     var safety =
@@ -52,9 +52,9 @@
 
     var limits =
       '<section class="card">' +
-        '<div class="card-head"><h2>对讲设置 · 当前浏览器</h2><span class="sub" id="talk-period">当前' + (night ? '夜间' : '日间') + '时段</span></div>' +
+        '<div class="card-head"><h2>对讲设置 · 当前浏览器</h2></div>' +
         '<div class="card-pad">' +
-          '<div style="display:none"><input id="set-max-day" type="number" value="' + s.settings.talkMaxDay + '"><input id="set-max-night" type="number" value="' + s.settings.talkMaxNight + '"></div>' +
+
           '<div class="field-inline">' +
             '<div class="field"><label for="set-timeout">超时秒数（0 不限）</label>' +
               '<input id="set-timeout" type="number" min="0" max="3600" value="' + s.settings.talkTimeoutSec + '"' + (isAdmin ? '' : ' disabled') + '></div>' +
@@ -140,12 +140,17 @@
   function saveLimits() {
     if (!CH.auth.requireAdmin('保存对讲设置')) return;
     var result=document.getElementById('limits-result'); result.textContent='';
-    var base=CH.store.state.settings;
-    var day=Number(document.getElementById('set-max-day').value), night=Number(document.getElementById('set-max-night').value), timeout=Number(document.getElementById('set-timeout').value);
-    if (!Number.isInteger(day)||!Number.isInteger(night)||!Number.isInteger(timeout)||timeout<0||timeout>3600) { result.textContent='设置值无效'; return; }
-    var patch={talkMaxDay:day,talkMaxNight:night,talkTimeoutSec:timeout,nightStart:base.nightStart,nightEnd:base.nightEnd};
-    try { CH.store.saveTalkLimits(patch); } catch (_) { CH.store.updateSettings(patch); }
-    result.textContent='已保存到当前浏览器';
+    var raw = document.getElementById('set-timeout').value.trim();
+    var timeout = Number(raw);
+    if (!raw || !Number.isInteger(timeout) || timeout < 0 || timeout > 3600) { result.textContent = '请填写 0 到 3600 的整数'; return; }
+    var patch = {talkTimeoutSec: timeout};
+    try {
+      CH.store.saveTalkLimits(patch);
+      result.textContent = '已保存到当前浏览器';
+    } catch (_) {
+      CH.store.updateSettings(patch);
+      result.textContent = '当前页面已生效，浏览器未允许保存';
+    }
   }
 
   async function savePath() {

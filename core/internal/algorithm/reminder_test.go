@@ -64,3 +64,18 @@ func TestReminderCooldown(t *testing.T) {
 		t.Fatalf("冷却期内应只产生一条提醒，实际 %d 条", len(sink.reminders))
 	}
 }
+
+func TestCooldownSeparatesChannelAndSource(t *testing.T) {
+	sink := &captureSink{}
+	r := NewEventRouter(sink)
+	for _, data := range []map[string]any{
+		{"source": "onvif", "channel": 0}, {"source": "onvif", "channel": 0}, {"source": "onvif", "channel": 1}, {"detector": "local-motion"},
+	} {
+		if err := r.Route(t.Context(), model.Event{DeviceID: "sample", Type: model.EventMotion, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sink.reminders) != 3 {
+		t.Fatal("independent notifications merged")
+	}
+}
