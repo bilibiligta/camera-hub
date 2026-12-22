@@ -43,28 +43,51 @@ type broadcastSession struct {
 type BroadcastHandle struct {
 	s        *Server
 	deviceID string
+	notify   <-chan sip.Response
+	ready    <-chan struct{}
 }
 
 // Ready closes when the device's INVITE session is up — audio pushed
 // into the source channel flows from that point.
 func (h *BroadcastHandle) Ready() <-chan struct{} {
-	h.s.mu.Lock()
-	bs := h.s.broadcasts[h.deviceID]
-	h.s.mu.Unlock()
-	if bs == nil {
-		ch := make(chan struct{})
-		return ch
+	return h.ready
+}
+
+// WaitNotify returns the final status of the outgoing MESSAGE, or zero
+// if no final response was matched. Only the numeric code leaves this layer.
+// The caller supplies the overall deadline shared with the audio INVITE.
+func (h *BroadcastHandle) WaitNotify(ctx context.Context) int {
+	ready := h.ready
+	var grace <-chan time.Time
+	for {
+		select {
+		case resp, ok := <-h.notify:
+			if !ok {
+				return 0
+			}
+			if !resp.IsProvisional() {
+				return int(resp.StatusCode())
+			}
+		case <-ready:
+			// UDP packets can arrive out of order. Don't stall devices that
+			// send a valid INVITE but no matchable MESSAGE response.
+			ready = nil
+			grace = time.After(250 * time.Millisecond)
+		case <-grace:
+			return 0
+		case <-ctx.Done():
+			return 0
+		}
 	}
-	return bs.ready
 }
 
 // Secured reports whether this broadcast session negotiated GB35114
 // media security (level B/C) with the device.
 func (h *BroadcastHandle) Secured() bool {
 	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
 	bs := h.s.broadcasts[h.deviceID]
-	h.s.mu.Unlock()
-	return bs != nil && bs.secured
+	return bs != nil && bs.ready == h.ready && bs.secured
 }
 
 // bcastSN numbers the Broadcast notification MESSAGEs.
@@ -74,25 +97,32 @@ var bcastSN atomic.Int64
 // sourceID (信令1) and arms the delivery: when the device INVITEs back
 // (§9.12.1 信令5), the server answers with its audio source address and
 // streams the frames popped from audio (one per 20 ms tick, ~160-byte
-// G.711 frames recommended) as RTP/PCMA. The announcement is
-// fire-and-forget; use the handle's Ready channel to observe session
-// establishment.
+// G.711 frames recommended) as RTP/PCMA. Use WaitNotify to check the
+// MESSAGE response and Ready to observe session establishment.
 func (s *Server) StartBroadcast(deviceID, sourceID string, audio <-chan []byte) (*BroadcastHandle, error) {
 	sn := int(bcastSN.Add(1))
 	body := fmt.Sprintf(`<?xml version="1.0" encoding="GB2312"?>`+"\r\n"+
 		`<Notify><CmdType>Broadcast</CmdType><SN>%d</SN><SourceID>%s</SourceID><TargetID>%s</TargetID></Notify>`+"\r\n",
 		sn, sourceID, deviceID)
-	if err := s.SendMessage(deviceID, []byte(body)); err != nil {
-		return nil, fmt.Errorf("gb28181: send Broadcast notify: %w", err)
-	}
+	// Arm first: a fast device may INVITE before Request returns.
 	s.mu.Lock()
-	s.broadcasts[deviceID] = &broadcastSession{
+	if s.broadcasts[deviceID] != nil {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("gb28181: broadcast already armed")
+	}
+	bs := &broadcastSession{
 		sourceID: sourceID,
 		audio:    audio,
 		ready:    make(chan struct{}),
 	}
+	s.broadcasts[deviceID] = bs
 	s.mu.Unlock()
-	return &BroadcastHandle{s: s, deviceID: deviceID}, nil
+	tx, err := s.sendMessage(deviceID, []byte(body))
+	if err != nil {
+		_ = s.StopBroadcast(deviceID)
+		return nil, fmt.Errorf("gb28181: send Broadcast notify: %w", err)
+	}
+	return &BroadcastHandle{s: s, deviceID: deviceID, notify: tx.Responses(), ready: bs.ready}, nil
 }
 
 // StopBroadcast tears the broadcast down: stops the audio sender and
@@ -135,7 +165,7 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	}
 	ip, port, ok := sdpAudioAddress([]byte(body))
 	if !ok {
-		slog.Warn("gb28181: broadcast INVITE SDP carries no usable audio address", "device", deviceID)
+		slog.Warn("gb28181: broadcast INVITE SDP carries no usable audio address")
 		s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
 		return true
 	}
@@ -151,7 +181,7 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	// answer; RTP leaves through it toward the device's offered address.
 	conn, err := net.ListenUDP("udp", nil)
 	if err != nil {
-		slog.Warn("gb28181: failed to bind broadcast audio UDP", "error", err)
+		slog.Warn("gb28181: failed to bind broadcast audio UDP")
 		s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
 		return true
 	}
@@ -167,10 +197,11 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	// streaming plaintext.
 	var bcCryptor platform.RTPCryptor
 	var bcSigner func(au []byte, ssrc, timestamp uint32) ([]byte, error)
+	var secured bool
 	if neg, ok := s.cfg.RegisterAuthenticator.(MediaSecurityNegotiator); ok && neg != nil {
 		answerValue, encrypt, sign, err := neg.NewMediaEncryptor(deviceID)
 		if err != nil {
-			slog.Warn("gb28181: broadcast media security failed — 488", "device", deviceID, "error", err)
+			slog.Warn("gb28181: broadcast media security failed — 488")
 			_ = conn.Close()
 			s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
 			return true
@@ -178,28 +209,43 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 		if answerValue != "" {
 			sdp += "a=security:" + answerValue + "\r\n"
 			bcCryptor, bcSigner = encrypt, sign
-			bs.secured = true
+			secured = true
 		}
 	}
 	resp := sip.NewResponseFromRequest("", req, sip.StatusCode(200), "OK", sdp)
 	ct := sip.ContentType("application/sdp")
 	resp.AppendHeader(&ct)
 	if _, err := srv.Respond(resp); err != nil {
-		slog.Warn("gb28181: failed to answer broadcast INVITE", "error", err)
+		slog.Warn("gb28181: failed to answer broadcast INVITE")
 		_ = conn.Close()
+		if bcCryptor != nil {
+			bcCryptor.Zero()
+		}
 		return true
 	}
 
 	dst := &net.UDPAddr{IP: net.ParseIP(ip), Port: int(port)}
-	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	// A final MESSAGE rejection or cancellation may have removed this
+	// session while the INVITE was being answered. Never revive it or
+	// start another sender on a duplicate INVITE.
+	if (s.broadcasts[deviceID] != bs && s.broadcasts[channelID] != bs) || bs.inviteReq != nil {
+		s.mu.Unlock()
+		_ = conn.Close()
+		if bcCryptor != nil {
+			bcCryptor.Zero()
+		}
+		return true
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	bs.inviteReq = req
 	bs.inviteResp = resp
 	bs.cancel = cancel
+	bs.secured = secured
 	s.mu.Unlock()
 	go runBroadcastSender(ctx, conn, dst, bs.audio, bcCryptor, bcSigner)
 	close(bs.ready)
-	slog.Info("gb28181: broadcast session up", "device", deviceID, "dest", dst.String())
+	slog.Info("gb28181: broadcast session up")
 	return true
 }
 
@@ -268,7 +314,7 @@ func runBroadcastSender(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr
 					continue
 				}
 				if _, err := conn.WriteToUDP(wire, dst); err != nil {
-					slog.Debug("gb28181: broadcast send loop ended", "error", err)
+					slog.Debug("gb28181: broadcast send loop ended")
 					_ = conn.Close()
 					return
 				}
@@ -309,7 +355,6 @@ func randUint32() uint32 {
 // handleBroadcastAck processes the device's 语音广播应答 MESSAGE
 // (A.2.6.11): informational for the armed session (the delivery hinges
 // on the INVITE that follows), logged for observability.
-func (s *Server) handleBroadcastAck(payload manscdp.BroadcastResponse, fromUser string) {
-	result := payload.Result
-	slog.Info("gb28181: broadcast acknowledgement", "device", payload.DeviceID, "result", result, "from", fromUser)
+func (s *Server) handleBroadcastAck(payload manscdp.BroadcastResponse) {
+	slog.Info("gb28181: broadcast acknowledgement", "accepted", payload.Result == manscdp.BroadcastResultOK)
 }

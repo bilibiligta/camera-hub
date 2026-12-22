@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"camera-hub/internal/control"
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"github.com/mickeyzzc/gb28181-go/device"
 	"github.com/mickeyzzc/gb28181-go/manscdp"
@@ -417,16 +418,158 @@ func TestBroadcastTalkLoopback(t *testing.T) {
 		t.Run(mode, func(t *testing.T) { broadcastLoopback(t, mode) })
 	}
 }
+
+func checkBroadcastDiagnostic(t *testing.T, code int, level string) {
+	t.Helper()
+	status := fmt.Sprintf("SIP %d", code)
+	found := false
+	for _, e := range diagnostics.Recent() {
+		if e.Area != "gb28181" || (!strings.Contains(e.Error, "广播") && !strings.Contains(e.Error, "MESSAGE")) {
+			continue
+		}
+		for _, private := range []string{testDevice, testChannel, "127.0.0.1", "<Notify", "private-marker", "Authorization"} {
+			if strings.Contains(e.Error, private) {
+				t.Error("broadcast diagnostic contains private data")
+			}
+		}
+		if strings.Contains(e.Error, "MESSAGE") && strings.Contains(e.Error, status) && e.Level == level {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("missing broadcast MESSAGE diagnostic for SIP %d", code)
+	}
+}
+
+// Leave the broadcast MESSAGE unanswered so each test controls the transaction.
+func (c *testCamera) broadcastMessage() device.SipMessage {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	for {
+		msg := c.next()
+		if msg.Method == "MESSAGE" && strings.Contains(msg.Body, "<CmdType>Broadcast</CmdType>") {
+			if !strings.EqualFold(msg.ContentType, "Application/MANSCDP+xml") || msg.ContentLength != len(msg.Body) ||
+				msg.CallID == "" || !strings.HasSuffix(msg.CSeq, " MESSAGE") {
+				c.t.Fatal("invalid broadcast MESSAGE headers")
+			}
+			cmd, data, err := manscdp.Decode([]byte(msg.Body))
+			notify, ok := data.(manscdp.Broadcast)
+			if err != nil || cmd != manscdp.CmdBroadcast || !ok || notify.SN <= 0 ||
+				notify.SourceID != c.svc.cfg.ServerID || notify.TargetID != testDevice {
+				c.t.Fatal("invalid broadcast notification")
+			}
+			return msg
+		}
+		if msg.Method == "MESSAGE" || msg.Method == "SUBSCRIBE" {
+			c.send(device.Build200OK(msg, "", ""))
+		}
+	}
+}
+
+func TestBroadcastMessageRejection(t *testing.T) {
+	for _, tc := range []struct {
+		transport string
+		code      int
+	}{{"udp4", 400}, {"tcp4", 503}} {
+		t.Run(strconv.Itoa(tc.code), func(t *testing.T) {
+			cam := loopback(t, tc.transport)
+			cam.register()
+			cam.catalog()
+			diagnostics.Clear()
+			ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+			ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			started := make(chan error, 1)
+			go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+			resp := device.Build200OK(cam.broadcastMessage(), "", "")
+			resp.StatusCode = 100
+			cam.send(resp)
+			resp.StatusCode = tc.code
+			resp.Body = "<Notify>private-marker</Notify>"
+			resp.Headers["X-Diagnostic"] = "private-marker"
+			cam.send(resp)
+			select {
+			case err := <-started:
+				if err == nil || !strings.Contains(err.Error(), "MESSAGE") ||
+					!strings.Contains(err.Error(), fmt.Sprintf("SIP %d", tc.code)) || strings.Contains(err.Error(), "private-marker") {
+					t.Error("missing or unsafe broadcast MESSAGE rejection")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("rejected MESSAGE still waiting for audio INVITE")
+			}
+			checkBroadcastDiagnostic(t, tc.code, "error")
+			cam.svc.talkMu.Lock()
+			defer cam.svc.talkMu.Unlock()
+			if len(cam.svc.pendingVoice)+len(cam.svc.broadcasts)+len(cam.svc.talks) != 0 {
+				t.Error("rejected broadcast left voice state")
+			}
+		})
+	}
+}
+
+func TestBroadcastInviteCanProceedWithoutMessageResponse(t *testing.T) {
+	cam := loopback(t, "udp4")
+	cam.register()
+	cam.catalog()
+	diagnostics.Clear()
+
+	audio := udpCameraSocket(t)
+	ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+	ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+	started := make(chan error, 1)
+	go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+	message := cam.broadcastMessage()
+
+	invite := cam.request("INVITE")
+	invite.RequestURI = "sip:" + cam.svc.cfg.ServerID + "@" + cam.conn.RemoteAddr().String()
+	invite.ContentType = "application/sdp"
+	invite.Body = fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 8\r\na=recvonly\r\n", audio.LocalAddr().(*net.UDPAddr).Port)
+	cam.send(invite)
+
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatal("audio invite should establish broadcast without MESSAGE response")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("audio invite was blocked by missing MESSAGE response")
+	}
+	found := false
+	for _, e := range diagnostics.Recent() {
+		if e.Area == "gb28181" && strings.Contains(e.Error, "MESSAGE 未收到最终 SIP 响应") && e.Level == "warn" {
+			found = true
+			if strings.Contains(e.Error, testDevice) || strings.Contains(e.Error, "127.0.0.1") {
+				t.Error("missing-response diagnostic contains private data")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing MESSAGE response was not diagnosed")
+	}
+
+	// Complete the underlying SIP transaction before the test shuts down.
+	cam.send(device.Build200OK(message, "", ""))
+	if err := cam.svc.Talk(ctx, testChannel, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func broadcastLoopback(t *testing.T, mode string) {
 	cam := loopback(t, "udp4")
 	cam.register()
 	cam.catalog()
+	diagnostics.Clear()
 	audio := udpCameraSocket(t)
 	ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
 	ctx = context.WithValue(ctx, model.TalkModeKey{}, mode)
 	started := make(chan error, 1)
 	go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
-	cam.wait("MESSAGE", "<CmdType>Broadcast</CmdType>")
+	resp := device.Build200OK(cam.broadcastMessage(), "", "")
+	resp.StatusCode = 100
+	cam.send(resp)
+	resp.StatusCode = 200
+	cam.send(resp)
 	invite := cam.request("INVITE")
 	invite.RequestURI = "sip:" + cam.svc.cfg.ServerID + "@" + cam.conn.RemoteAddr().String()
 	invite.ContentType = "application/sdp"
@@ -435,6 +578,7 @@ func broadcastLoopback(t *testing.T, mode string) {
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
+	checkBroadcastDiagnostic(t, 200, "info")
 	voice := bytes.Repeat([]byte{0xd5}, 320)
 	if err := cam.svc.WriteTalkAudio(ctx, testChannel, voice); err != nil {
 		t.Fatal(err)
@@ -474,7 +618,7 @@ func TestBroadcastInviteCanBeInterrupted(t *testing.T) {
 			ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
 			result := make(chan error, 1)
 			go func() { result <- cam.svc.Talk(ctx, testChannel, true) }()
-			cam.wait("MESSAGE", "<CmdType>Broadcast</CmdType>")
+			cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
 			stopped := make(chan error, 1)
 			go func() {
 				switch action {

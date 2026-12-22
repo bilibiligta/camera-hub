@@ -43,6 +43,25 @@
   function segmentHTML(){return files.length?files.map(function(f,i){return '<div class="event-item"><span class="event-icon">'+(i+1)+'</span><div class="event-main"><strong>'+u.esc(f.name)+'</strong><div class="event-desc">'+u.fmtSize(f.size/1048576)+'</div></div><button type="button" class="button button-sm" data-remove-segment="'+i+'" aria-label="移除 '+u.esc(f.name)+'">移除</button></div>';}).join(''):'<div class="muted">尚未选择音频</div>';}
   function chunks(bytes){var list=[];for(var i=0;i<bytes.length;i+=1600){var end=Math.min(bytes.length,i+1600),part=bytes.slice(i,end);if(part.length%160){var pad=new Uint8Array(Math.ceil(part.length/160)*160);pad.fill(0xd5);pad.set(part);part=pad;}list.push(part);}return list;}
   function sleep(ms){return new Promise(function(resolve){setTimeout(resolve,ms);});}
+  async function pacedSend(segments,send,signal,clock,wait){
+    clock=clock||function(){return global.performance?.now()??Date.now();};
+    wait=wait||sleep;
+    var deadline=clock();
+    for(var packets of segments)for(var packet of packets){
+      for(var offset=0;offset<packet.length;offset+=160){
+        if(signal.aborted)return;
+        var delay=deadline-clock();
+        if(delay>0)await wait(delay);
+        if(signal.aborted)return;
+        // HTTP time consumes part of the frame interval. A slow request does not add another 20 ms wait.
+        var started=clock();
+        await send(packet.slice(offset,offset+160));
+        deadline=started+20;
+        delay=deadline-clock();
+        if(delay>0&&!signal.aborted)await wait(delay);
+      }
+    }
+  }
   async function sendDevice(id,segments,signal,progress){
     if(signal.aborted)return;
     var device=CH.store.state.devices.find(function(d){return d.ID===id;});
@@ -59,17 +78,10 @@
     }
     if(!result.ok)throw new Error(result.error||'无法建立音频通道');
     try{
-      for(var i=0;i<segments.length;i++){
-        for(var packet of segments[i]){
-          for(var offset=0;offset<packet.length;offset+=160){
-            if(signal.aborted)return;
-            await CH.api.sendAudio(id,packet.slice(offset,offset+160),signal);
-            progress();
-            // PCMA 每 160 字节对应 20ms。按实时节奏发送，避免设备缓冲区被突发数据冲垮而丢字。
-            await sleep(20);
-          }
-        }
-      }
+      await pacedSend(segments,async function(frame){
+        await CH.api.sendAudio(id,frame,signal);
+        progress();
+      },signal);
     }finally{
       var stopped=await CH.api.talk(id,'stop');
       if(!stopped.ok)throw new Error('未确认通道关闭');
@@ -189,7 +201,7 @@
     }catch(err){status.textContent='无法访问麦克风：'+(err.message||'权限被拒绝');recorder=null;}
   }
   function unmount(){cancel();if(speechRequest){speechRequest.abort();speechRequest=null;}if(recorder?.state==='recording')recorder.stop();}
-  CH.Broadcast={encode:encode,chunks:chunks};
+  CH.Broadcast={encode:encode,chunks:chunks,pacedSend:pacedSend};
   CH.router.register('broadcast',{title:'广播中心',render:render,mount:mount,unmount:unmount});
 })(window);
 

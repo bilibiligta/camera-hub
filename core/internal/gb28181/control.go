@@ -122,14 +122,14 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 	single := len(channels) == 1 && channels[0].ID == id
 	if mode == model.TalkBroadcast || (mode == model.TalkAuto && single) {
 		if !single {
-			diagnostics.Record("gb28181", "error", "设备 "+deviceID+" 有多个通道，无法使用语音广播")
+			diagnostics.Record("gb28181", "error", "设备有多个通道，无法使用语音广播")
 			return errors.New("设备级语音广播仅适用于单通道设备，请核对目录")
 		}
-		diagnostics.Record("gb28181", "info", "通道 "+id+" 尝试 SIP 语音广播")
+		diagnostics.Record("gb28181", "info", "尝试 SIP 语音广播")
 		frames := make(chan []byte, 16)
 		h, err := s.server.StartBroadcast(deviceID, s.cfg.ServerID, frames)
 		if err != nil {
-			diagnostics.Record("gb28181", "error", "通道 "+id+" 发送语音广播通知失败: "+err.Error())
+			diagnostics.Record("gb28181", "error", "语音广播 MESSAGE 发送失败")
 			return errors.New("国标语音广播通知发送失败，请检查设备注册状态")
 		}
 		// 保留本通道的占用标记，等待回邀期间放开全局锁，使其他通道能发送音频或停止。
@@ -141,16 +141,29 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 		service := s.ctx
 		s.mu.RUnlock()
 		ready := false
+		var status int
 		if service != nil {
 			func() {
 				s.talkMu.Unlock()
 				defer s.talkMu.Lock()
+				// MESSAGE 终态和音频回邀共用原有的 8 秒预算。
+				deadline, stop := context.WithTimeout(wait, 8*time.Second)
+				defer stop()
+				unregister := context.AfterFunc(service, stop)
+				defer unregister()
+				status = h.WaitNotify(deadline)
+				if status >= 300 {
+					return
+				}
+				if status != 0 {
+					diagnostics.Record("gb28181", "info", fmt.Sprintf("语音广播 MESSAGE 收到 SIP %d", status))
+				} else if deadline.Err() == nil {
+					diagnostics.Record("gb28181", "warn", "语音广播 MESSAGE 未收到最终 SIP 响应")
+				}
 				select {
 				case <-h.Ready():
 					ready = true
-				case <-wait.Done():
-				case <-service.Done():
-				case <-time.After(8 * time.Second):
+				case <-deadline.Done():
 				}
 			}()
 		}
@@ -160,13 +173,22 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 		}
 		_ = s.server.StopBroadcast(deviceID)
 		if wait.Err() != nil {
-			diagnostics.Record("gb28181", "info", "通道 "+id+" 语音广播被取消")
+			diagnostics.Record("gb28181", "info", "语音广播被取消")
 			return wait.Err()
 		}
 		if service == nil || service.Err() != nil {
 			return model.ErrDisabled
 		}
-		diagnostics.Record("gb28181", "error", "通道 "+id+" 未收到语音广播音频邀请")
+		if status >= 300 {
+			reason := fmt.Sprintf("语音广播 MESSAGE 被设备拒绝（SIP %d）", status)
+			diagnostics.Record("gb28181", "error", reason)
+			return errors.New("国标" + reason)
+		}
+		if status == 0 {
+			diagnostics.Record("gb28181", "error", "语音广播 MESSAGE 未匹配到最终响应，也未收到音频 INVITE")
+		} else {
+			diagnostics.Record("gb28181", "error", "语音广播未收到音频 INVITE")
+		}
 		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
 	}
 	diagnostics.Record("gb28181", "info", "通道 "+id+" 尝试 SIP 点对点音频会话")
@@ -246,10 +268,10 @@ func (s *Service) endVoice(id string) error {
 	if s.broadcasts[id] != nil {
 		delete(s.broadcasts, id)
 		if err := s.server.StopBroadcast(deviceID); err != nil {
-			diagnostics.Record("gb28181", "error", "通道 "+id+" 停止语音广播失败: "+err.Error())
+			diagnostics.Record("gb28181", "error", "停止语音广播失败")
 			return err
 		}
-		diagnostics.Record("gb28181", "info", "通道 "+id+" 语音广播已结束")
+		diagnostics.Record("gb28181", "info", "语音广播已结束")
 		return nil
 	}
 	if err := s.server.StopTalk(id); err != nil {

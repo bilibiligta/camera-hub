@@ -69,3 +69,11 @@ test('offline speech adds a clip without sending to a camera',async()=>{
  await elements['broadcast-speech'].click();
  assert.equal(requests.length,1);
 });
+test('frame deadlines include HTTP latency and allow the final frame to drain',async()=>{
+ let now=0;const starts=[];
+ await CH.Broadcast.pacedSend([[new Uint8Array(640)]],async frame=>{
+  assert.equal(frame.length,160);starts.push(now);now+=7;
+ },{aborted:false},()=>now,async ms=>{now+=ms});
+ assert.deepEqual(starts,[0,20,40,60]);
+ assert.equal(now,80);
+});

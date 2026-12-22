@@ -350,7 +350,10 @@ func DiscoverAt(ctx context.Context, target string, timeout time.Duration) ([]st
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	_ = connection.SetDeadline(time.Now().Add(timeout))
+	deadline := time.Now().Add(timeout)
+	_ = connection.SetDeadline(deadline)
+	lookupCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	messageID, err := discoveryMessageID()
 	if err != nil {
 		return nil, fmt.Errorf("生成 ONVIF 发现消息编号失败")
@@ -378,15 +381,22 @@ func DiscoverAt(ctx context.Context, target string, timeout time.Duration) ([]st
 		return nil, fmt.Errorf("发送 ONVIF 探测失败: %w", err)
 	}
 	seen := make(map[string]bool)
+	resolved := make(map[string][]net.IP)
 	buffer := make([]byte, 65535)
-	for {
+	for len(seen) < 128 {
 		count, peer, err := connection.ReadFromUDP(buffer)
 		if err != nil {
 			break
 		}
 		for _, address := range parseXAddrs(buffer[:count]) {
+			if len(seen) >= 128 {
+				break
+			}
+			if seen[address] || len(address) >= 512 {
+				continue
+			}
 			u, err := url.Parse(address)
-			if err == nil && net.ParseIP(u.Hostname()).Equal(peer.IP) && u.RawQuery == "" && u.Fragment == "" && len(seen) < 128 && len(address) < 512 {
+			if err == nil && u.RawQuery == "" && u.Fragment == "" && discoveryHostMatches(lookupCtx, u.Hostname(), peer.IP, resolved) {
 				seen[address] = true
 			}
 		}
@@ -396,6 +406,31 @@ func DiscoverAt(ctx context.Context, target string, timeout time.Duration) ([]st
 		out = append(out, address)
 	}
 	return out, nil
+}
+
+// 部分设备仅通告主机名。只在本次探测期间缓存解析结果，每次都与实际 UDP 对端核对。
+func discoveryHostMatches(ctx context.Context, host string, peer net.IP, resolved map[string][]net.IP) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.Equal(peer)
+	}
+	host = strings.ToLower(host)
+	ips, ok := resolved[host]
+	if !ok {
+		if len(resolved) >= 128 || ctx.Err() != nil {
+			return false
+		}
+		// 限制单个失败查询的等待时间，给其他设备保留探测时间。
+		lookup, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		ips, _ = net.DefaultResolver.LookupIP(lookup, "ip4", host)
+		resolved[host] = ips
+	}
+	for _, ip := range ips {
+		if ip.Equal(peer) {
+			return true
+		}
+	}
+	return false
 }
 
 // discoveryMessageID 为每次 WS-Discovery 探测生成唯一的 MessageID。

@@ -543,27 +543,34 @@ func (s *Server) enroller() CameraEnroller {
 // deviceID. It implements platform.MessageSender so the PTZ controller can push
 // DeviceControl commands to a registered device.
 func (s *Server) SendMessage(deviceID string, body []byte) error {
+	_, err := s.sendMessage(deviceID, body)
+	return err
+}
+
+// sendMessage also returns the transaction for callers that need a final
+// response. Ordinary control/query messages remain fire-and-forget.
+func (s *Server) sendMessage(deviceID string, body []byte) (sip.ClientTransaction, error) {
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
 	if srv == nil {
-		return fmt.Errorf("gb28181: SIP server not started")
+		return nil, fmt.Errorf("gb28181: SIP server not started")
 	}
 
 	dev, ok := s.deviceMgr.Device(deviceID)
 	if !ok {
-		return fmt.Errorf("gb28181: device %q not registered", deviceID)
+		return nil, fmt.Errorf("gb28181: device %q not registered", deviceID)
 	}
 	dev.Mu.RLock()
 	netAddr := dev.NetAddr
 	dev.Mu.RUnlock()
 	devHost, devPortStr, err := net.SplitHostPort(netAddr)
 	if err != nil {
-		return fmt.Errorf("gb28181: invalid device address %q: %w", netAddr, err)
+		return nil, fmt.Errorf("gb28181: invalid device address %q: %w", netAddr, err)
 	}
 	devPort, err := strconv.Atoi(devPortStr)
 	if err != nil {
-		return fmt.Errorf("gb28181: invalid device port %q: %w", devPortStr, err)
+		return nil, fmt.Errorf("gb28181: invalid device port %q: %w", devPortStr, err)
 	}
 	portVal := sip.Port(devPort)
 
@@ -593,14 +600,15 @@ func (s *Server) SendMessage(deviceID string, body []byte) error {
 
 	req, err := s.buildRequest(sip.MESSAGE, serverHost, from, to, recipient, "", "Application/MANSCDP+xml", string(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.decorateOutgoing(deviceID, req)
 
-	if _, err := srv.Request(req); err != nil {
-		return fmt.Errorf("gb28181: send MESSAGE to %s: %w", deviceID, err)
+	tx, err := srv.Request(req)
+	if err != nil {
+		return nil, fmt.Errorf("gb28181: send MESSAGE to %s: %w", deviceID, err)
 	}
-	return nil
+	return tx, nil
 }
 
 // buildRequest assembles a request with the headers GB28181 devices expect:
@@ -1574,7 +1582,7 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 		// #84): informational — the delivery hinges on the INVITE that
 		// follows. The Notify form never arrives platform-side.
 		if ack, ok := payload.(manscdp.BroadcastResponse); ok {
-			s.handleBroadcastAck(ack, fromUser)
+			s.handleBroadcastAck(ack)
 			s.respond(req, tx, statusOK, "OK", nil)
 			return
 		}
