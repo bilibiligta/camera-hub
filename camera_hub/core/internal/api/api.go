@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -277,6 +278,35 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, index)
+			return
+		case "archive-play":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+				return
+			}
+			if err := requireAdmin(r); err != nil {
+				handleError(w, err)
+				return
+			}
+			reader, ok := s.hub.lookup(id).(protocol.ArchiveReplayReader)
+			if !ok {
+				handleError(w, model.ErrUnsupported)
+				return
+			}
+			index, err := strconv.Atoi(r.URL.Query().Get("index"))
+			if err != nil {
+				handleError(w, model.ErrUnsupported)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			url, err := reader.ReplayArchive(ctx, index)
+			if err != nil {
+				handleError(w, err)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, map[string]string{"url": url})
 			return
 		case "stream":
 			if r.Method != http.MethodGet {
