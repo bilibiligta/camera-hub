@@ -1,3 +1,8 @@
+# 1.7.13
+
+- ONVIF 厂商路径模板扩展至 Amcrest、Reolink、Axis、Foscam 和 Annke，并增加回归覆盖。
+- 补充 Home Assistant 婴儿哭声辅助传感器的状态、来源和人工复核测试。
+
 # 1.7.12
 
 - Home Assistant 集成新增疑似婴儿哭声辅助传感器，保留来源和人工复核提示。
