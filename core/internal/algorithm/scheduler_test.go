@@ -44,8 +44,22 @@ func (s *fakeSource) setEnabled(enabled bool) { s.mu.Lock(); s.device.Enabled = 
 func (s *fakeSource) Events(ctx context.Context) (<-chan model.Event, error) {
 	s.mu.Lock()
 	s.subscriptions = append(s.subscriptions, ctx)
+	events := s.events
 	s.mu.Unlock()
-	return s.events, nil
+	return events, nil
+}
+
+func (s *fakeSource) sendEvent(event model.Event) {
+	s.mu.Lock()
+	ch := s.events
+	s.mu.Unlock()
+	ch <- event
+}
+func (s *fakeSource) closeEvents() { s.mu.Lock(); ch := s.events; s.mu.Unlock(); close(ch) }
+func (s *fakeSource) replaceEvents() {
+	s.mu.Lock()
+	s.events = make(chan model.Event, 1)
+	s.mu.Unlock()
 }
 
 func (s *fakeSource) RelayURL(id string) (string, error) {
@@ -125,9 +139,9 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		if r.Scheduled() != 2 || one.subscriptionCount() != 1 || two.subscriptionCount() != 1 {
 			t.Fatal("duplicate or missing device subscription")
 		}
-		one.events <- model.Event{DeviceID: "b", Type: model.EventMotion}
-		one.events <- model.Event{Type: "unknown"}
-		one.events <- model.Event{Type: model.EventHuman, Data: map[string]any{"uri": "opaque", "audio": []byte{1, 2}}}
+		one.sendEvent(model.Event{DeviceID: "b", Type: model.EventMotion})
+		one.sendEvent(model.Event{Type: "unknown"})
+		one.sendEvent(model.Event{Type: model.EventHuman, Data: map[string]any{"uri": "opaque", "audio": []byte{1, 2}}})
 		synctest.Wait()
 		if len(out) != 1 {
 			t.Fatal("accepted spoofed identity or unknown event")
@@ -135,7 +149,7 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		if e := <-out; e.DeviceID != "a" || e.Type != model.EventHuman || e.Timestamp.IsZero() || len(e.Data) != 1 || e.Data["source"] != "onvif" {
 			t.Fatal("untrusted metadata escaped normalization")
 		}
-		two.events <- model.Event{Type: model.EventMotion, Data: map[string]any{"channel": 3, "source": "untrusted", "frame": []byte{1}}}
+		two.sendEvent(model.Event{Type: model.EventMotion, Data: map[string]any{"channel": 3, "source": "untrusted", "frame": []byte{1}}})
 		synctest.Wait()
 		if len(out) != 1 {
 			t.Fatal("missing XM event")
@@ -149,8 +163,8 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		if one.subscription(0).Err() == nil || replacement.subscriptionCount() != 1 || two.subscription(0).Err() != nil {
 			t.Fatal("replacement must affect only the changed device")
 		}
-		one.events <- model.Event{Type: model.EventMotion}
-		replacement.events <- model.Event{Type: model.EventSound}
+		one.sendEvent(model.Event{Type: model.EventMotion})
+		replacement.sendEvent(model.Event{Type: model.EventSound})
 		synctest.Wait()
 		if len(out) != 1 || (<-out).Type != model.EventSound {
 			t.Fatal("retired source still emitting")
@@ -177,18 +191,18 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 			synctest.Wait()
 		}
 		syncJobs()
-		close(s.events)
+		s.closeEvents()
 		synctest.Wait()
 		if s.subscription(0).Err() == nil {
 			t.Fatal("previous attempt not released")
 		}
-		s.events = make(chan model.Event, 1)
+		s.replaceEvents()
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		if s.subscriptionCount() != 2 {
 			t.Fatal("closed event source did not reconnect")
 		}
-		s.events <- model.Event{Type: model.EventHuman}
+		s.sendEvent(model.Event{Type: model.EventHuman})
 		synctest.Wait() // 接收端不读，转发必须还能停止。
 		if err := r.safety.SetAutomation(admin, false); err != nil {
 			t.Fatal(err)
@@ -306,14 +320,14 @@ func TestRegisteredONVIFDetectorLifecycle(t *testing.T) {
 		if one.subscriptionCount() != 1 || two.subscriptionCount() != 1 || r.Scheduled() != 2 {
 			t.Fatal("per-device plugin filtering failed")
 		}
-		one.events <- model.Event{Type: model.EventMotion}
+		one.sendEvent(model.Event{Type: model.EventMotion})
 		synctest.Wait()
 		if len(out) != 1 || (<-out).DeviceID != "one" {
 			t.Fatal("plugin event not routed")
 		}
-		close(one.events)
+		one.closeEvents()
 		synctest.Wait()
-		one.events = make(chan model.Event, 1)
+		one.replaceEvents()
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		if one.subscriptionCount() != 2 || two.subscriptionCount() != 1 {
