@@ -38,3 +38,34 @@ func TestDeviceArchive(t *testing.T) {
 		t.Fatal("device token escaped")
 	}
 }
+
+func TestReplayArchiveRegistersRelayWithoutExposingToken(t *testing.T) {
+	var registered string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body := string(b)
+		switch {
+		case strings.Contains(body, "GetServices"):
+			respondONVIF(w, `<GetServicesResponse><Service><Namespace>`+recordingNS+`</Namespace><XAddr>/rec</XAddr></Service><Service><Namespace>`+replayNS+`</Namespace><XAddr>/replay</XAddr></Service></GetServicesResponse>`)
+		case r.URL.Path == "/rec":
+			respondONVIF(w, `<GetRecordingsResponse><RecordingItem><RecordingToken>secret&amp;token</RecordingToken></RecordingItem></GetRecordingsResponse>`)
+		case r.URL.Path == "/replay":
+			if !strings.Contains(body, "secret&amp;token") {
+				t.Error("recording token was not escaped")
+			}
+			respondONVIF(w, `<GetReplayUriResponse><MediaUri><Uri>rtsp://127.0.0.1:8554/replay-stream</Uri></MediaUri></GetReplayUriResponse>`)
+		case r.URL.Path == "/api/streams":
+			registered = r.URL.Query().Get("src")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFEndpoint: server.URL}, server.Client(), &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client()})
+	got, err := a.ReplayArchive(t.Context(), 1)
+	if err != nil || !strings.Contains(got, "/webrtc/cam-archive-1") || strings.Contains(got, "secret") || !strings.Contains(registered, "replay-stream") {
+		t.Fatalf("relay replay failed: %q %v registered=%q", got, err, registered)
+	}
+}
