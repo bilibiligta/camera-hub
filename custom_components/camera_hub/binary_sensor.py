@@ -13,6 +13,14 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .sensor import _events, _latest, _summary
 
+_NATIVE_ALERTS = {
+    "motion": ("移动侦测", "mdi:motion-sensor"),
+    "human": ("人形侦测", "mdi:account-alert"),
+    "sound": ("声音侦测", "mdi:volume-high"),
+    "area_intrusion": ("区域入侵", "mdi:shield-alert"),
+    "line_cross": ("越线侦测", "mdi:vector-line"),
+}
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -20,7 +28,62 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([CameraHubBabyCryBinarySensor(runtime.coordinator)])
+    coordinator = runtime.coordinator
+    async_add_entities([CameraHubBabyCryBinarySensor(coordinator)])
+    added: set[tuple[str, str]] = set()
+
+    def sync_entities() -> None:
+        entities = []
+        for device in (coordinator.data or {}).get("devices", []):
+            device_id = str(device.get("id") or "")
+            for kind in _NATIVE_ALERTS:
+                key = (device_id, kind)
+                if device_id and key not in added:
+                    added.add(key)
+                    entities.append(CameraHubDeviceAlertBinarySensor(coordinator, entry.entry_id, device_id, kind))
+        if entities:
+            async_add_entities(entities)
+
+    sync_entities()
+    entry.async_on_unload(coordinator.async_add_listener(sync_entities))
+
+
+class CameraHubDeviceAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
+    """Expose normalized native/device alerts as per-camera binary sensors."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator, entry_id: str, device_id: str, kind: str) -> None:
+        super().__init__(coordinator)
+        self._device_id, self._kind = device_id, kind
+        label, icon = _NATIVE_ALERTS[kind]
+        self._attr_name, self._attr_icon = label, icon
+        self._attr_unique_id = f"{DOMAIN}_{entry_id}_{kind}_{device_id}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device_id)})
+
+    @property
+    def available(self) -> bool:
+        data = self.coordinator.data or {}
+        return super().available and data.get("events_available", True) and any(
+            str(d.get("id")) == self._device_id for d in data.get("devices", [])
+        )
+
+    def _matching(self) -> list[dict[str, Any]]:
+        return [e for e in _events(self.coordinator)
+                if str(e.get("device_id")) == self._device_id
+                and str(e.get("type") or e.get("event_type")) == self._kind]
+
+    @property
+    def is_on(self) -> bool:
+        return bool(_latest(self._matching()))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        events = self._matching()
+        latest = _latest(events)
+        return {"camera_hub_kind": "native_alert", "alert_type": self._kind,
+                "device_id": self._device_id, "event_count": len(events),
+                "last_event": _summary(latest) if latest else {}}
 
 
 class CameraHubBabyCryBinarySensor(CoordinatorEntity, BinarySensorEntity):
