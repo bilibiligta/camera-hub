@@ -57,3 +57,7 @@
 3. 升级并确认原账号能登录、设备和计划仍在，检查实时画面及录像路径后再开启需要的运行开关。需要回滚时，先停录并停止加载项，再恢复匹配版本及其备份。
 
 更多检查见[故障排查](https://github.com/bilibiligta/camera-hub/blob/main/docs/TROUBLESHOOTING.md)。模拟测试未覆盖全部真机、账号权限及固件组合。
+
+## Home Assistant 仪表板
+
+加载项与自定义集成独立安装。在对应 GitHub Release 下载 camera-hub-ha.zip，解压后将 custom_components/camera_hub 放入 HA 配置目录的 custom_components 下，重启 HA 并添加 Camera Hub 集成。只在集成配置页填入授权令牌。仪表板资源添加 /camera_hub/camera-hub-card.js，类型选 JavaScript 模块。添加卡片时搜索 Camera Hub 并选择摄像头。

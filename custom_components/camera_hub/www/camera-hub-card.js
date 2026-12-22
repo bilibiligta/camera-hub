@@ -52,6 +52,10 @@ class CameraHubCard extends HTMLElement {
     return 6;
   }
 
+  static getConfigElement() {
+    return document.createElement('camera-hub-card-editor');
+  }
+
   static getStubConfig() {
     return { device_id: 'cam-01', name: '摄像头', features: CH_DEFAULT_FEATURES.slice() };
   }
@@ -179,6 +183,7 @@ class CameraHubCard extends HTMLElement {
     this._replay?.dispose();
     this._replayMedia?.WebRTCPlayer.dispose();
     this._media?.WebRTCPlayer.dispose();
+    this._livePlayer = null;
     this._media = null;
     window.removeEventListener('blur', this._releaseHold);
     document.removeEventListener('visibilitychange', this._releaseHold);
@@ -209,7 +214,10 @@ class CameraHubCard extends HTMLElement {
     document.addEventListener('visibilitychange', this._releaseHold);
     if (!this._features.includes('live')) return;
     const container = this._content.querySelector('[data-role="player"]');
-    const player = this._media.WebRTCPlayer.attach({container, deviceId:device});
+    const protocol = this._findCameraEntity()?.attributes?.protocol;
+    const player = this._livePlayer = this._media.WebRTCPlayer.attach({
+      container, deviceId:device, autoRecover:['xiaomi','gb28181'].includes(protocol)
+    });
     const button = this._content.querySelector('[data-action="sound"]');
     button.onclick = () => {
       this._sound = !this._sound;
@@ -229,16 +237,23 @@ class CameraHubCard extends HTMLElement {
       this._setText('[data-role="media-error"]', message);
     };
     this._setText('[data-role="media-error"]', '');
-    const handle = this._media.Talk.open(this._config.device_id, 50, fail);
+    this._livePlayer?.cancelTalkCheck?.();
+    const handle = this._media.Talk.open(this._config.device_id, this._config.talk_volume ?? 50, fail);
     this._talking = handle;
     btn.classList.add('active');
-    this._talkTimer = setTimeout(() => this._stopTalk(), 30000);
+    const timeout = Number(this._config.talk_timeout ?? 0);
+    if (Number.isInteger(timeout) && timeout > 0 && timeout <= 3600) {
+      this._talkTimer = setTimeout(() => this._stopTalk(), timeout * 1000);
+    }
     handle.start().catch(err => fail(err.message));
   }
 
   _stopTalk() {
     clearTimeout(this._talkTimer);
-    if (this._talking) this._talking.close();
+    if (this._talking) {
+      this._talking.close();
+      this._livePlayer?.checkAfterTalk?.();
+    }
     this._talking = false;
     this._content?.querySelector('[data-action="talk"]')?.classList.remove('active');
   }
@@ -337,7 +352,8 @@ class CameraHubCard extends HTMLElement {
     for (const id of Object.keys(states)) {
       if (id.indexOf('sensor.') !== 0) continue;
       const state = states[id];
-      if (state.attributes && state.attributes.camera_hub_kind === kind) return state;
+      if (state.attributes?.camera_hub_kind === kind &&
+          String(state.attributes.device_id) === String(this._config.device_id)) return state;
     }
     return null;
   }
@@ -359,15 +375,82 @@ class CameraHubCard extends HTMLElement {
 
     this._connectMedia();
 
-    const last = this._findHubSensor('last_event');
-    const lastAttrs = last ? (last.attributes || {}) : {};
+    const last = this._findHubSensor('device_last_event');
+    const lastAttrs = last && last.state !== 'unavailable' ? (last.attributes || {}) : {};
     const detail = lastAttrs.last_event || {};
     const alive = last && last.state && last.state !== 'unknown' && last.state !== 'unavailable';
     this._setText('[data-role="algo-type"]', alive ? last.state : (detail.type || '—'));
     this._setText('[data-role="algo-time"]', detail.timestamp || '');
     const count = Number(lastAttrs.event_count || 0);
-    this._setText('[data-role="alarm-count"]', count > 0 ? (count + ' 条待关注事件') : '');
+    this._setText('[data-role="alarm-count"]', count > 0 ? (count + ' 条近期事件') : '');
   }
+}
+
+class CameraHubCardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = {...config};
+    this._render();
+  }
+  set hass(value) {
+    this._hass = value;
+    const devices = Object.entries(value.states || {}).filter(([id, state]) =>
+      id.startsWith('camera.') && state.attributes?.device_id && state.attributes?.protocol &&
+      Array.isArray(state.attributes.capabilities)).map(([, state]) =>
+        [String(state.attributes.device_id), state.attributes.friendly_name || state.attributes.device_id]);
+    const key = JSON.stringify(devices);
+    if (key === this._key) return;
+    this._key = key;
+    this._devices = devices;
+    this._render();
+  }
+  _change(key, value) {
+    this._config = {...this._config, [key]:value};
+    this.dispatchEvent(new CustomEvent('config-changed', {detail:{config:this._config}, bubbles:true, composed:true}));
+  }
+  _render() {
+    if (!this._config) return;
+    const cfg = this._config;
+    this.replaceChildren();
+    const field = (label, control) => {
+      const row = document.createElement('label');
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0';
+      row.append(label, control);
+      this.append(row);
+    };
+    const devices = this._devices || [];
+    const selector = document.createElement('select');
+    selector.append(new Option('选择已接入的摄像头',''));
+    for (const [id,name] of devices) selector.append(new Option(name,id));
+    if (cfg.device_id && !devices.some(([id]) => id === cfg.device_id)) selector.append(new Option(cfg.device_id,cfg.device_id));
+    selector.value = cfg.device_id || '';
+    selector.onchange = () => { if (selector.value) this._change('device_id',selector.value); };
+    field('摄像头',selector);
+    for (const [key,label,def,max] of [['name','显示名称',''],['talk_volume','对讲音量 (%)',50,100],['talk_timeout','对讲秒数 (0 不限)',0,3600]]) {
+      const input = document.createElement('input');
+      input.type = max ? 'number' : 'text';
+      if (max) { input.min = 0; input.max = max; input.required = true; }
+      input.value = cfg[key] ?? def;
+      input.onchange = () => { if (input.reportValidity()) this._change(key,max ? Number(input.value) : input.value); };
+      field(label,input);
+    }
+    const labels = ['实时画面','云台','语音对讲','录像','算法','告警'];
+    CH_DEFAULT_FEATURES.forEach((feature,i) => {
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = (cfg.features || CH_DEFAULT_FEATURES).includes(feature);
+      box.onchange = () => {
+        const current = new Set(this._config.features || CH_DEFAULT_FEATURES);
+        if (box.checked) current.add(feature); else current.delete(feature);
+        this._change('features',Array.from(current));
+      };
+      field(labels[i],box);
+    });
+  }
+}
+if (!customElements.get('camera-hub-card-editor')) customElements.define('camera-hub-card-editor',CameraHubCardEditor);
+window.customCards = window.customCards || [];
+if (!window.customCards.some(card => card.type === 'camera-hub-card')) {
+  window.customCards.push({type:'camera-hub-card',name:'Camera Hub',description:'选择摄像头和需要的控制项',preview:false});
 }
 
 if (!customElements.get('camera-hub-card')) {
@@ -465,7 +548,10 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     var token = CH.api.getToken && CH.api.getToken();
     var signalController = null;
     var retryTimer = null;
-    var retried = false;
+    var retries = 0;
+    var stableSince = null;
+    var deferredRetry = false;
+    var ratio = 0;
     var everPlayed = false;
     var playBlocked = false;
     var negotiated = false;
@@ -497,20 +583,26 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
     }
 
-    // 每次挂载最多自动重建一次，首次成功播放后只允许手动重连。
-    // 短暂等待期间保留可恢复的媒体连接，迟到的首帧可取消重试。
-    function retryOnce() {
-      if (retried || everPlayed || playBlocked || document.hidden || !stillSelected()) return false;
+    // 小米会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
+    function scheduleRetry() {
+      if (playBlocked || !stillSelected()) return false;
+      if (opts.autoRecover ? retries >= 5 : retries || everPlayed) return false;
       if (retryTimer !== null) return true;
+      stableSince = null;
+      if (document.hidden) return deferredRetry = !!opts.autoRecover;
       retryTimer = setTimeout(function () {
         retryTimer = null;
-        if (disposed || everPlayed || playBlocked) return;
+        if (disposed || playBlocked) return;
         if (!stillSelected()) { dispose(); return; }
-        if (document.hidden) { setStatus('error', '连接失败，请重新连接'); return; }
-        retried = true;
+        if (document.hidden) {
+          deferredRetry = !!opts.autoRecover;
+          if (!deferredRetry) setStatus('error', '连接失败，请重新连接');
+          return;
+        }
+        retries++;
         closePeer();
         connect();
-      }, 1500);
+      }, 1500 * Math.pow(2, retries));
       return true;
     }
 
@@ -529,10 +621,22 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       frameCallback = null;
     }
 
+    // 对讲结束后仅缩短一次卡帧检测窗口。收到新帧即取消，复用原有退避与鉴权判断。
+    var talkCheckAt = null;
     function onFrame() {
       if (!canWatch() || !videoTrack || video.paused || !video.videoWidth || !video.videoHeight) return;
+      talkCheckAt = null;
       lastFrameAt = Date.now();
-      if (!everPlayed) { everPlayed = true; cancelRetry(); }
+      if (!everPlayed || retryTimer !== null) cancelRetry();
+      everPlayed = true;
+      playBlocked = deferredRetry = false;
+      if (stableSince === null) stableSince = lastFrameAt;
+      if (lastFrameAt - stableSince >= 30000) retries = 0;
+      var nextRatio = video.videoWidth / video.videoHeight;
+      if (ratio !== nextRatio && container.parentElement && container.parentElement.style) {
+        ratio = nextRatio;
+        container.parentElement.style.setProperty('--camera-ratio', String(ratio));
+      }
       frameSeen = true;
       if (lastState !== 'live') setStatus('live', '');
     }
@@ -551,6 +655,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     function watchFrames() {
       stopWatching();
       if (!canWatch()) return;
+      if (talkCheckAt !== null) talkCheckAt = Date.now();
       var generation = watchGeneration;
       var previous = useFrameCallback ? undefined : frameCount();
       var sampling = false;
@@ -583,8 +688,9 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       function check() {
         if (!active()) return;
         if (!useFrameCallback) sample();
-        if (lastState !== 'error' && retryTimer === null && Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000)) {
-          if (!frameSeen && retryOnce()) setStatus('connecting', '首帧超时，正在重试一次…');
+        if (lastState !== 'error' && retryTimer === null && (Date.now() - lastFrameAt >= (frameSeen ? 12000 : 20000) ||
+            (talkCheckAt !== null && Date.now() - talkCheckAt >= 2500))) {
+          if (scheduleRetry()) setStatus('connecting', frameSeen ? '画面中断，正在重连…' : '首帧超时，正在重试一次…');
           else setStatus('error', frameSeen ? '视频画面已停止更新，请重新连接'
             : '未收到可播放的视频帧，请检查网络与视频编码，或尝试 H.264 子码流');
         }
@@ -597,7 +703,8 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
 
     function visibilityChanged() {
       if (disposed) return;
-      if (document.hidden) { stopWatching(); return; }
+      if (document.hidden) { stableSince = null; stopWatching(); return; }
+      if (deferredRetry) { deferredRetry = false; if (scheduleRetry()) return; }
       if (interrupted) { connectionChanged(); return; }
       if (!canWatch()) return;
       if (frameSeen) setStatus('connecting', '等待视频画面恢复…');
@@ -617,7 +724,8 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         if (disposed || videoTrack !== track) return;
         cancelRetry();
         stopWatching();
-        setStatus('error', '视频轨已结束，请重新连接');
+        if (opts.autoRecover && scheduleRetry()) setStatus('connecting', '视频轨已结束，正在重连…');
+        else setStatus('error', '视频轨已结束，请重新连接');
       };
       if (track.readyState === 'ended') { track.onended(); return; }
       if (interrupted) { connectionChanged(); return; }
@@ -658,10 +766,13 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     }
 
     function closePeer() {
+      previousVideo = null;
+      talkCheckAt = null;
       if (signalController) { signalController.abort(); signalController = null; }
       stopWatching();
       if (videoTrack) videoTrack.onended = null;
       videoTrack = null;
+      stableSince = null;
       frameSeen = negotiated = interrupted = playBlocked = false;
       clearTimeout(iceTimer);
       iceTimer = null;
@@ -700,7 +811,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       // 首次协商已有本地候选时给其他网卡留短暂收集时间。重试仍使用完整预算。
       var early = false;
       function candidateReady() {
-        if (!active() || finished || early || retried || !pc.localDescription ||
+        if (!active() || finished || early || retries > 0 || !pc.localDescription ||
             !/^a=candidate:.* typ host\b/m.test(pc.localDescription.sdp)) return;
         early = true;
         clearTimeout(iceTimer);
@@ -720,13 +831,13 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         interrupted = true;
         stopWatching();
         if (document.hidden || ended || !negotiated) return;
-        if (retryOnce()) setStatus('connecting', '网络连接中断，正在重试一次…');
+        if (scheduleRetry()) setStatus('connecting', '网络连接中断，正在重试一次…');
         else setStatus('error', state === 'failed'
           ? 'WebRTC 连接失败，请检查网络或重新连接' : '连接中断，等待网络恢复或手动重连');
       } else if (interrupted && connected) {
-        cancelRetry();
         interrupted = false;
         if (ended) return;
+        cancelRetry();
         if (!document.hidden) setStatus('connecting', '等待视频画面恢复…');
         watchFrames();
       }
@@ -778,7 +889,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         setStatus('connecting', '正在收集网络候选…');
         await new Promise(function (resolve) { waitIceComplete(peer, resolve, active); });
         if (!active()) return;
-        if (retried && !stillSelected()) { dispose(); return; }
+        if (retries && !stillSelected()) { dispose(); return; }
         var sdp = peer.localDescription && peer.localDescription.sdp;
         if (!sdp) throw new Error('本地 SDP 为空');
         setStatus('connecting', '正在与 go2rtc 协商…');
@@ -790,7 +901,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         signaling = false;
         if (!active()) return;
         signalController = null;
-        if (retried && !stillSelected()) { dispose(); return; }
+        if (retries && !stillSelected()) { dispose(); return; }
         if (!answerSDP) throw new Error('go2rtc 未返回 SDP answer');
         await peer.setRemoteDescription({type: 'answer', sdp: answerSDP});
         if (!active()) return;
@@ -801,7 +912,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       } catch (err) {
         if (!active()) return;
         closePeer();
-        if (signaling && temporarySignalError(err) && retryOnce()) {
+        if (signaling && temporarySignalError(err) && scheduleRetry()) {
           setStatus('connecting', '实时画面连接失败，正在重试一次…');
           return;
         }
@@ -813,8 +924,45 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       }
     }
 
+    var previousVideo;
+    async function mediaInfo() {
+      var peer = pc;
+      if (!peer || !peer.getStats || disposed || !negotiated) return '';
+      var reports = await peer.getStats();
+      if (disposed || peer !== pc) return '';
+      var lines = [], audio = '';
+      reports.forEach(function (r) {
+        if (r.type !== 'inbound-rtp') return;
+        var codec = reports.get(r.codecId);
+        var name = codec && codec.mimeType ? codec.mimeType.split('/').pop() : '';
+        if ((r.kind || r.mediaType) === 'audio') {
+          if (r.bytesReceived > 0) audio = name || '已接收';
+          return;
+        }
+        if ((r.kind || r.mediaType) !== 'video' || !r.bytesReceived) return;
+        if (name) lines.push(name);
+        if (video.videoWidth) lines.push(video.videoWidth + '×' + video.videoHeight);
+        var prev = previousVideo;
+        previousVideo = r;
+        var ms = prev && r.timestamp - prev.timestamp;
+        var fps = r.framesPerSecond;
+        if (prev && prev.id === r.id && ms > 0 && r.bytesReceived >= prev.bytesReceived) {
+          lines.push(Math.round(8 * (r.bytesReceived - prev.bytesReceived) / ms) + ' kbps');
+          if (!Number.isFinite(fps)) fps = (r.framesDecoded - prev.framesDecoded) * 1000 / ms;
+        }
+        if (Number.isFinite(fps) && fps >= 0) lines.push(Math.round(fps) + ' fps');
+      });
+      lines.push('音频 ' + (audio || '未收到'));
+      return lines.join(' · ');
+    }
+
     var player = {
+      mediaInfo: mediaInfo,
       dispose: dispose,
+      checkAfterTalk: function () {
+        if (opts.autoRecover && !disposed && frameSeen && !playBlocked) talkCheckAt = Date.now();
+      },
+      cancelTalkCheck: function () { talkCheckAt = null; },
       _video: video,
       _deviceId: deviceId,
       setAudioEnabled: function (enabled) {
@@ -869,7 +1017,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
   // 同一设备的停止接口按设备 ID 生效，必须等旧请求完成才能再次连接。
   var stopping = new Map();
 
-  function open(id, volume, failure) {
+  function open(id, volume, failure, mode) {
     var closed = false, started = false, requested = false;
     var context, mic, processor, gain, starting, sending = false;
     var abort = new AbortController();
@@ -957,7 +1105,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         if (!closed) { close(); failure('麦克风已断开'); }
       };
       gain = context.createGain();
-      gain.gain.value = Math.max(0, Math.min(100, volume)) / 100;
+      setVolume(volume);
       processor = new AudioWorkletNode(context, 'camera-talk', {numberOfInputs: 1, numberOfOutputs: 0});
       processor.onprocessorerror = function () {
         if (!closed) { close(); failure('麦克风音频处理已中断'); }
@@ -970,7 +1118,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         send();
       };
       requested = true;
-      var res = await CH.api.talk(id, 'start');
+      var res = await CH.api.talk(id, 'start', mode);
       if (closed) {
         if (res.ok) await stopDevice();
         return false;
@@ -984,7 +1132,12 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       context.createMediaStreamSource(mic).connect(gain).connect(processor);
       return true;
     }
-    return { start: start, close: close };
+    function setVolume(value) {
+      if (closed || !Number.isFinite(value)) return;
+      volume = Math.max(0, Math.min(100, value));
+      if (gain) gain.gain.value = volume / 100;
+    }
+    return { start: start, close: close, setVolume: setVolume };
   }
   CH.Talk = { open: open };
 })(window);

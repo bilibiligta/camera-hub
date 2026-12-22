@@ -11,7 +11,7 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -76,6 +76,64 @@ async def async_setup_entry(
     )
 
 
+    coordinator = runtime.coordinator
+    added: set[str] = set()
+
+    @callback
+    def sync_sensors() -> None:
+        new = []
+        for device in (coordinator.data or {}).get("devices", []):
+            identifier = str(device.get("id") or "")
+            if identifier and identifier not in added:
+                new.append(CameraHubDeviceEventSensor(coordinator, entry.entry_id, identifier))
+                added.add(identifier)
+        if new:
+            async_add_entities(new)
+
+    sync_sensors()
+    entry.async_on_unload(coordinator.async_add_listener(sync_sensors))
+
+
+class CameraHubDeviceEventSensor(CoordinatorEntity, SensorEntity):
+    """按设备提供最近的告警，不把其他摄像头的事件放入属性。"""
+
+    _attr_has_entity_name = True
+    _attr_name = "最近告警"
+    _attr_icon = "mdi:bell-alert"
+
+    def __init__(self, coordinator, entry_id: str, identifier: str) -> None:
+        super().__init__(coordinator)
+        self._identifier = identifier
+        self._attr_unique_id = f"{DOMAIN}_{entry_id}_last_event_{identifier}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, identifier)})
+
+    @property
+    def available(self) -> bool:
+        data = self.coordinator.data or {}
+        return super().available and data.get("events_available", True) and any(
+            str(device.get("id")) == self._identifier for device in data.get("devices", [])
+        )
+
+    def _matching(self) -> list[dict[str, Any]]:
+        return [e for e in _events(self.coordinator) if e.get("device_id") == self._identifier]
+
+    @property
+    def native_value(self) -> str | None:
+        event = _latest(self._matching())
+        return _summary(event)["type"] if event else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        events = self._matching()
+        latest = _latest(events)
+        return {
+            "camera_hub_kind": "device_last_event",
+            "device_id": self._identifier,
+            "event_count": len(events),
+            "last_event": _summary(latest) if latest else {},
+        }
+
+
 class _BaseEventSensor(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
     _kind = ""  # 供 Lovelace 卡片稳定识别，不依赖中文 entity_id 的 slug
@@ -118,7 +176,7 @@ class CameraHubLastEventSensor(_BaseEventSensor):
         attrs["event_count"] = len(events)
         if latest:
             attrs["last_event"] = _summary(latest)
-            attrs["recent_events"] = [_summary(e) for e in events[:10]]
+            attrs["recent_events"] = [_summary(e) for e in reversed(events[-10:])]
         return attrs
 
 

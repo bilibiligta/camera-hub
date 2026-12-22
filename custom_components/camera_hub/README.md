@@ -53,13 +53,13 @@
 
 ## 加载 Lovelace 卡片
 
-集成自带卡片 `www/camera-hub-card.js`。HA 会把集成内的 `www/` 目录挂载到 `/camera_hub/`，因此：
+集成自带卡片 `www/camera-hub-card.js`。集成加载时仅注册卡片脚本。更新加载项不会更新自定义集成。安装或更新集成并重启 HA 后，按以下步骤添加资源。
 
 1. 进入「设置 → 仪表板 → 资源 → 添加资源」。
 2. URL 填：`/camera_hub/camera-hub-card.js`
 3. 资源类型选：**JavaScript 模块**。
 
-> 若你的 HA 未启用集成内 www 挂载，也可把 `www/camera-hub-card.js` 复制到 `config/www/`，用 `/local/camera-hub-card.js` 加载。
+4. 在仪表板添加卡片时搜索 Camera Hub，选择摄像头、显示功能和对讲参数。已有旧资源时请避免重复加载。每台摄像头的最近告警来自独立传感器，告警数量仅统计当前事件窗口。
 
 ### 卡片配置示例
 
@@ -67,6 +67,8 @@
 type: custom:camera-hub-card
 device_id: cam-01          # camera-hub 中的设备 ID
 name: 客厅摄像头
+talk_volume: 50           # 麦克风增益百分比
+talk_timeout: 0           # 秒，0 不限
 duration_ms: 300           # 云台按压时长，50-2000ms
 features:                  # 按需渲染，缺省为全部
   - live                   # 实时画面

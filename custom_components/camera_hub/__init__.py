@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 import hashlib
+from pathlib import Path
 from homeassistant.components import websocket_api
+from homeassistant.components.http import StaticPathConfig
 from datetime import timedelta
 from typing import Any
 
@@ -80,7 +82,7 @@ class CameraHubCoordinator(DataUpdateCoordinator):
         )
         self.api = api
 
-    async def _async_update_data(self) -> dict[str, list[dict[str, Any]]]:
+    async def _async_update_data(self) -> dict[str, Any]:
         """拉取设备与事件；403 时优雅降级为空列表，不让整个集成不可用。"""
         devices: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
@@ -92,18 +94,24 @@ class CameraHubCoordinator(DataUpdateCoordinator):
         except CameraHubApiError as err:
             raise UpdateFailed(str(err)) from err
 
+        events_available = False
         try:
             events = await self.api.async_get_events()
+            events_available = True
         except CameraHubAuthError:
             _LOGGER.warning("事件列表被权限屏蔽（403），已降级为空列表")
         except CameraHubApiError as err:
             # 事件不是核心数据，失败仅调试记录，不影响设备实体
             _LOGGER.debug("事件拉取失败: %s", err)
 
-        return {"devices": devices, "events": events}
+        return {"devices": devices, "events": events, "events_available": events_available}
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
+    card = Path(__file__).parent / "www" / "camera-hub-card.js"
+    await hass.http.async_register_static_paths([
+        StaticPathConfig("/camera_hub/camera-hub-card.js", str(card), False)
+    ])
     websocket_api.async_register_command(hass, _media_command)
     return True
 
