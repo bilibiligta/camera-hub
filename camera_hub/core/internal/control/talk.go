@@ -21,6 +21,7 @@ type TalkStatus struct {
 }
 
 type talkState struct {
+	writeMu   sync.Mutex
 	adapter   protocol.Adapter
 	pending   bool
 	cancel    context.CancelFunc
@@ -146,21 +147,35 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 		return model.ErrUnsupported
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	st := c.active[id]
 	if st == nil || st.pending || (!st.expiresAt.IsZero() && time.Now().After(st.expiresAt)) || !c.safety.TalkEnabled() {
+		c.mu.Unlock()
 		return model.ErrDisabled
 	}
 	if session.SessionID != st.sessionID {
+		c.mu.Unlock()
 		return model.ErrUnauthorized
 	}
 	sink, ok := st.adapter.(protocol.TalkAudioWriter)
+	c.mu.Unlock()
 	if !ok {
 		return model.ErrUnsupported
 	}
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	c.mu.Lock()
+	active := c.active[id] == st && !st.pending && c.safety.TalkEnabled() && (st.expiresAt.IsZero() || !time.Now().After(st.expiresAt))
+	c.mu.Unlock()
+	if !active {
+		return model.ErrDisabled
+	}
 	err = sink.WriteTalkAudio(ctx, alaw)
 	if err == nil && c.config.TalkMaxDuration() == 0 {
-		c.armIdleTimer(id, st)
+		c.mu.Lock()
+		if c.active[id] == st {
+			c.armIdleTimer(id, st)
+		}
+		c.mu.Unlock()
 	}
 	return err
 }
@@ -222,6 +237,8 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 		st.timer.Stop()
 	}
 	c.mu.Unlock()
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
 	endTalk(st.adapter)
 	c.control.Release()
 }

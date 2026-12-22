@@ -15,6 +15,8 @@ type liveAdapter struct {
 	*stubAdapter
 	moves, stops, frames, ends atomic.Int32
 	opening                    chan struct{}
+	writeStarted               chan struct{}
+	writeRelease               chan struct{}
 }
 
 func (a *liveAdapter) PTZ(_ context.Context, cmd model.PTZCommand) error {
@@ -37,7 +39,18 @@ func (a *liveAdapter) Talk(ctx context.Context, on bool) error {
 	}
 	return nil
 }
-func (a *liveAdapter) WriteTalkAudio(context.Context, []byte) error { a.frames.Add(1); return nil }
+func (a *liveAdapter) WriteTalkAudio(ctx context.Context, _ []byte) error {
+	a.frames.Add(1)
+	if a.writeStarted != nil {
+		close(a.writeStarted)
+		select {
+		case <-a.writeRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
 
 func liveControls(t *testing.T, timeout int) (context.Context, *liveAdapter, *TalkController, *PTZController) {
 	t.Helper()
@@ -150,5 +163,41 @@ func TestTalkPendingAndTimeout(t *testing.T) {
 	}
 	if a.stops.Load() != 1 {
 		t.Fatal("missing movement timeout")
+	}
+}
+
+func TestTalkStopWaitsForInFlightAudioWithoutHoldingControllerMutex(t *testing.T) {
+	ctx, a, talk, _ := liveControls(t, 3000)
+	a.writeStarted = make(chan struct{})
+	a.writeRelease = make(chan struct{})
+	if err := talk.Start(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	go func() { written <- talk.WriteAudio(ctx, "test", make([]byte, 320)) }()
+	select {
+	case <-a.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("audio write did not start")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- talk.Stop(ctx, "test") }()
+	select {
+	case <-stopped:
+		t.Fatal("stop raced an in-flight device write")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(a.writeRelease)
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if a.ends.Load() != 1 || talk.Status("test").Active {
+		t.Fatal("device audio session was not closed")
+	}
+	if err := talk.WriteAudio(ctx, "test", make([]byte, 320)); !errors.Is(err, model.ErrDisabled) {
+		t.Fatalf("late audio accepted: %v", err)
 	}
 }
