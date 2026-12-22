@@ -10,8 +10,17 @@ import (
 
 // Events 只订阅设备的现有告警，不更改侦测、布防或云台配置。
 func (a *XMAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
+	attempt := a.begin()
+	finish := func() {
+		if ctx.Err() != nil || a.life.Err() != nil {
+			attempt.phase.Store(stopped)
+		} else {
+			attempt.phase.Store(retrying)
+		}
+	}
 	s, err := a.connect(ctx)
 	if err != nil {
+		finish()
 		return nil, err
 	}
 	stopRequest := context.AfterFunc(ctx, func() { s.Close() })
@@ -23,11 +32,14 @@ func (a *XMAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 	}
 	if _, err = s.request(ctx, xmAlarmSubscribe, s.command("", nil)); err != nil {
 		cleanup()
+		finish()
 		return nil, err
 	}
+	attempt.phase.Store(subscribed)
 	events := make(chan model.Event, 16)
 	go func() {
 		defer close(events)
+		defer finish()
 		defer cleanup()
 		ticker := time.NewTicker(s.heartbeat)
 		defer ticker.Stop()

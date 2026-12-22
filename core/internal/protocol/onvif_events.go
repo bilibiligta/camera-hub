@@ -38,14 +38,17 @@ func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 	if a.endpoint == nil || a.http == nil {
 		return nil, model.ErrUnsupported
 	}
+	attempt := a.begin()
 	channel := make(chan model.Event, 16)
 	go func() {
 		defer close(channel)
+		defer attempt.phase.Store(stopped)
 		delay := time.Second
 		for ctx.Err() == nil {
-			if a.runSubscription(ctx, channel) {
+			if a.runSubscription(ctx, channel, attempt) {
 				delay = time.Second
 			}
+			attempt.phase.Store(retrying)
 			select {
 			case <-ctx.Done():
 				return
@@ -58,7 +61,7 @@ func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 }
 
 // runSubscription 返回当前订阅是否至少成功拉取过一次消息。
-func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Event) bool {
+func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Event, attempt *subscriptionAttempt) bool {
 	services, err := a.resolveServices(ctx)
 	if err != nil {
 		return false
@@ -98,6 +101,7 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 			return pulled
 		}
 		pulled = true
+		attempt.phase.Store(subscribed)
 		// 部分设备只在 PullMessages 中返回实际租期。
 		if response.TerminationTime != "" {
 			if next := nextRenewal(response); next.Before(renewAt) {

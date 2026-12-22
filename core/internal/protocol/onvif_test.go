@@ -275,6 +275,9 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	event, open := <-events
+	if adapter.EventStatus() != "subscribed" {
+		t.Fatal("missing ONVIF subscription state")
+	}
 	cancel()
 	if !open || event.DeviceID != "cam" || event.Type != model.EventLineCross || event.Data != nil || event.Timestamp.Format(time.RFC3339) != "2025-11-20T09:00:00Z" {
 		t.Error("expected only active line-cross event without sensitive source data")
@@ -286,6 +289,9 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("event channel did not close")
+	}
+	if adapter.EventStatus() != "idle" {
+		t.Fatal("stale ONVIF subscription state")
 	}
 	if subscriptions.Load() != 2 || releases.Load() != 2 || renewals.Load() != 1 || pulls.Load() != 3 {
 		t.Errorf("unexpected subscription lifecycle (%d, %d, %d, %d)", subscriptions.Load(), releases.Load(), renewals.Load(), pulls.Load())

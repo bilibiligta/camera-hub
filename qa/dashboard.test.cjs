@@ -436,3 +436,36 @@ test('通用 503 不显示首次创建账号向导或暴露错误详情', async 
   assert.equal(b.modal, undefined);
   assert.doesNotMatch(b.notices.join(''), /raw error/);
 });
+
+test('事件中心组合筛选设备和来源，近期设备上报排除本地算法', async () => {
+  const b = await browser('events', {events:[
+    event('motion',{source:'onvif',channel:0}),
+    event('sound',{detector:'local-sound',score:0.77}),
+    {...event('motion',{source:'xm',channel:2}), device_id:'two'}
+  ]});
+  const feed=b.el('events-feed'), source=b.el('events-source'), device=b.el('events-device');
+  device.value='one'; device.fire('change');
+  source.value='native'; source.fire('change');
+  assert.match(feed.innerHTML,/ONVIF 设备上报 · 通道 0/);
+  assert.doesNotMatch(feed.innerHTML,/通道 2|77%/);
+  source.value='local'; source.fire('change');
+  assert.match(feed.innerHTML,/77%/);
+  assert.doesNotMatch(feed.innerHTML,/ONVIF/);
+  assert.doesNotMatch(b.el('events-observed').innerHTML,/声音/);
+  assert.match(b.el('events-observed').innerHTML,/已收到/);
+});
+
+test('设备订阅状态独立刷新，不打断已选筛选条件', async () => {
+  const b = await browser('events', {events:[event('motion',{source:'onvif'})]});
+  const count = b.renders;
+  const source = b.el('events-source');
+  source.value='local';
+  source.fire('change');
+  for (const [phase,label] of [['retrying','重试中'],['subscribed','已订阅'],['idle','未订阅']]) {
+    b.algorithm.subscriptions = {one:phase};
+    await b.poll();
+    assert.ok(b.el('events-observed').innerHTML.includes(label));
+    assert.doesNotMatch(b.el('events-feed').innerHTML,/ONVIF 设备上报/);
+  }
+  assert.equal(b.renders,count);
+});

@@ -762,14 +762,23 @@ func (h *Hub) Settings() map[string]interface{} {
 
 // algorithmView 生成前端约定的算法配置视图（action 永远为 notify）。
 func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
+	subscriptions := make(map[string]string)
+	h.mu.RLock()
+	for id, adapter := range h.adapters {
+		if status, ok := adapter.(interface{ EventStatus() string }); ok {
+			subscriptions[id] = status.EventStatus()
+		}
+	}
+	h.mu.RUnlock()
 	cfg.Enabled = h.algorithms.Enabled()
 	cfg = model.NormalizeAlgorithm(cfg)
 	return map[string]interface{}{
-		"enabled":    cfg.Enabled,
-		"model":      cfg.Model,
-		"confidence": cfg.Confidence,
-		"scheduled":  h.algorithms.Scheduled(),
-		"devices":    cfg.Devices, "cry_available": algorithm.CryAvailable(),
+		"enabled":       cfg.Enabled,
+		"model":         cfg.Model,
+		"confidence":    cfg.Confidence,
+		"scheduled":     h.algorithms.Scheduled(),
+		"subscriptions": subscriptions,
+		"devices":       cfg.Devices, "cry_available": algorithm.CryAvailable(),
 		"action": cfg.Action,
 	}
 }

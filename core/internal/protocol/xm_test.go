@@ -283,6 +283,9 @@ func TestXMAlarmSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if a.EventStatus() != "subscribed" {
+		t.Fatal("missing XM subscription state")
+	}
 	for _, kind := range []model.EventType{model.EventMotion, model.EventHuman} {
 		select {
 		case event, ok := <-events:
@@ -302,5 +305,8 @@ func TestXMAlarmSubscription(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("subscription did not exit")
+	}
+	if a.EventStatus() != "idle" {
+		t.Fatal("stale XM subscription state")
 	}
 }

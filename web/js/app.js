@@ -131,6 +131,7 @@
     if (Number.isFinite(config.confidence)) patch.algorithmConfidence = config.confidence;
     patch.algorithmDevices = config.devices || "";
     patch.cryAvailable = !!config.cry_available;
+    patch.eventSubscriptions = config.subscriptions || {};
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
     CH.store.updateSettings(patch);
   }
@@ -342,6 +343,15 @@
           // 心跳时间变化不替换设备列表，也不打断搜索、选择与滚动。
           const visible = v => JSON.stringify(v, (k, x) => /heartbeat|last_seen|registered_at|updated_at/i.test(k) ? undefined : x);
           if (visible(before) !== visible(gb)) CH.router.render();
+        }
+      }));
+    }
+    if (CH.auth.state.role !== 'event' && page === 'events') {
+      tasks.push(api.loadAlgorithms().then(function (data) {
+        if (!current() || CH.router.currentView() !== page || !data) return;
+        var statuses = data.subscriptions || {};
+        if (JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
+          CH.store.updateSettings({eventSubscriptions: statuses});
         }
       }));
     }

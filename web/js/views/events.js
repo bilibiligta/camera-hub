@@ -4,8 +4,8 @@
 
   var CH = global.CH = global.CH || {};
   var u = CH.ui;
-  var typeFilter = 'all';
-  var unsubscribe;
+  var typeFilter = 'all', deviceFilter = '', sourceFilter = '';
+  var unsubscribe, unsubscribeStatus;
 
   function localDetection(e) {
     var detector = e.Data && e.Data.detector;
@@ -57,14 +57,51 @@
   CH.localDetection = localDetection;
   CH.eventItem = eventItem;
 
+  function origin(e) {
+    if (localDetection(e) || e.Data?.source === 'local-model') return 'local';
+    if (e.Type === 'gb28181_alarm' || e.Data?.source) return 'native';
+    return 'unknown';
+  }
+
+  function observed() {
+    var state = CH.store.state;
+    return state.devices.map(function (device) {
+      var kinds = new Set();
+      state.events.forEach(function (e) {
+        if (e.DeviceID === device.ID && origin(e) === 'native') kinds.add(CH.store.eventType(e.Type)?.label || e.Type);
+      });
+      var status = (state.settings.eventSubscriptions || {})[device.ID];
+      var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[status];
+      var text = kinds.size ? '已收到 ' + Array.from(kinds).join('、')
+        : device.Capabilities?.Events ? '已配置事件，近期无上报' : '近期无上报';
+      return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + text) + '</span></div>';
+    }).join('');
+  }
+
+  function filters(state) {
+    if (!state.devices.some(function (d) { return d.ID === deviceFilter; })) deviceFilter = '';
+    function option(value, label, selected) {
+      return '<option value="' + u.esc(value) + '"' + (selected === value ? ' selected' : '') + '>' + u.esc(label) + '</option>';
+    }
+    return '<div class="row" style="flex-wrap:wrap;margin-bottom:12px">' +
+      (state.devices.length ? '<select id="events-device" aria-label="按设备筛选" style="width:auto;max-width:100%">' +
+        option('', '全部设备', deviceFilter) + state.devices.map(function (d) { return option(d.ID, d.Name, deviceFilter); }).join('') + '</select>' : '') +
+      '<select id="events-source" aria-label="按来源筛选" style="width:auto">' +
+        [['','全部来源'],['native','设备上报'],['local','本地检测'],['unknown','其他来源']].map(function (v) { return option(v[0], v[1], sourceFilter); }).join('') +
+      '</select></div>';
+  }
+
   function feed() {
-    var events = CH.store.state.events.filter(function (e) { return typeFilter === 'all' || e.Type === typeFilter; });
+    var events = CH.store.state.events.filter(function (e) { return (typeFilter === 'all' || e.Type === typeFilter) &&
+      (!deviceFilter || e.DeviceID === deviceFilter) && (!sourceFilter || origin(e) === sourceFilter); });
     return events.length ? events.map(eventItem).join('') : u.emptyState('没有匹配的事件', '新事件会自动出现在这里', 'bell');
   }
 
   function refresh() {
     var el = document.getElementById('events-feed');
     if (el) el.innerHTML = feed();
+    var reports = document.getElementById('events-observed');
+    if (reports) reports.innerHTML = observed();
   }
 
   function render() {
@@ -95,13 +132,19 @@
     var actions = u.infoHint('收到事件后请人工查看确认，平台不会自动转动云台或发起对讲。', 'warn', '事件安全说明') +
       (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '本地分析</a>');
     return u.pageHead('事件中心', '', actions) +
-      '<div class="event-layout"><div><div class="row" style="margin-bottom:12px">' + chips + '</div>' +
+      '<div class="event-layout"><div>' + filters(s) + '<div class="row" style="margin-bottom:12px;flex-wrap:wrap">' + chips + '</div>' +
       '<section class="card"><div class="event-feed" id="events-feed">' + feed() + '</div></section>' +
-      '</div><div>' + settingsCard + '</div></div>';
+      '</div><div>' + (eventOnly || !s.devices.length ? '' :
+        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">仅统计最近事件。未收到上报时，无法判断设备是否支持该算法。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
   }
 
   function mount() {
     unsubscribe = CH.store.subscribe('events', refresh);
+    unsubscribeStatus = CH.store.subscribe('settings', refresh);
+    var deviceSelect = document.getElementById('events-device');
+    var sourceSelect = document.getElementById('events-source');
+    if (deviceSelect) deviceSelect.addEventListener('change', function () { deviceFilter = deviceSelect.value; refresh(); });
+    if (sourceSelect) sourceSelect.addEventListener('change', function () { sourceFilter = sourceSelect.value; refresh(); });
     var buttons = document.querySelectorAll('[data-type]');
     buttons.forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -143,7 +186,8 @@
 
   function unmount() {
     if (unsubscribe) unsubscribe();
-    unsubscribe = null;
+    if (unsubscribeStatus) unsubscribeStatus();
+    unsubscribeStatus = unsubscribe = null;
   }
 
   CH.router.register('events', { title: '事件中心', render: render, mount: mount, unmount: unmount });

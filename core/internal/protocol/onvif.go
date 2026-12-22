@@ -22,6 +22,7 @@ import (
 
 // ONVIFAdapter 从设备服务定位 Media、PTZ 和 Events，各服务可能使用不同的路径或端口。
 type ONVIFAdapter struct {
+	subscriptionStatus
 	device   *model.Device
 	override string
 	endpoint *url.URL

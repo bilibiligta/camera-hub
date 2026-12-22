@@ -20,6 +20,7 @@ import (
 // XMAdapter 的预览和录像只依赖 RTSP。启用相应能力后才建立 DVRIP 连接。
 // 设备须开放本地 DVRIP-Web 服务，不需要厂商云账号或 Android SDK。
 type XMAdapter struct {
+	subscriptionStatus
 	*RTSPAdapter
 	endpoint, user, password string
 	channel                  int
