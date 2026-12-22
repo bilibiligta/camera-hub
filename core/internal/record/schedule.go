@@ -16,14 +16,18 @@ import (
 
 // Schedule 使用服务端本地时间，星期日为 0。跨午夜时，星期以开始日期为准。
 type Schedule struct {
-	Enabled bool   `json:"enabled"`
-	Days    []int  `json:"days"`
-	Start   string `json:"start"`
-	End     string `json:"end"`
+	Continuous bool   `json:"continuous,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Days       []int  `json:"days"`
+	Start      string `json:"start"`
+	End        string `json:"end"`
 }
 
 func (s Schedule) Validate() error {
-	if !s.Enabled && len(s.Days) == 0 && s.Start == "" && s.End == "" {
+	if s.Continuous && !s.Enabled {
+		return errors.New("持续录像需要启用计划")
+	}
+	if (!s.Enabled || s.Continuous) && len(s.Days) == 0 && s.Start == "" && s.End == "" {
 		return nil
 	}
 	if (s.Enabled && len(s.Days) == 0) || len(s.Days) > 7 {
@@ -46,6 +50,9 @@ func (s Schedule) active(now time.Time) bool {
 	if !s.Enabled {
 		return false
 	}
+	if s.Continuous {
+		return true
+	}
 	clock := now.Format("15:04")
 	if s.Start < s.End {
 		if clock < s.Start || clock >= s.End {
@@ -62,6 +69,9 @@ func (s Schedule) active(now time.Time) bool {
 func (s Schedule) endOfWindow(now time.Time) time.Time {
 	if !s.active(now) {
 		return now
+	}
+	if s.Continuous {
+		return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 	}
 	end, _ := time.Parse("15:04", s.End)
 	if now.Format("15:04") >= s.End {
@@ -138,6 +148,9 @@ func (r *Recorder) LoadPlans(settingsFile string) error {
 		}
 		if p.Schedule.Validate() != nil || p.RetentionDays < 0 || p.MaxBytes < 0 {
 			return errors.New("录像计划配置无效")
+		}
+		if !r.config.Audio {
+			p.Audio = false
 		}
 		r.plans[p.DeviceID] = p.RecordingPlan
 		r.schedules[p.DeviceID] = p.Schedule

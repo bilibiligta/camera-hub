@@ -450,7 +450,7 @@
       stopRecording: function (id) { return write('DELETE', ENDPOINTS.record(id), undefined, null, { timeoutMs: 12000 }); },
       saveRecordPlan: function (id, plan) {
         return write('PUT', ENDPOINTS.recordPlan(id), {
-          schedule: { enabled: !!plan.enabled, days: plan.days, start: plan.start, end: plan.end }
+          schedule: { continuous: !!plan.continuous, enabled: !!plan.enabled, days: plan.days, start: plan.start, end: plan.end }
         });
       },
       saveRecordPolicy: function (id, policy) {

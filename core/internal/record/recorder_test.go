@@ -405,3 +405,35 @@ func TestRecordingModeSwitches(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestContinuousKeepsWindowAndRevokedAudio(t *testing.T) {
+	r, _, _ := testRecorder(t)
+	r.config.Audio = true
+	path := filepath.Join(t.TempDir(), "plans")
+	if err := r.LoadPlans(path); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := r.Plan("test")
+	p.Audio = true
+	s := Schedule{Enabled: true, Continuous: true, Days: []int{1}, Start: "08:00", End: "09:00"}
+	if err := r.SavePlan(p, &s); err != nil {
+		t.Fatal(err)
+	}
+	other, _, _ := testRecorder(t)
+	if err := other.LoadPlans(path); err != nil {
+		t.Fatal(err)
+	}
+	p, _ = other.Plan("test")
+	s = other.Schedule("test")
+	now := time.Date(2026, 1, 4, 23, 30, 0, 0, time.UTC)
+	if p.Audio || !s.active(now) || s.endOfWindow(now) != now.Add(30*time.Minute) {
+		t.Fatal(p, s)
+	}
+	s.Continuous = false
+	if s.active(now) || !s.active(now.Add(9*time.Hour)) {
+		t.Fatal(s)
+	}
+	if err := other.SavePlan(p, &s); err != nil {
+		t.Fatal(err)
+	}
+}

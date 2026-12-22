@@ -2,7 +2,7 @@
 # 不含任何真实账号/令牌/密码；凭据由用户在加载项配置页填写。
 
 name: "Camera Hub"
-version: "1.6.1"
+version: "1.6.2"
 slug: "camera_hub"
 description: "多协议摄像头统一接入平台（GB28181 / RTSP / ONVIF / 小米 / XM）"
 url: "https://github.com/bilibiligta/camera-hub"

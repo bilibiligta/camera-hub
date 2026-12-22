@@ -29,7 +29,7 @@
   function scheduleFor(p) {
     var s = p.schedule || {};
     return {
-      enabled: !!s.enabled, days: Array.isArray(s.days) ? s.days.slice() : [1, 2, 3, 4, 5, 6, 0],
+      continuous: !!s.continuous, enabled: !!s.enabled, days: Array.isArray(s.days) ? s.days.slice() : [1, 2, 3, 4, 5, 6, 0],
       start: s.start || '00:00', end: s.end || '00:00'
     };
   }
@@ -37,12 +37,14 @@
   var modeLabels = {manual:'仅手动', event:'事件录像', continuous:'持续录像', schedule:'定时录像', both:'定时及事件'};
   function recordingMode(p) {
     var plan = scheduleFor(p);
+    if (plan.continuous) return 'continuous';
     if (!plan.enabled) return p.eventRecording === false ? 'manual' : 'event';
     if (p.eventRecording !== false) return 'both';
     return plan.days.length === 7 && plan.start === plan.end ? 'continuous' : 'schedule';
   }
 
   function scheduleLabel(s) {
+    if (s.continuous) return '全天持续录像';
     if (!s.enabled) return '未开启定时录像';
     var days = s.days.length === 7 ? '每天' : '周' + s.days.map(function (n) { return weekdays[n]; }).join('、');
     return days + ' ' + s.start + ' – ' + (s.end <= s.start ? '次日 ' : '') + s.end;
@@ -205,9 +207,11 @@
         if (selectedMode !== mode) {
           var schedule = scheduleFor(p);
           if (selectedMode === 'continuous') {
-            schedule = {enabled:true,days:[0,1,2,3,4,5,6],start:'00:00',end:'00:00'};
+            schedule = {enabled:true,continuous:true,days:p.schedule?.days || [],start:p.schedule?.start || '',end:p.schedule?.end || ''};
           } else {
+            schedule.continuous = false;
             schedule.enabled = selectedMode === 'schedule' || selectedMode === 'both';
+            if (!schedule.enabled && !p.schedule?.days?.length) schedule = {enabled:false};
             if (schedule.enabled && (!p.schedule?.days?.length || !p.schedule.start || !p.schedule.end)) {
               u.toast('请先用设置时段保存日期和时间', 'warn');
               return true;
@@ -233,7 +237,8 @@
     }).join('');
     u.openModal({
       title: '定时录像', subtitle: d.Name, tone: 'info', icon: 'camera', danger: false, confirmText: '保存时段',
-      body: u.switchHTML('schedule-enabled', '启用定时录像', plan.enabled) +
+      body: u.switchHTML('schedule-enabled', '启用定时录像', plan.enabled && !plan.continuous) +
+        (plan.continuous ? '<p class="field-hint">启用定时录像将替代持续录像。关闭时只保存时段。</p>' : '') +
         '<div class="day-pills mt-3">' + days + '</div>' +
         '<div class="row mt-3"><label>开始 <input type="time" required id="schedule-start" value="' + u.esc(plan.start) + '"></label>' +
         '<label>结束 <input type="time" required id="schedule-end" value="' + u.esc(plan.end) + '"></label></div>' +
@@ -241,7 +246,9 @@
       onConfirm: function (modal) {
         var start = modal.querySelector('#schedule-start'), end = modal.querySelector('#schedule-end');
         if (!start.reportValidity() || !end.reportValidity()) return true;
-        plan.enabled = modal.querySelector('#schedule-enabled').checked;
+        var timed = modal.querySelector('#schedule-enabled').checked;
+        plan.continuous = plan.continuous && !timed;
+        plan.enabled = timed || plan.continuous;
         plan.days = Array.from(modal.querySelectorAll('[name=weekday]:checked'), function (input) { return Number(input.value); });
         plan.start = start.value; plan.end = end.value;
         if (plan.enabled && !plan.days.length) { u.toast('请选择至少一天', 'warn'); return true; }
@@ -264,7 +271,7 @@
     var call = stopping ? CH.api.stopRecording : CH.api.startRecording;
     call(d.ID).then(function (res) {
       if (!res.ok) u.toast('录像操作失败，' + res.error, 'error');
-      else u.toast(stopping ? '已结束录像' : '已收到首帧，开始保存录像', 'ok');
+      else u.toast(stopping ? (p.kind === 'schedule' && recordingMode(p) === 'continuous' ? '已暂停至服务器次日零点' : '已结束录像') : '已收到首帧，开始保存录像', 'ok');
       return refresh();
     }).finally(function () { delete btn.dataset.busy; btn.disabled = false; });
   }
