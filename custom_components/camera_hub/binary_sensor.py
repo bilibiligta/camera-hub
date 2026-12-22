@@ -128,4 +128,8 @@ class CameraHubBabyCryBinarySensor(CoordinatorEntity, BinarySensorEntity):
             data = latest.get("data")
             if isinstance(data, dict) and data.get("source"):
                 attrs["source"] = data["source"]
+            if isinstance(data, dict) and data.get("source") == "local-model" and data.get("detector") == "local-cry":
+                score = data.get("score")
+                if isinstance(score, (int, float)) and not isinstance(score, bool) and 0.0 <= score <= 1.0:
+                    attrs["confidence"] = float(score)
         return attrs

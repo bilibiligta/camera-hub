@@ -41,14 +41,33 @@ scope = dict(CoordinatorEntity=Coordinator, BinarySensorEntity=object, DOMAIN="c
              _summary=lambda event: {"type": event.get("type"), "device_id": event.get("device_id"), "timestamp": event.get("timestamp")})
 exec(compile(tree, "binary_sensor.py", "exec"), scope)
 cry_data = {"events": [
-    {"device_id":"front","type":"motion","timestamp":"2026-01-01"},
-    {"device_id":"front","type":"baby_cry","timestamp":"2026-01-02","data":{"source":"local-model"}},
-    {"device_id":"yard","type":"baby_cry","timestamp":"2026-01-03","data":{"source":"external"}},
+    {"device_id": "front", "type": "motion", "timestamp": "2026-01-01"},
+    {"device_id": "front", "type": "baby_cry", "timestamp": "2026-01-02", "data": {
+        "source": "local-model", "detector": "local-cry", "score": 0.875,
+        "private": "must not be exposed",
+    }},
+    {"device_id": "yard", "type": "baby_cry", "timestamp": "2026-01-03", "data": {
+        "source": "external", "detector": "external", "score": 0.99,
+        "private": "must not be exposed",
+    }},
 ]}
 cry = scope["CameraHubBabyCryBinarySensor"](SimpleNamespace(data=cry_data))
+local_cry = cry_data["events"][1]
 assert cry.available and cry.is_on and cry.extra_state_attributes["event_count"] == 2
 assert cry.extra_state_attributes["last_event"]["device_id"] == "yard"
 assert "人工查看确认" in cry.extra_state_attributes["disclaimer"]
+assert "confidence" not in cry.extra_state_attributes
+assert "data" not in cry.extra_state_attributes["last_event"]
+cry_data["events"].pop()
+assert cry.extra_state_attributes["confidence"] == 0.875
+assert "private" not in cry.extra_state_attributes
+for source, detector in (("external", "local-cry"), ("local-model", "external")):
+    local_cry["data"].update(source=source, detector=detector, score=0.99)
+    assert "confidence" not in cry.extra_state_attributes
+local_cry["data"].update(source="local-model", detector="local-cry")
+for invalid in (True, -0.1, 1.1, float("nan"), float("inf")):
+    local_cry["data"]["score"] = invalid
+    assert "confidence" not in cry.extra_state_attributes
 cry_data["events"] = [{"type":"motion"}]
 assert not cry.is_on and cry.extra_state_attributes["event_count"] == 0
 cry_data["events_available"] = False
