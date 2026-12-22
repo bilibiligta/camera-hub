@@ -48,6 +48,12 @@
     var device=CH.store.state.devices.find(function(d){return d.ID===id;});
     var mode=device&&device.Protocol==='gb28181'?'gb-broadcast':undefined;
     var result=await CH.api.talk(id,'start',mode,'web_ui_broadcast');
+    // 设备在上一次会话刚断开时可能短暂返回 502/冲突，给启动一次短暂重试窗口。
+    if(!result.ok && !(device&&device.Protocol==='gb28181')){
+      await sleep(400);
+      if(signal.aborted)return;
+      result=await CH.api.talk(id,'start',mode,'web_ui_broadcast');
+    }
     if(!result.ok&&device&&device.Protocol==='gb28181'){
       result=await CH.api.talk(id,'start','', 'web_ui_broadcast');
     }
@@ -186,3 +192,4 @@
   CH.Broadcast={encode:encode,chunks:chunks};
   CH.router.register('broadcast',{title:'广播中心',render:render,mount:mount,unmount:unmount});
 })(window);
+
