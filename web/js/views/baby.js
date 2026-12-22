@@ -57,7 +57,7 @@
     var pct = Math.max(1, Math.min(100, Math.round((Number(s.algorithmConfidence) || 0.7) * 100)));
     var selected = (s.algorithmDevices || '').split(',');
     var cameras = CH.store.state.devices.filter(function(d){return d.Enabled;}).map(function(d){
-      return '<label><input type="checkbox" name="analysis-camera" value="' + u.esc(d.ID) + '"' + (selected.includes(d.ID) ? ' checked' : '') + (disabled ? ' disabled' : '') + '> ' + u.esc(d.Name || d.ID) + '</label>';
+      return '<label><input type="checkbox" name="analysis-camera" value="' + u.esc(d.ID) + '"' + (selected.includes(d.ID) ? ' checked' : '') + (disabled ? ' disabled' : '') + '> ' + u.esc(d.Name || d.ID) + (d.Capabilities?.Audio ? '' : '（未启用音频）') + '</label>';
     }).join(' ');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
     var config = '<section class="card"><div class="card-head"><h2>算法配置</h2>' +
@@ -71,7 +71,7 @@
       '<div class="field mt-3"><label for="algo-model">检测方式</label>' +
       '<select id="algo-model"' + (disabled ? ' disabled' : '') + '>' + options + '</select></div>' +
       '<div class="field mt-3">分析设备（哭声检测必选，其余留空表示全部）<div>' + cameras + '</div></div>' +
-      '<p class="field-hint">哭声分类需要 NAS 启用 camera-ai，仅处理所选设备的音轨。' + (s.cryAvailable ? '已找到服务接口。' : '未检测到服务接口。') + '</p>' +
+      '<p class="field-hint">哭声分类需要 NAS 启用 camera-ai，仅处理所选设备的音轨。' + (s.cryAvailable ? '本地服务可连接。' : '本地服务未连接，请检查 camera-ai 容器健康状态。') + '</p>' +
       '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="algo-confidence">触发阈值</label>' +
       '<span class="mono" id="algo-confidence-value">' + pct + '%</span></div>' +
       '<input id="algo-confidence" type="range" min="1" max="100" step="1" value="' + pct + '"' +
@@ -99,6 +99,9 @@
     var fields = [button, enabled, model, slider];
     var config = {enabled: enabled.checked, model: model.value, confidence: Number(slider.value) / 100, action: 'notify'};
     var ids = document.querySelectorAll ? Array.from(document.querySelectorAll('input[name="analysis-camera"]:checked'), function(el){return el.value;}) : [];
+    if (config.enabled && (config.model === 'local-cry' || config.model === 'local-sound') && ids.some(function(id) {
+      return !CH.store.state.devices.find(function(d){return d.ID === id;})?.Capabilities?.Audio;
+    })) { u.toast('请取消勾选未启用音频的设备，或先在设备设置中开启音频能力', 'warn'); return; }
     if (ids.length) config.devices = ids.join(',');
     if (config.enabled && config.model === 'local-cry' && !ids.length) { u.toast('请选择有音轨的设备', 'warn'); return; }
     var token = CH.api.getToken();

@@ -7,6 +7,7 @@ config.yaml
 !deploy/haos-addon/config.yaml
 deploy/docker/config/
 deploy/docker/record/
+deploy/docker/recordings/
 auth_tokens.json
 **/auth_tokens.json
 

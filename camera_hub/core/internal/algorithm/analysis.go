@@ -178,8 +178,17 @@ func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmCo
 }
 
 func CryAvailable() bool {
-	info, err := os.Stat(os.Getenv("CAMERA_HUB_CRY_SOCKET"))
-	return err == nil && info.Mode()&os.ModeSocket != 0
+	path := os.Getenv("CAMERA_HUB_CRY_SOCKET")
+	if path == "" {
+		return false
+	}
+	// A crashed worker can leave a socket file behind.
+	c, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
 }
 
 func cryScore(ctx context.Context, pcm []byte) (float64, error) {

@@ -2,6 +2,8 @@
 
 此方案面向 Linux 上的 Docker Engine 与 Compose v2，使用宿主机网络，支持 amd64 和 arm64。以下命令除非另有说明，均在 `deploy/docker/` 执行。Home Assistant 加载项的安装步骤见 [加载项文档](../../camera_hub/DOCS.md)。
 
+飞牛用户可在准备目录后使用[哭声识别和核显自检脚本](../../docs/NAS-HA.md)。
+
 ## 1. 组件与前提
 
 - `camera-hub-core:local` 从仓库的 `core/` 编译，使用 Go 1.26.6，内含 `web/` 和 FFmpeg。核心负责 Web UI、REST API、设备管理、录像、算法和可选的 GB28181 平台服务。

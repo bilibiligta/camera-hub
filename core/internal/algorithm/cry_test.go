@@ -39,3 +39,24 @@ func TestCryWindow(t *testing.T) {
 		t.Fatal("event classification")
 	}
 }
+
+func TestCryAvailabilityFollowsListener(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cry")
+	t.Setenv("CAMERA_HUB_CRY_SOCKET", path)
+	if CryAvailable() {
+		t.Fatal("absent socket was ready")
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer l.Close()
+	l.SetUnlinkOnClose(false)
+	if !CryAvailable() {
+		t.Fatal("listener unavailable")
+	}
+	l.Close()
+	if CryAvailable() {
+		t.Fatal("stale socket was ready")
+	}
+}
