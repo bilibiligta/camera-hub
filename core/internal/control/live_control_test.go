@@ -201,3 +201,26 @@ func TestTalkStopWaitsForInFlightAudioWithoutHoldingControllerMutex(t *testing.T
 		t.Fatalf("late audio accepted: %v", err)
 	}
 }
+
+func TestBroadcastTalkUsesIdleWatchdogInsteadOfUserTalkLimit(t *testing.T) {
+	ctx, a, talk, _ := liveControls(t, 100)
+	if err := talk.StartBroadcast(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(130 * time.Millisecond)
+	if !talk.Status("test").Active {
+		t.Fatal("broadcast ended at the push-to-talk duration limit")
+	}
+	if err := talk.WriteAudio(ctx, "test", make([]byte, 320)); err != nil {
+		t.Fatal(err)
+	}
+	if a.frames.Load() != 1 {
+		t.Fatal("broadcast frame not written")
+	}
+	if err := talk.Stop(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if talk.Status("test").Active || a.ends.Load() != 1 {
+		t.Fatal("broadcast did not release device")
+	}
+}

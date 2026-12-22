@@ -21,13 +21,14 @@ type TalkStatus struct {
 }
 
 type talkState struct {
-	writeMu   sync.Mutex
-	adapter   protocol.Adapter
-	pending   bool
-	cancel    context.CancelFunc
-	sessionID string
-	expiresAt time.Time
-	timer     *time.Timer
+	writeMu    sync.Mutex
+	adapter    protocol.Adapter
+	pending    bool
+	cancel     context.CancelFunc
+	sessionID  string
+	expiresAt  time.Time
+	timer      *time.Timer
+	continuous bool
 }
 
 // TalkController 是对讲的唯一入口。对讲可由管理员人工实时发起，安全停用时阻断。
@@ -58,6 +59,16 @@ func NewTalkController(adapters map[string]protocol.Adapter, safety *SafetyState
 // Start 发起一次 push-to-talk 会话。
 // 会话超时后自动结束；结束时显式调用 adapter.Talk(false) 释放音频链路。
 func (c *TalkController) Start(ctx context.Context, deviceID string) error {
+	return c.start(ctx, deviceID, false)
+}
+
+// StartBroadcast holds a human-authorized talk link while broadcast audio keeps arriving.
+// A five-second idle watchdog releases the device if the sender disappears.
+func (c *TalkController) StartBroadcast(ctx context.Context, deviceID string) error {
+	return c.start(ctx, deviceID, true)
+}
+
+func (c *TalkController) start(ctx context.Context, deviceID string, continuous bool) error {
 	session, err := RequireHumanSession(ctx)
 	if err != nil {
 		return err
@@ -86,7 +97,7 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 	} else {
 		openCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
 	}
-	state := &talkState{adapter: adapter, sessionID: session.SessionID, pending: true, cancel: cancel}
+	state := &talkState{adapter: adapter, sessionID: session.SessionID, pending: true, cancel: cancel, continuous: continuous}
 	c.mu.Lock()
 	if !c.safety.TalkEnabled() || c.lookup(deviceID) != adapter {
 		c.mu.Unlock()
@@ -115,7 +126,7 @@ func (c *TalkController) Start(ctx context.Context, deviceID string) error {
 		return model.ErrDisabled
 	}
 	duration := c.config.TalkMaxDuration()
-	if duration > 0 {
+	if duration > 0 && !continuous {
 		state.expiresAt = time.Now().Add(duration)
 		state.timer = time.AfterFunc(duration, func() { c.stopInternal(deviceID, state) })
 	} else {
@@ -170,7 +181,7 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 		return model.ErrDisabled
 	}
 	err = sink.WriteTalkAudio(ctx, alaw)
-	if err == nil && c.config.TalkMaxDuration() == 0 {
+	if err == nil && (st.continuous || c.config.TalkMaxDuration() == 0) {
 		c.mu.Lock()
 		if c.active[id] == st {
 			c.armIdleTimer(id, st)

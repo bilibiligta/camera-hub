@@ -553,7 +553,7 @@ func (s *Server) handleAudioAlias(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTalkAlias 提供前端约定的 POST /api/v1/talk（开始/结束由 action 或 on 指定）。
-// 前端 source 字段同样忽略，授权只来自人工会话。
+// 播送来源只调整持续会话的空闲看门狗，仍必须通过真人管理员会话。
 func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 POST"))
@@ -597,7 +597,13 @@ func (s *Server) handleTalkAlias(w http.ResponseWriter, r *http.Request) {
 			}
 			ctx = context.WithValue(ctx, model.TalkModeKey{}, body.Mode)
 		}
-		if err := s.hub.Talk().Start(ctx, id); err != nil {
+		var startErr error
+		if body.Source == "web_ui_broadcast" {
+			startErr = s.hub.Talk().StartBroadcast(ctx, id)
+		} else {
+			startErr = s.hub.Talk().Start(ctx, id)
+		}
+		if err := startErr; err != nil {
 			recordDiagnostic("talk", "error", err.Error())
 			handleError(w, err)
 			return
