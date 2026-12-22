@@ -106,3 +106,24 @@ func TestRecordingSettings(t *testing.T) {
 		t.Fatal("时段应在重启后保留，总开关保持关闭")
 	}
 }
+
+func TestDeviceArchiveAccess(t *testing.T) {
+	server, auth, _ := newTestServer(t)
+	defer server.hub.Close()
+	header := adminHeader(t, auth)
+	body := `{"id":"cam-1","name":"camera","protocol":"rtsp","enabled":true,"rtsp_url":"rtsp://example.invalid/live","capabilities":{"record":true}}`
+	if w := doRequest(t, server, "POST", "/api/v1/devices", header, body); w.Code != 201 {
+		t.Fatalf("创建设备失败 %s", w.Body.String())
+	}
+	for _, tc := range []struct {
+		method, id, auth string
+		status           int
+	}{
+		{"GET", "cam-1", "", 401}, {"POST", "cam-1", header, 405}, {"GET", "missing", header, 404}, {"GET", "cam-1", header, 400},
+	} {
+		w := doRequest(t, server, tc.method, "/api/v1/devices/"+tc.id+"/archive", tc.auth, "")
+		if w.Code != tc.status {
+			t.Errorf("%s %s: %d", tc.method, tc.id, w.Code)
+		}
+	}
+}

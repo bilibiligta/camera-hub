@@ -247,6 +247,35 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 	id := parts[0]
 	if len(parts) == 2 {
 		switch parts[1] {
+		case "archive":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+				return
+			}
+			if err := requireAdmin(r); err != nil {
+				handleError(w, err)
+				return
+			}
+			adapter := s.hub.lookup(id)
+			if adapter == nil {
+				handleError(w, model.ErrNotFound)
+				return
+			}
+			reader, ok := adapter.(protocol.ArchiveReader)
+			if !ok {
+				handleError(w, model.ErrUnsupported)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+			defer cancel()
+			index, err := reader.DeviceArchive(ctx)
+			if err != nil {
+				handleError(w, err)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, index)
+			return
 		case "stream":
 			if r.Method != http.MethodGet {
 				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))

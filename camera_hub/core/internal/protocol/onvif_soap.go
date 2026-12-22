@@ -39,6 +39,18 @@ type onvifProfile struct {
 type onvifResponse struct {
 	XMLName  xml.Name
 	TopicSet eventTopics
+	Summary  *struct {
+		From  string `xml:"DataFrom"`
+		Until string `xml:"DataUntil"`
+		Count int    `xml:"NumberRecordings"`
+	} `xml:"Summary"`
+	RecordingItems []struct {
+		Token string `xml:"RecordingToken"`
+	} `xml:"RecordingItem"`
+	RecordingInformation *struct {
+		From  string `xml:"EarliestRecording"`
+		Until string `xml:"LatestRecording"`
+	} `xml:"RecordingInformation"`
 	Media    string `xml:"Capabilities>Media>XAddr"`
 	PTZ      string `xml:"Capabilities>PTZ>XAddr"`
 	Events   string `xml:"Capabilities>Events>XAddr"`

@@ -73,7 +73,8 @@
   function renderDevice(device, locked) {
     var p = policyFor(device.ID);
     var title = '<td><strong>' + u.esc(device.Name) + '</strong><div class="field-hint">' +
-      u.esc(device.ID) + '</div></td>';
+      u.esc(device.ID) + '</div>' +
+      (device.Protocol === 'onvif' ? button('archive',device.ID,'设备存储',!CH.auth.isAdmin()) : '') + '</td>';
     if (!p) return '<tr>' + title + '<td colspan="3">暂未加载录像策略，请刷新</td></tr>';
     var pct = p.quotaMB > 0 ? Math.round(100 * p.usedMB / p.quotaMB) : 0;
     return '<tr>' + title + '<td data-status="' + u.esc(device.ID) + '">' + stateCell(device, p, locked) + '</td>' +
@@ -169,6 +170,31 @@
       }
       CH.router.render();
     });
+  }
+
+  async function showArchive(btn, id) {
+    if (!CH.auth.requireAdmin('查看设备存储')) return;
+    if (CH.api.isDemo()) return u.toast('演示模式无法读取设备存储', 'warn');
+    btn.disabled = true;
+    btn.textContent = '读取中…';
+    function stamp(value) { return value ? u.esc(new Date(value).toLocaleString()) : '未知'; }
+    function range(item) { return stamp(item.from) + ' 至 ' + stamp(item.until); }
+    try {
+      var index = await CH.api.loadDeviceArchive(id);
+      if (!btn.isConnected || !CH.auth.isAdmin()) return;
+      var body = index.count ? '<p>设备报告 ' + Number(index.count) + ' 个录像通道</p>' : '<p>设备未返回录像。</p>';
+      if (index.from || index.until) body += '<p>总范围 ' + range(index) + '</p>';
+      (index.windows || []).forEach(function (item) {
+        body += '<p>通道 ' + Number(item.index) + ' · ' + range(item) + '</p>';
+      });
+      if (index.count > 8) body += '<p>最多展示前 8 个通道。</p>';
+      body += '<p class="field-hint">时间按浏览器时区显示，范围内可能有空档。设备存储可能是 SD 卡或录像机。' +
+        (index.replay_service ? '设备声明支持回放，尚未验证播放。' : '设备未声明回放服务。') + '</p>';
+      u.openModal({title:'设备存储',subtitle:CH.store.state.devices.find(function(d){return d.ID===id;})?.Name,
+        tone:'info', icon:'camera', body:body, danger:false, confirmText:'关闭'});
+    } catch (err) {
+      u.toast(err.status === 400 ? '设备未提供可用的 ONVIF 录像查询服务' : '设备存储读取失败，请检查连接和录像查询权限', 'warn');
+    } finally { btn.disabled=false; btn.textContent='设备存储'; }
   }
 
   function editPolicy(d, p) {
@@ -421,7 +447,8 @@
       if (data.page !== undefined) {
         page = Number(data.page);
         document.getElementById('record-archive').innerHTML = archiveHTML();
-      } else if (data.replay) replay(data.replay);
+      } else if (data.archive) showArchive(btn, data.archive);
+      else if (data.replay) replay(data.replay);
       else if (data.download) download(btn, data.download);
       else if (data.delete) removeRecording(data.delete);
       else {

@@ -359,6 +359,9 @@
       /* 事件历史快照：普通 JSON 接口，页面初始化用；/events 是 SSE 长连接，不可用于一次性加载 */
       loadEvents: function () { return read(ENDPOINTS.eventList); },
       loadSettings: function () { return read(ENDPOINTS.settings); },
+      loadDeviceArchive: function (id) {
+        return read(PREFIX + '/devices/' + encodeURIComponent(id) + '/archive', {timeoutMs:15000});
+      },
       loadRecordings: function () { return read(ENDPOINTS.recordings); },
       // 存储统计需遍历录像目录（可能在 NAS 上），放宽到 15 秒
       loadStorage: function () { return read(ENDPOINTS.recordStorage, { timeoutMs: 15000 }); },
