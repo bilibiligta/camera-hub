@@ -363,6 +363,9 @@
       loadDeviceArchive: function (id) {
         return read(PREFIX + '/devices/' + encodeURIComponent(id) + '/archive', {timeoutMs:15000});
       },
+      replayDeviceArchive: function (id, index) {
+        return read(PREFIX + '/devices/' + encodeURIComponent(id) + '/archive-play?index=' + encodeURIComponent(index), {timeoutMs:20000});
+      },
       loadRecordings: function () { return read(ENDPOINTS.recordings); },
       // 存储统计需遍历录像目录（可能在 NAS 上），放宽到 15 秒
       loadStorage: function () { return read(ENDPOINTS.recordStorage, { timeoutMs: 15000 }); },
@@ -481,3 +484,4 @@
   global.CH = global.CH || {};
   global.CH.api = api();
 })(window);
+

@@ -3,6 +3,8 @@ package protocol
 import (
 	"camera-hub/internal/model"
 	"context"
+	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -14,6 +16,10 @@ const (
 
 type ArchiveReader interface {
 	DeviceArchive(context.Context) (ArchiveIndex, error)
+}
+
+type ArchiveReplayReader interface {
+	ReplayArchive(context.Context, int) (string, error)
 }
 
 type ArchiveWindow struct {
@@ -110,4 +116,40 @@ func (a *ONVIFAdapter) DeviceArchive(ctx context.Context) (ArchiveIndex, error) 
 		out.Windows = append(out.Windows, win)
 	}
 	return out, nil
+}
+
+// ReplayArchive resolves one ONVIF recording to a platform relay URL. Tokens and
+// device credentials remain inside the adapter and are never returned to callers.
+func (a *ONVIFAdapter) ReplayArchive(ctx context.Context, index int) (string, error) {
+	if index < 1 || index > 8 || a.go2rtc == nil {
+		return "", model.ErrUnsupported
+	}
+	endpoints, err := a.archiveServices(ctx)
+	if err != nil || endpoints[recordingNS] == "" || endpoints[replayNS] == "" {
+		return "", model.ErrUnsupported
+	}
+	recordings, err := a.soap(ctx, endpoints[recordingNS], recordingNS+"/GetRecordings", `<rec:GetRecordings xmlns:rec="`+recordingNS+`"/>`)
+	if err != nil || len(recordings.RecordingItems) < index || recordings.RecordingItems[index-1].Token == "" {
+		return "", model.ErrNotFound
+	}
+	token := xmlEscape(recordings.RecordingItems[index-1].Token)
+	body := `<trp:GetReplayUri xmlns:trp="` + replayNS + `"><trp:RecordingToken>` + token +
+		`</trp:RecordingToken><trp:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream>` +
+		`<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trp:StreamSetup></trp:GetReplayUri>`
+	resp, err := a.soap(ctx, endpoints[replayNS], replayNS+"/GetReplayUri", body)
+	if err != nil || resp.URI == "" {
+		return "", model.ErrUnsupported
+	}
+	uri, err := a.deviceURL(resp.URI, true)
+	if err != nil {
+		return "", err
+	}
+	if a.username != "" && uri.User == nil {
+		uri.User = url.UserPassword(a.username, a.password)
+	}
+	name := a.device.ID + "-archive-" + strconv.Itoa(index)
+	if err := a.go2rtc.EnsureStream(ctx, name, uri.String()); err != nil {
+		return "", err
+	}
+	return a.go2rtc.StreamURL(name), nil
 }
