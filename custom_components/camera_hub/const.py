@@ -14,7 +14,7 @@ from urllib.parse import quote
 DOMAIN = "camera_hub"
 
 # 需要转发的平台
-PLATFORMS: list[str] = ["camera", "sensor", "button", "switch"]
+PLATFORMS: list[str] = ["camera", "sensor", "binary_sensor", "button", "switch"]
 
 # ---------- config entry 键 ----------
 CONF_BASE_URL = "base_url"            # camera-hub 根地址，如 http://10.0.0.5:8020

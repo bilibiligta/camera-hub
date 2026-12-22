@@ -48,6 +48,7 @@
 | camera | 每台设备一个摄像头 | 实时画面；流地址来自 `/embed/devices/{id}/stream` |
 | sensor | 最近事件 | state 为最近事件类型，属性含详情与最近 10 条 |
 | sensor | 事件总数 | 当前轮询窗口内事件条数 |
+| binary_sensor | 疑似婴儿哭声 | 本地或外部哭声事件在当前轮询窗口内存在时开启，仅作人工复核提醒 |
 | button | 对讲开 / 对讲关 | 按压式：按住开、松开关 |
 | button | 云台上/下/左/右/放大/缩小 | 按压式，单次 300ms，上限 2000ms |
 
@@ -124,7 +125,7 @@ data:
 
 1. 确认后端 `/api/v1/embed/devices` 用 embed token 可返回设备列表。
 2. 安装集成并重启 HA → 添加集成，填地址与令牌 → 应成功创建实例。
-3. 检查 `Developers Tools → States`：出现 `camera.*`、`sensor.camera_hub_*`、`button.camera_hub_*` 实体。
+3. 检查 `Developers Tools → States`：出现 `camera.*`、`sensor.camera_hub_*`、`binary_sensor.camera_hub_baby_cry` 和 `button.camera_hub_*` 实体。
 4. 打开摄像头实体，确认能出画面（或至少快照）。
 5. 把卡片加到仪表板，确认按 features 渲染。
 6. 点云台按钮 → 后端收到一次带 `direction`/`duration_ms` 的 POST。
@@ -151,6 +152,7 @@ custom_components/camera_hub/
 ├── config_flow.py       # 配置流程（含 options）
 ├── camera.py            # 摄像头实体
 ├── sensor.py            # 事件传感器
+├── binary_sensor.py     # 婴儿哭声辅助提醒
 ├── button.py            # 对讲/云台按压按钮
 ├── services.yaml        # 服务定义
 ├── strings.json         # 字符串

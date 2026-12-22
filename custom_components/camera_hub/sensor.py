@@ -72,7 +72,6 @@ async def async_setup_entry(
         [
             CameraHubLastEventSensor(runtime.coordinator),
             CameraHubEventCountSensor(runtime.coordinator),
-            CameraHubBabyCrySensor(runtime.coordinator),
         ]
     )
 
@@ -196,33 +195,3 @@ class CameraHubEventCountSensor(_BaseEventSensor):
     @property
     def native_value(self) -> int:
         return len(_events(self.coordinator))
-
-
-class CameraHubBabyCrySensor(_BaseEventSensor):
-    """婴儿哭声辅助提醒，供 HA 自动化读取，不代表安全判断。"""
-
-    _attr_name = "疑似婴儿哭声"
-    _attr_icon = "mdi:baby-face-outline"
-    _kind = "baby_cry"
-
-    def __init__(self, coordinator) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{DOMAIN}_baby_cry"
-
-    def _matching(self) -> list[dict[str, Any]]:
-        return [event for event in _events(self.coordinator) if str(event.get("type") or event.get("event_type")) == "baby_cry"]
-
-    @property
-    def native_value(self) -> str:
-        return "on" if _latest(self._matching()) else "off"
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        attrs = super().extra_state_attributes
-        latest = _latest(self._matching())
-        attrs["event_count"] = len(self._matching())
-        attrs["disclaimer"] = "仅为辅助提醒，请人工查看确认，不可作为安全保证"
-        if latest:
-            attrs["last_event"] = _summary(latest)
-            attrs["source"] = (latest.get("data") or {}).get("source") if isinstance(latest.get("data"), dict) else None
-        return attrs

@@ -32,20 +32,23 @@ assert not sensor.available
 data["events_available"] = True
 data["devices"] = []
 assert not sensor.available
-tree = ast.parse((root / "sensor.py").read_text(encoding="utf-8"))
+tree = ast.parse((root / "binary_sensor.py").read_text(encoding="utf-8"))
 tree.body = [item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))
-             and item.name in {"_summary", "_events", "_latest", "_BaseEventSensor", "CameraHubBabyCrySensor"}]
-scope = dict(CoordinatorEntity=Coordinator, SensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict)
-exec(compile(tree, "sensor.py", "exec"), scope)
+             and item.name == "CameraHubBabyCryBinarySensor"]
+scope = dict(CoordinatorEntity=Coordinator, BinarySensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict,
+             _events=lambda coordinator: coordinator.data.get("events", []),
+             _latest=lambda events: max(events, key=lambda e: str(e.get("timestamp", ""))) if events else None,
+             _summary=lambda event: {"type": event.get("type"), "device_id": event.get("device_id"), "timestamp": event.get("timestamp")})
+exec(compile(tree, "binary_sensor.py", "exec"), scope)
 cry_data = {"events": [
     {"device_id":"front","type":"motion","timestamp":"2026-01-01"},
     {"device_id":"front","type":"baby_cry","timestamp":"2026-01-02","data":{"source":"local-model"}},
     {"device_id":"yard","type":"baby_cry","timestamp":"2026-01-03","data":{"source":"external"}},
 ]}
-cry = scope["CameraHubBabyCrySensor"](SimpleNamespace(data=cry_data))
-assert cry.native_value == "on" and cry.extra_state_attributes["event_count"] == 2
+cry = scope["CameraHubBabyCryBinarySensor"](SimpleNamespace(data=cry_data))
+assert cry.is_on and cry.extra_state_attributes["event_count"] == 2
 assert cry.extra_state_attributes["last_event"]["device_id"] == "yard"
 assert "人工查看确认" in cry.extra_state_attributes["disclaimer"]
 cry_data["events"] = [{"type":"motion"}]
-assert cry.native_value == "off" and cry.extra_state_attributes["event_count"] == 0
+assert not cry.is_on and cry.extra_state_attributes["event_count"] == 0
 print("Sensor isolation and availability checks passed")
