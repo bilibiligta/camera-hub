@@ -437,7 +437,8 @@
             find.disabled = true;
             out.textContent = '正在等待设备响应…';
             try {
-              var result = await CH.api.discoverONVIF();
+              var target = (modal.querySelector('#dev-onvif_endpoint') || {}).value || '';
+              var result = await CH.api.discoverONVIF(target.indexOf('/') < 0 ? target : '');
               if (!find.isConnected) return;
               if (!result.ok || !result.data) throw new Error();
               var rows = result.data.addresses;

@@ -327,6 +327,12 @@ func (a *ONVIFAdapter) Close() error {
 // Discover 通过 WS-Discovery（UDP 组播）发现局域网内 ONVIF 设备，返回设备服务地址。
 // 仅使用本地组播，不访问任何云端服务。
 func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
+	return DiscoverAt(ctx, "", timeout)
+}
+
+// DiscoverAt 支持指定设备地址的单播探测，适用于 Tailscale、ZeroTier 或禁止组播的网络。
+// target 可填写 IP、主机名或带端口的地址，留空时使用标准 ONVIF 组播。
+func DiscoverAt(ctx context.Context, target string, timeout time.Duration) ([]string, error) {
 	connection, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return nil, fmt.Errorf("启动 ONVIF 发现失败: %w", err)
@@ -358,8 +364,17 @@ func Discover(ctx context.Context, timeout time.Duration) ([]string, error) {
 		`<a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>` +
 		`<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></e:Header>` +
 		`<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>`
-	target := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 3702}
-	if _, err := connection.WriteToUDP([]byte(probe), target); err != nil {
+	destination := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: 3702}
+	if strings.TrimSpace(target) != "" {
+		destination, err = net.ResolveUDPAddr("udp4", target)
+		if err != nil || destination.IP == nil {
+			return nil, fmt.Errorf("无效的 ONVIF 单播目标")
+		}
+		if destination.Port == 0 {
+			destination.Port = 3702
+		}
+	}
+	if _, err := connection.WriteToUDP([]byte(probe), destination); err != nil {
 		return nil, fmt.Errorf("发送 ONVIF 探测失败: %w", err)
 	}
 	seen := make(map[string]bool)
