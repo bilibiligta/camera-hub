@@ -122,7 +122,7 @@
     }
     function setVolume(value) {
       if (closed || !Number.isFinite(value)) return;
-      volume = Math.max(0, Math.min(100, value));
+      volume = Math.max(0, value);
       if (gain) gain.gain.value = volume / 100;
     }
     return { start: start, close: close, setVolume: setVolume };

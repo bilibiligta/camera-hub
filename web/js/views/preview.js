@@ -105,7 +105,7 @@
           CH.icon('mic') + '<span>按住说话</span>' +
         '</button>' +
         '<div class="ptt-status mt-3">麦克风未启用</div>' +
-        '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="talk-volume">对讲音量</label><span class="mono" id="talk-volume-label">' + s.settings.talkVolume + '%</span></div><input id="talk-volume" type="range" min="0" max="100" value="' + s.settings.talkVolume + '"' + (CH.auth.isAdmin() ? '' : ' disabled') + '></div>' +
+        '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="talk-volume">对讲音量</label><span class="mono" id="talk-volume-label">' + s.settings.talkVolume + '%</span></div><input id="talk-volume" type="number" min="0" step="1" value="' + s.settings.talkVolume + '"' + (CH.auth.isAdmin() ? '' : ' disabled') + '></div>' +
         (stopped ? '<div class="mt-3">' + CH.ui.infoHint(
           '当前已通过安全停用暂停对讲，恢复后可按住说话。', '', '对讲状态说明') +
           '<span class="small muted"> 对讲状态说明</span></div>' : '') +
@@ -435,7 +435,7 @@
     var vol = document.getElementById('talk-volume'); if (!vol) return;
     function adjust(save) {
       if (!current(view) || !CH.auth.isAdmin()) return;
-      var value = Math.max(0, Math.min(100, Math.round(Number(vol.value) || 0)));
+      var value = Math.max(0, Math.round(Number(vol.value) || 0));
       var label = document.getElementById('talk-volume-label');
       if (label) label.textContent = value + '%';
       if (talkSession?.view === view) talkSession.handle.setVolume?.(value);

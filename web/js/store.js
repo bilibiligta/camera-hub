@@ -91,7 +91,7 @@
   function talkLimits(v) {
     const {talkTimeoutSec, talkVolume = 35} = v;
     if (!Number.isInteger(talkTimeoutSec) || talkTimeoutSec < 0 || talkTimeoutSec > 3600 ||
-        !Number.isInteger(talkVolume) || talkVolume < 0 || talkVolume > 100) throw Error('invalid');
+        !Number.isInteger(talkVolume) || talkVolume < 0) throw Error('invalid');
     return {talkTimeoutSec, talkVolume};
   }
   function saveTalkLimits(values) {

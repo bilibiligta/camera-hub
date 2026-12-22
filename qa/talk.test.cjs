@@ -224,7 +224,7 @@ test('上传缓慢时只保留最近 200 ms，顺序发送且单包不超过 160
   const upload = deferred();
   const { session, state, emit, gain } = browser({ send: () => upload.promise, volume: 150 });
   assert.equal(await session.start(), true);
-  assert.equal(gain.gain.value, 1);
+  assert.equal(gain.gain.value, 1.5);
   for (let i = 1; i <= 10; i++) emit(i);
   assert.equal(state.packets.length, 1);
   upload.resolve();

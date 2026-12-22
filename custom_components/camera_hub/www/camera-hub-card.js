@@ -425,10 +425,10 @@ class CameraHubCardEditor extends HTMLElement {
     selector.value = cfg.device_id || '';
     selector.onchange = () => { if (selector.value) this._change('device_id',selector.value); };
     field('摄像头',selector);
-    for (const [key,label,def,max] of [['name','显示名称',''],['talk_volume','对讲音量 (%)',50,100],['talk_timeout','对讲秒数 (0 不限)',0,3600]]) {
+    for (const [key,label,def,max] of [['name','显示名称',''],['talk_volume','对讲音量 (%)',50],['talk_timeout','对讲秒数 (0 不限)',0,3600]]) {
       const input = document.createElement('input');
       input.type = max ? 'number' : 'text';
-      if (max) { input.min = 0; input.max = max; input.required = true; }
+      if (max !== undefined) { input.min = 0; input.max = max; input.required = true; }
       input.value = cfg[key] ?? def;
       input.onchange = () => { if (input.reportValidity()) this._change(key,max ? Number(input.value) : input.value); };
       field(label,input);
@@ -1134,7 +1134,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     }
     function setVolume(value) {
       if (closed || !Number.isFinite(value)) return;
-      volume = Math.max(0, Math.min(100, value));
+      volume = Math.max(0, value);
       if (gain) gain.gain.value = volume / 100;
     }
     return { start: start, close: close, setVolume: setVolume };
