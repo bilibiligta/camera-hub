@@ -29,7 +29,18 @@ func camera(id string, p model.Protocol) *fakeSource {
 	}
 }
 
-func (s *fakeSource) Device() *model.Device { return &s.device }
+func (s *fakeSource) Device() *model.Device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.device
+	return &d
+}
+func (s *fakeSource) setAudio(enabled bool) {
+	s.mu.Lock()
+	s.device.Capabilities.Audio = enabled
+	s.mu.Unlock()
+}
+func (s *fakeSource) setEnabled(enabled bool) { s.mu.Lock(); s.device.Enabled = enabled; s.mu.Unlock() }
 func (s *fakeSource) Events(ctx context.Context) (<-chan model.Event, error) {
 	s.mu.Lock()
 	s.subscriptions = append(s.subscriptions, ctx)
@@ -80,7 +91,8 @@ func (s *fakeSource) exitCount() int { return int(s.exited.Load()) }
 func inputsFor(sources ...*fakeSource) map[string]Input {
 	in := make(map[string]Input)
 	for _, s := range sources {
-		in[s.device.ID] = Input{Device: &s.device, Adapter: s, Relay: s}
+		d := s.Device()
+		in[d.ID] = Input{Device: d, Adapter: s, Relay: s}
 	}
 	return in
 }
@@ -143,7 +155,8 @@ func TestIndependentDeviceSubscriptions(t *testing.T) {
 		if len(out) != 1 || (<-out).Type != model.EventSound {
 			t.Fatal("retired source still emitting")
 		}
-		two.device.Enabled = false
+		two.setEnabled(false)
+		in["b"] = Input{Device: two.Device(), Adapter: two, Relay: two}
 		delete(in, "a")
 		syncJobs()
 		if r.Scheduled() != 0 || two.subscription(0).Err() == nil || replacement.subscription(0).Err() == nil {
@@ -222,7 +235,7 @@ func TestAnalysisReconfiguration(t *testing.T) {
 		}
 		r.SetEnabledInternal(true)
 		s := camera("test", model.ProtocolONVIF)
-		s.device.Capabilities.Audio = false
+		s.setAudio(false)
 		out := make(chan model.Event, 4)
 		cfg := model.AlgorithmConfig{Enabled: true, Model: "local-sound"}
 		syncJobs := func() {
@@ -233,7 +246,7 @@ func TestAnalysisReconfiguration(t *testing.T) {
 		if r.Scheduled() != 1 || s.registrationCount() != 0 {
 			t.Fatal("sound analysis started on silent camera")
 		}
-		s.device.Capabilities.Audio = true
+		s.setAudio(true)
 		syncJobs()
 		syncJobs()
 		if r.Scheduled() != 2 || s.registrationCount() != 1 {
