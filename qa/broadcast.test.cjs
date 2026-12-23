@@ -27,7 +27,7 @@ test('stereo with identical channels preserves mono gain',()=>{
  assert.deepEqual(encode(2),encode(1));
 });
 
-test('broadcast starts both devices before audio, isolates errors and appends files',async()=>{
+test('broadcast submits an immediate durable task instead of streaming from the page',async()=>{
  const elements={},calls=[];
  const document={
   getElementById(id){return elements[id]??={addEventListener(event,cb){this[event]=cb}};},
@@ -39,18 +39,17 @@ test('broadcast starts both devices before audio, isolates errors and appends fi
  }
  const hub={router:{register(n,v){this.view=v}},ui:{esc:String,fmtSize:String},auth:{requireAdmin:()=>true},
   store:{state:{devices:[]}},api:{
-   async talk(id,cmd){calls.push(id+cmd);return {ok:true}},
-   async sendAudio(id){calls.push(id+'audio');if(id==='a')throw Error('offline')}
+   async createBroadcastTask(payload){calls.push(payload);return {ok:true,data:{item:{id:'task-1'}}}},
+   async mediaLibrary(){return {items:[]}}, async broadcastTasks(){return {items:[]}}
   }};
  vm.runInNewContext(fs.readFileSync('web/js/views/broadcast.js','utf8'),{window:{CH:hub,AudioContext},AudioContext,AbortController,document,setTimeout,clearTimeout});
  hub.router.view.mount();
  const input=elements['broadcast-files'];
  input.files=['intro','body'].map(name=>({name,size:10,arrayBuffer:async()=>new ArrayBuffer(10)}));input.change();
  await elements['broadcast-start'].click();
- assert.deepEqual(calls.slice(0,2),['astart','bstart']);
- assert.equal(calls.filter(c=>c==='baudio').length,2);
- assert.deepEqual(calls.filter(c=>c.endsWith('stop')).sort(),['astop','bstop']);
- assert.match(elements['broadcast-status'].textContent,/1\/2.*offline/);
+ assert.equal(calls.length,1);
+ assert.deepEqual(Array.from(calls[0].device_ids),['a','b']);
+ assert.match(elements['broadcast-status'].textContent,/服务端/);
 });
 
 test('offline speech adds a clip without sending to a camera',async()=>{
