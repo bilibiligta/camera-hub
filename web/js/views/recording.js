@@ -99,8 +99,8 @@
         '<div class="event-title">' + u.esc(device ? device.Name : r.DeviceID) + ' · ' +
           u.esc(u.fmtDateTime(r.End || r.Start)) + ' · ' + fmtSize(r.SizeMB) + '</div>' +
         '<div class="event-desc" style="overflow-wrap:anywhere">' + u.esc(r.Source) + '</div>' +
-        '<div class="row mt-2">' + button('replay', r.ID, CH.icon('play') + '回放', CH.api.isDemo()) +
-          button('download', r.ID, CH.icon('download') + '导出', CH.api.isDemo()) +
+        '<div class="row mt-2">' + button('replay', r.ID, CH.icon('play') + '回放', false) +
+          button('download', r.ID, CH.icon('download') + '导出', false) +
           button('delete', r.ID, CH.icon('trash') + '删除', !CH.auth.isAdmin()) +
         '</div></div></div>';
     }).join('');
@@ -123,7 +123,7 @@
 
   function storageHTML() {
     var s = CH.store.state;
-    var used = s.storage.loading ? '统计中' : s.storage.available || s.demoMode ? fmtSize(s.storage.usedGB * 1024) : '暂无统计';
+    var used = s.storage.loading ? '统计中' : s.storage.available ? fmtSize(s.storage.usedGB * 1024) : '暂无统计';
     var hasAudio = s.recordPolicies.some(function (p) { return p.enabled && p.audio; });
     var audio = s.storage.loading || s.storage.policiesUnavailable ? '' :
       hasAudio ? '部分录像策略已允许录音。' : '当前设备策略默认只保存视频。';
@@ -153,7 +153,6 @@
   }
 
   function refresh() {
-    if (CH.api.isDemo()) { CH.router.render(); return Promise.resolve(); }
     var token = CH.api.getToken();
     if (!token || CH.auth.state.role === 'event') return Promise.resolve();
     var path = CH.store.state.settings.recordingPath;
@@ -174,7 +173,6 @@
 
   async function showArchive(btn, id) {
     if (!CH.auth.requireAdmin('查看设备存储')) return;
-    if (CH.api.isDemo()) return u.toast('演示模式无法读取设备存储', 'warn');
     btn.disabled = true;
     btn.textContent = '读取中…';
     function stamp(value) { return value ? u.esc(new Date(value).toLocaleString()) : '未知'; }
@@ -260,7 +258,7 @@
         }
         return CH.api.saveRecordPolicy(d.ID, patch).then(function (res) {
           if (!res.ok) { u.toast('保存失败，' + res.error, 'error'); return true; }
-          Object.assign(p, res.demo ? patch : CH.normalizeRecordPolicy(res.data));
+          Object.assign(p, CH.normalizeRecordPolicy(res.data));
           CH.router.render();
         });
       }
@@ -302,7 +300,6 @@
 
   function capture(btn, d, p) {
     if (!CH.auth.requireAdmin('控制录像')) return;
-    if (CH.api.isDemo()) { u.toast('演示模式无法录制视频', 'warn'); return; }
     var stopping = p.recording || p.starting;
     btn.disabled = true;
     btn.dataset.busy = 'true';
@@ -399,7 +396,7 @@
 
   // 轮询仅读取状态，不在每次刷新时遍历 NAS 或打断编辑。
   function poll(grid) {
-    if (!grid.isConnected || CH.api.isDemo()) return;
+    if (!grid.isConnected) return;
     CH.api.request('GET', '/api/v1/record/status').then(function (statuses) {
       if (!grid.isConnected) return;
       grid.querySelectorAll('[data-status]').forEach(function (cell) {
@@ -446,7 +443,7 @@
         document.getElementById('record-storage').innerHTML = storageHTML();
       });
     }
-    if (!CH.api.isDemo() && CH.api.getToken() && CH.auth.state.unlocked && CH.auth.state.role !== 'event') {
+    if (CH.api.getToken() && CH.auth.state.unlocked && CH.auth.state.role !== 'event') {
       pollTimer = setTimeout(function () { poll(grid); }, 2500);
       var missing = CH.store.state.storage.loading ? '' : CH.store.state.devices.filter(function (d) { return !policyFor(d.ID); })
         .map(function (d) { return d.ID; }).sort().join(',');

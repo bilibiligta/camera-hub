@@ -116,7 +116,7 @@
 
   async function refreshRecordData() {
     var api = CH.api, token = api.getToken(), path = CH.store.state.settings.recordingPath;
-    if (!token || api.isDemo() || !CH.auth.state.unlocked || CH.auth.state.role === 'event') return false;
+    if (!token || !CH.auth.state.unlocked || CH.auth.state.role === 'event') return false;
     var revision = ++recordRevision;
     var data = await loadRecordData();
     if (revision !== recordRevision || token !== api.getToken() || path !== CH.store.state.settings.recordingPath) return false;
@@ -159,11 +159,6 @@
 
   function loadFromBackend() {
     var api = CH.api;
-    if (api.isDemo()) {
-      CH.store.set({ demoMode: true, backendError: null }, 'change');
-      CH.router.render();
-      return Promise.resolve();
-    }
     var token = api.getToken();
     if (!token) return Promise.resolve();
     if (CH.auth.state.role === 'event') {
@@ -251,7 +246,7 @@
         }
       }
       applyAlgorithm(algoResp || (settings && settings.algorithms));
-      CH.store.set({ demoMode: false, backendError: null }, 'change');
+      CH.store.set({ backendError: null }, 'change');
       // 执行器闸门（云台/声音采集）不在启动时自动开启：保持冷启动与"恢复安全默认"后的全关承诺。
       // 需要时由管理员显式启用（POST /api/v1/safety {key,enabled:true}），物理动作仍依赖人工按压与硬上限。
       CH.safety.renderChrome();
@@ -261,7 +256,7 @@
       if (isFirstRunError(err)) {
         // 首启状态：不要显示成"后端连接失败"，直接弹出管理员账号设置向导
         CH.auth.markFirstRun();
-        CH.store.set({ demoMode: false, backendError: null }, 'change');
+        CH.store.set({ backendError: null }, 'change');
         CH.ui.toast('请先设置管理员账号以完成首次启动', 'warn');
         CH.safety.renderChrome();
         CH.router.render();
@@ -270,7 +265,7 @@
       }
       var message = String(err && err.message).indexOf('超时') >= 0 ?
         '设备列表请求超时，请检查后端连接' : '无法读取设备列表，请检查连接和登录状态';
-      CH.store.set({ demoMode: false, backendError: message }, 'change');
+      CH.store.set({ backendError: message }, 'change');
       CH.ui.toast('后端连接或鉴权失败：' + message, 'error');
       CH.safety.renderChrome();
       CH.router.render();
@@ -325,10 +320,10 @@
   var updating = false;
   async function poll() {
     var api = CH.api, token = api.getToken();
-    if (updating || document.hidden || api.isDemo() || !token || !CH.auth.state.unlocked) return;
+    if (updating || document.hidden || !token || !CH.auth.state.unlocked) return;
     updating = true;
     var page = CH.router.currentView();
-    function current() { return token === api.getToken() && !api.isDemo(); }
+    function current() { return token === api.getToken(); }
     var tasks = [api.loadEvents().then(function (events) {
       if (!current() || !Array.isArray(events)) return;
       var next = events.map(normalizeEvent).reverse();
@@ -375,14 +370,11 @@
   }
 
   function boot() {
-    CH.api.restoreDemoPreference();
-    if (/[?&]demo=1(?:&|$)/.test(global.location.search || '')) CH.api.setDemo(true);
     CH.api.setBase(CH.store.state.settings.apiBase || '');
-    if (!CH.api.isDemo()) {
-      CH.store.set({devices: [], events: [], recordings: [], recordPolicies: [], recordPlans: [],
-        selectedDeviceId: null, demoMode: false, storage: {available: false}, rulesUnavailable: true}, 'change');
-      CH.store.updateSettings({algorithmUnavailable: true});
-    }
+    // 首帧先清空为安全空态：本地存储不可信，只有后端真实会话数据才能填充。
+    CH.store.set({devices: [], events: [], recordings: [], recordPolicies: [], recordPlans: [],
+      selectedDeviceId: null, storage: {available: false}, rulesUnavailable: true}, 'change');
+    CH.store.updateSettings({algorithmUnavailable: true});
     CH.auth.bindHeaderButton();
     // 首次设置与后续登录成功后均刷新后端数据
     CH.auth.onSetupSuccess(function () { return loadFromBackend(); });
@@ -391,7 +383,7 @@
     initBadge();
     CH.router.bind();
     CH.router.render();
-    CH.auth.restore().then(function (ok) { if (ok || CH.api.isDemo()) return loadFromBackend(); });
+    CH.auth.restore().then(function (ok) { if (ok) return loadFromBackend(); });
     global.setInterval(poll, 5000);
   }
 

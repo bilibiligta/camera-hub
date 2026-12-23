@@ -16,7 +16,7 @@
       return '<span class="status-pill is-stopped">执行器已停用 · 仅查看</span>';
     }
     return '<span class="status-pill">' +
-      (CH.api.isDemo() ? '演示模式 · 未连接后端' : role) + '</span>';
+      role + '</span>';
   }
 
   function allActuatorsDisabled() {
@@ -53,9 +53,7 @@
             automationEnabled: false
           });
           CH.store.set({ talkActiveDeviceId: null, lastAction: '已停用所有执行器' }, 'safety');
-          CH.ui.toast(res && res.demo
-            ? '演示模式：界面已切换为停用状态，指令未下发设备'
-            : '已停用云台、对讲、声音采集与录像', 'warn');
+          CH.ui.toast('已停用云台、对讲、声音采集与录像', 'warn');
           CH.router.render();
         });
       }
@@ -86,9 +84,7 @@
             automationEnabled: false
           });
           CH.store.set({ talkActiveDeviceId: null, lastAction: '已恢复安全默认状态' }, 'safety');
-          CH.ui.toast(res && res.demo
-            ? '演示模式：已恢复界面安全默认，指令未下发设备'
-            : '已恢复手动对讲，录像和自动化仍关闭', 'ok');
+          CH.ui.toast('已恢复手动对讲，录像和自动化仍关闭', 'ok');
           CH.router.render();
         });
       }
@@ -104,11 +100,6 @@
         banner.innerHTML = CH.icon('alert') +
           '<span><strong>后端连接失败：</strong>' + CH.ui.esc(CH.store.state.backendError) +
           '。写操作不会生效，请检查连接后重试。</span>';
-      } else if (CH.api.isDemo()) {
-        banner.hidden = false;
-        banner.classList.add('is-safe');
-        banner.innerHTML = CH.icon('info') +
-          '<span><strong>演示模式：</strong>数据为演示用途，控制指令不会下发到真实设备。</span>';
       } else {
         banner.hidden = true;
       }

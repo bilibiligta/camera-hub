@@ -500,7 +500,7 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         !/(?:go2rtc WebRTC 信令返回状态码\s*4\d\d\b|unauthorized|invalid username or password|disabled by safety policy)/i.test(err.message);
     }
     // fetch 的网络错误是 TypeError。api.js 把自己的超时转换为 status 0，
-    // 但演示模式和无效 URL 也使用 0，不能把所有无状态码的错误都当成超时。
+    // 但无效 URL 也使用 0，不能把所有无状态码的错误都当成超时。
     return err.name === 'TypeError' || err.name === 'NetworkError' || err.name === 'TimeoutError' ||
       err.message === 'WebRTC 信令超时';
   }
@@ -575,7 +575,6 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     function stillSelected() {
       if (disposed || current !== player || video.isConnected === false || container.isConnected === false) return false;
       if (CH.api.getToken && (!token || token !== CH.api.getToken())) return false;
-      if (CH.api.isDemo && CH.api.isDemo()) return false;
       var state = CH.store && CH.store.state;
       if (!state) return true;
       if (opts.gbChannel) return !state.gb28181 || state.gb28181.enabled;
@@ -1078,7 +1077,6 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
     }
 
     async function connect() {
-      if (CH.api.isDemo()) return true;
       if (!global.isSecureContext) throw new Error('当前页面不安全。请用受信任的 HTTPS 地址打开，远程电脑上的 localhost 指向电脑本身。');
       var policy = document.permissionsPolicy || document.featurePolicy;
       if (policy && policy.allowsFeature && !policy.allowsFeature('microphone')) throw new Error('嵌入页未获麦克风权限，请在新标签页打开 Camera Hub 的 HTTPS 地址');

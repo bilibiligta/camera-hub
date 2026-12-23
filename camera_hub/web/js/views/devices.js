@@ -180,7 +180,6 @@
   // 向导只维护当前这一次登录。保留原表单及编辑目标，取消后忽略所有迟到响应。
   function openXiaomiLoginWizard(form, button) {
     if (button.disabled || !CH.auth.requireAdmin('登录小米账号')) return;
-    if (CH.api.isDemo()) return CH.ui.toast('演示模式不登录小米账号', 'warn');
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var signal = controller ? controller.signal : undefined;
     var closed = false;
@@ -574,7 +573,7 @@
             if (res.status === 403 || res.status === 401) return fail('请使用管理员账号登录后重试');
             return fail('未能确认保存结果，请刷新设备列表后重试');
           }
-          CH.ui.toast((res.demo ? '演示模式：' : '') + (editing ? '设备已更新' : '设备已添加'), 'ok');
+          CH.ui.toast(editing ? '设备已更新' : '设备已添加', 'ok');
           return reloadDevices();
         });
       }
@@ -595,7 +594,7 @@
         if (!CH.auth.requireAdmin('删除设备')) return true;
         return CH.api.deleteDevice(d.ID).then(function (res) {
           if (!res.ok) { CH.ui.toast('删除失败，请检查连接和管理员权限', 'error'); return true; }
-          CH.ui.toast((res.demo ? '演示模式：' : '') + '设备已删除', 'warn');
+          CH.ui.toast('设备已删除', 'warn');
           return reloadDevices();
         });
       }
@@ -603,7 +602,6 @@
   }
 
   function reloadDevices() {
-    if (CH.api.isDemo()) { CH.router.render(); return Promise.resolve(null); }
     var token = CH.api.getToken();
     return CH.api.loadDevices().then(function (list) {
       if (token !== CH.api.getToken()) return;

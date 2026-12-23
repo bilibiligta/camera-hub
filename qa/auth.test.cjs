@@ -318,7 +318,7 @@ test('其他标签页登录、退出时清空数据并校验新身份，忽略�
   assert.equal(p.CH.auth.state.unlocked, false);
 });
 
-test('缺失令牌的响应、存储失败和演示模式都不授予管理员权限', async () => {
+test('缺失令牌的响应和存储失败都不授予管理员权限', async () => {
   const p = page();
   p.header.click();
   p.submit();
@@ -332,9 +332,6 @@ test('缺失令牌的响应、存储失败和演示模式都不授予管理员�
   await flush();
   assert.equal(p.CH.auth.isAdmin(), false);
   assert.equal(p.CH.api.getToken(), '');
-  p.CH.api.setDemo(true);
-  p.header.click();
-  await p.CH.auth.restore();
   assert.equal(p.requests.length, 2);
   assert.equal(p.refreshes.length, 0);
 });

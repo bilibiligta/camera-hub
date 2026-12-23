@@ -10,7 +10,10 @@ function editor(audioRecord, schedule) {
     ui:{openModal:m=>modal=m, switchHTML:()=>'', toast:()=>{}},
     auth:{requireAdmin:()=>true},
     store:{subscribe(){}, state:{settings:{audioRecord},storage:{},devices:[{ID:'a'}],recordPolicies:[policy]}},
-    api:{isDemo:()=>true, async saveRecordPolicy(id,patch){saved=patch; return {ok:true,demo:true}}},
+    // 本用例只断言提交给后端的策略载荷；getToken 返回空串让 refresh() 早退，
+    // 避免把与策略编辑无关的列表加载带进来。
+    normalizeRecordPolicy:p=>p,
+    api:{getToken:()=>'', async saveRecordPolicy(id,patch){saved=patch; return {ok:true,data:patch}}},
     router:{register(name,view){this.view=view},render(){}}
   };
   const document={querySelector:()=>({}),getElementById:()=>({addEventListener(type,fn){if(type==='click')click=fn}})};

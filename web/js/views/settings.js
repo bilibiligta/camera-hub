@@ -79,11 +79,6 @@
             '<button class="button" type="button" id="auth-open">' + CH.icon('key') + '使用用户名密码登录</button>' +
             (CH.auth.state.firstRun ? '<button class="button" type="button" id="auth-setup">' + CH.icon('shield') + '首次设置管理员账号</button>' : '') +
           '</div>' +
-          '<div class="setting-row mt-3" style="padding-left:0;padding-right:0">' +
-            '<div class="setting-text"><strong>离线演示模式</strong>' +
-              '<p>切换后将重新加载页面。演示模式展示示例数据，不向设备发送控制指令。</p></div>' +
-            CH.ui.switchHTML('demo-mode', '启用', CH.api.isDemo(), '', false) +
-          '</div>' +
           '<div class="mt-3">' + CH.ui.infoHint(
             '角色分离：管理员可操作执行器与设置；仅查看 / 仅事件不可写。' +
             '账号由后端校验，退出登录后清除本机会话。', '', '账号与角色说明') +
@@ -102,7 +97,7 @@
       '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + diagnostics + grants + auth +
       (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad"><p class="small muted">导出文件不包含密码、令牌或其他敏感凭据。导入后敏感凭据保持不变。</p><div class="row"><button class="button" type="button" id="config-export">导出配置</button><button class="button" type="button" id="config-import">导入配置</button><input id="config-import-file" type="file" accept="application/json" hidden></div></div></section>' : '') +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
-      ' · ' + (CH.api.isDemo() ? '演示模式（未连接后端）' : s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
+      ' · ' + (s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
   }
 
@@ -118,7 +113,7 @@
       if (!res.ok) throw new Error();
       CH.store.updateSettings(patch);
       el.checked = enabled;
-      u.toast((res.demo ? '演示模式下' : '') + label + (enabled ? '已开启' : '已关闭'), 'ok');
+      u.toast(label + (enabled ? '已开启' : '已关闭'), 'ok');
     } catch (_) {
       if (token === CH.api.getToken()) u.toast(label + '保存失败，请检查连接和管理员权限', 'error');
     } finally {
@@ -174,8 +169,8 @@
       var changed = CH.store.state.settings.recordingPath !== saved;
       field.value = saved;
       CH.store.updateSettings({recordingPath: saved});
-      u.toast(res.demo ? '演示模式下已更新目录' : '录像存储路径已保存', 'ok');
-      if (changed && !res.demo) {
+      u.toast('录像存储路径已保存', 'ok');
+      if (changed) {
         // 相同文件名在新目录可指向不同分片，切换路径时立即丢弃旧目录的列表。
         CH.store.set({storage: {available: false, loading: true}, recordings: [], recordPolicies: []}, 'storage');
         var refreshed = await CH.refreshRecordData();
@@ -300,15 +295,6 @@
     var recordingPathBtn = document.getElementById('recording-path-save');
     if (recordingPathBtn) recordingPathBtn.addEventListener('click', savePath);
 
-    var demo = document.getElementById('demo-mode');
-    demo.addEventListener('change', function () {
-      CH.api.setDemo(demo.checked);
-      var url = new URL(global.location.href);
-      url.searchParams.delete('demo');
-      global.history.replaceState(null, '', url.href);
-      global.location.reload();
-    });
-
     var restoreBtn = document.getElementById('settings-restore');
     if (restoreBtn) restoreBtn.addEventListener('click', CH.safety.restore);
     var exportBtn = document.getElementById('config-export'); var importBtn = document.getElementById('config-import'); var importFile = document.getElementById('config-import-file');
@@ -321,4 +307,3 @@
 
   CH.router.register('settings', { title: '设置', render: render, mount: mount });
 })(window);
-

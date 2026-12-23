@@ -128,7 +128,8 @@ features:
 | `features` | 逗号分隔的功能列表；省略=全部，空串=不渲染任何块 |
 | `theme` | `auto` / `light` / `dark` |
 | `base` | API 基址，默认相对路径 |
-| `demo` | `1` = 演示模式（不发任何请求） |
+
+> v1.7.31 起移除 `demo` 参数：嵌入页一律请求真实后端，未连接时显示错误态而不是占位数据。
 
 > ⚠️ token 走 URL 会留在浏览器历史/Referer。**在 HA 里请用形态一**，不要直接在 HA 的 iframe 卡片里带 token——HA 集成会由后端代理注入令牌，规避这个问题。
 
@@ -151,7 +152,7 @@ features:
 
 **属性**：`device`、`features`、`token`、`base`、`theme`，语义与 iframe 参数一致。卡片用 Shadow DOM 封装样式，不污染宿主页面；支持 `--ch-*` CSS 变量覆盖主题。
 
-`web/embed-demo.html` 是无需后端的占位演示页，可直接打开查看两种形态的布局。
+> v1.7.31 起移除 `demo` 属性与 `web/embed-demo.html` 演示页：组件只连真实后端。
 
 ---
 

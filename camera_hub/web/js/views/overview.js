@@ -16,7 +16,7 @@
     return statTile('camera', '已注册视频流', online + ' <small>/ ' + s.devices.length + ' 台</small>', '播放时确认画面') +
         statTile('bell', '近 24 小时事件', String(todayEvents) + ' <small>条</small>', '仅提醒，需人工确认') +
         '<a class="card stat-tile recording-link" href="#/recording"><div class="stat-label">' + CH.icon('play') + '本地录像</div><div class="stat-value">查看录像 →</div></a>' +
-        statTile('storage', '录像目录占用', s.storage.loading ? '统计中' : s.storage.available || s.demoMode ? size : '暂无统计',
+        statTile('storage', '录像目录占用', s.storage.loading ? '统计中' : s.storage.available ? size : '暂无统计',
           '录像目录下所有分片的大小，单台设备的容量上限见录像管理。');
   }
 

@@ -121,7 +121,6 @@ function browser(opts = {}) {
     disconnect() { state.disconnected++; }
   }
   const api = {
-    isDemo: () => !!opts.demo,
     async talk(id, action) {
       assert.equal(id, 'synthetic');
       state.calls.push(action);
@@ -154,15 +153,12 @@ function browser(opts = {}) {
   return { session, state, emit, gain, track, open };
 }
 
-test('演示及非安全页面不会请求麦克风', async () => {
-  const demo = browser({ demo: true });
-  assert.equal(await demo.session.start(), true);
-  demo.session.close();
-  assert.equal(demo.state.permission, 0);
-  assert.deepEqual(demo.state.calls, []);
+test('非安全页面不会请求麦克风', async () => {
   const blocked = browser({ secure: false });
   await assert.rejects(blocked.session.start(), /HTTPS/);
   assert.equal(blocked.state.contexts, 0);
+  assert.equal(blocked.state.permission, 0);
+  assert.deepEqual(blocked.state.calls, []);
 });
 
 test('松手后才允许麦克风，立即停止迟到的音轨且不请求设备', async () => {

@@ -351,7 +351,7 @@
         throw new Error('云台动作失败');
       }
       if (!current(target.view) || !ptzGates().allowed) { ptzRelease('cancel'); return; }
-      ptzSetStatus((res.demo ? '演示模式：' : '') + '正在' + target.cfg.label + '，松开即停');
+      ptzSetStatus('正在' + target.cfg.label + '，松开即停');
     } catch (_) {
       if (ptzTarget !== target) return;
       target.view.ptzError = '云台动作失败，请检查设备或稍后再试';

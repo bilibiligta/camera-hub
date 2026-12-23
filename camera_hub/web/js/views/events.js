@@ -185,7 +185,7 @@
           if (token !== CH.api.getToken()) return;
           if (!res.ok) throw new Error();
           CH.store.state.eventRules = rules;
-          u.toast((res.demo ? '演示模式下' : '') + (sw.checked ? '已开启提醒' : '已关闭提醒'), 'ok');
+          u.toast(sw.checked ? '已开启提醒' : '已关闭提醒', 'ok');
         } catch (_) {
           if (token !== CH.api.getToken()) return;
           sw.checked = !current[key] || current[key].enabled;

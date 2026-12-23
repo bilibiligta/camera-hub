@@ -93,7 +93,6 @@ function browser(opts = {}) {
       store: opts.store,
       api: {
         getToken: opts.getToken,
-        isDemo: opts.isDemo,
         async webrtcSignal(id, offer, channel, profile) {
           signals.push([id, offer, channel, profile]);
           return opts.signal ? opts.signal(signals.length) : 'answer';
@@ -533,7 +532,7 @@ test('鉴权、禁用、4xx、显式取消和本地配置错误均不触发自�
   for (const error of [400,401,403,404,408,409,422,429,499].map(code => signalError(code)).concat([
     signalError(502, '{"error":"go2rtc WebRTC 信令返回状态码 401"}'),
     signalError(503, 'disabled by safety policy'), signalError(503, 'unauthorized'),
-    signalError(0, '无效的本地接口地址'), signalError(0, '演示模式不支持实时画面'),
+    signalError(0, '无效的本地接口地址'),
     Object.assign(new Error(), {name:'AbortError'}), new Error('private-upstream-detail')
   ])) {
     const b = browser({signal() { throw error; }});

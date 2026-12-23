@@ -5,13 +5,12 @@
  *   <camera-hub-card device="device-YOUR_YARD" features="live,ptz,talk,record,algo,alarm"
  *                    theme="auto" base="" token=""></camera-hub-card>
  *
- * 属性：device / features / token / base / theme / demo
+ * 属性：device / features / token / base / theme
  *   - token：嵌入令牌。仅作为属性读入内存，请求时放进 Authorization 头，
  *             绝不写 localStorage/sessionStorage，也不在页面任何位置回显。
  *             HA 内请改用集成卡片（令牌由 HA 后端保管并代理注入，不经 URL/属性）；
  *             本组件用于脱离 HA 的独立嵌入，此时才需要传 token。
  *   - features：live,ptz,talk,record,algo,alarm 逗号分隔；省略=全部，空串=无。
- *   - demo：出现该属性（或值 1/true）时纯占位演示，不发网络请求。
  *
  * 自包含策略：Shadow DOM 内注入全部样式（EMBED_CSS 复用设计令牌，支持 --ch-* 覆盖）。
  * 渲染逻辑复用 js/embed-core.js：页面已有 CH.embedCore 就直接用；否则按本文件自身
@@ -96,14 +95,12 @@
         if (!self._style.textContent) self._style.textContent = core.EMBED_CSS;
         self._disposeInstance();
         var featuresValue = self.getAttribute('features');
-        var demoValue = self.getAttribute('demo');
         self._instance = core.mount(self._mountPoint, {
           token: self.getAttribute('token') || '',
           device: self.getAttribute('device') || '',
           features: featuresValue === null ? undefined : featuresValue,
           theme: self.getAttribute('theme') || 'auto',
-          base: self.getAttribute('base') || '',
-          demo: demoValue !== null && (demoValue === '' || demoValue === '1' || demoValue === 'true')
+          base: self.getAttribute('base') || ''
         });
       }).catch(function (err) {
         if (seq !== self._seq || !self.isConnected) return;
@@ -114,7 +111,7 @@
     }
   }
 
-  CameraHubCard.observedAttributes = ['device', 'features', 'token', 'base', 'theme', 'demo'];
+  CameraHubCard.observedAttributes = ['device', 'features', 'token', 'base', 'theme'];
 
   global.CameraHubCard = CameraHubCard;
   if (global.customElements && !global.customElements.get('camera-hub-card')) {

@@ -65,7 +65,6 @@
     }
 
     async function connect() {
-      if (CH.api.isDemo()) return true;
       if (!global.isSecureContext) throw new Error('当前页面不安全。请用受信任的 HTTPS 地址打开，远程电脑上的 localhost 指向电脑本身。');
       var policy = document.permissionsPolicy || document.featurePolicy;
       if (policy && policy.allowsFeature && !policy.allowsFeature('microphone')) throw new Error('嵌入页未获麦克风权限，请在新标签页打开 Camera Hub 的 HTTPS 地址');

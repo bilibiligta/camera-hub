@@ -118,8 +118,7 @@
       device: String(o.device == null ? '' : o.device),
       features: normalizeFeatures(o.features),
       theme: theme,
-      base: normalizeBase(o.base),
-      demo: !!o.demo
+      base: normalizeBase(o.base)
     };
   }
 
@@ -133,43 +132,6 @@
 
   function createApi(cfg) {
     var prefix = cfg.base + '/api/v1/embed';
-
-    // 演示模式：不发任何网络请求，返回占位数据，便于无后端预览
-    if (cfg.demo) {
-      var now = Date.now();
-      var demoDevices = [
-        { id: 'device-YOUR_YARD', name: '院内云台', protocol: 'onvif' },
-        { id: 'device-YOUR_DOORBELL', name: '入户门铃', protocol: 'rtsp' }
-      ];
-      var demoEvents = [
-        { type: 'baby_cry', device_id: 'device-YOUR_YARD', timestamp: new Date(now - 3 * 60000).toISOString(), data: { summary: '疑似哭声提醒，请人工查看确认' } },
-        { type: 'human', device_id: 'device-YOUR_DOORBELL', timestamp: new Date(now - 12 * 60000).toISOString(), data: { summary: '画面中出现人形，请人工查看确认' } },
-        { type: 'motion', device_id: 'device-YOUR_YARD', timestamp: new Date(now - 26 * 60000).toISOString(), data: { summary: '画面出现移动变化，请人工查看确认' } },
-        { type: 'area_intrusion', device_id: 'device-YOUR_DOORBELL', timestamp: new Date(now - 58 * 60000).toISOString(), data: { summary: '警戒区域有变化，请人工查看确认' } }
-      ];
-      var demoRecordings = [
-        { id: 'rec-YOUR-0001', device_id: 'device-YOUR_YARD', start: new Date(now - 3600000).toISOString(), end: new Date(now - 3500000).toISOString(), size_mb: 142, source: '计划录像' },
-        { id: 'rec-YOUR-0002', device_id: 'device-YOUR_YARD', start: new Date(now - 7200000).toISOString(), end: new Date(now - 7000000).toISOString(), size_mb: 96, source: '事件录像' }
-      ];
-      return {
-        isDemo: true,
-        devices: function () { return Promise.resolve(demoDevices); },
-        stream: function () { return Promise.resolve({ url: 'webrtc://<camera-host>/<webrtc-path>（演示占位）', profile: 'main' }); },
-        ptz: function () { return Promise.resolve({ ok: true, demo: true }); },
-        ptzStop: function () { return Promise.resolve({ ok: true, demo: true }); },
-        play: function () { return Promise.resolve({ url: 'http(s)://<replay-host>/<record-name>（演示回放地址）' }); },
-        playAt: function () { return Promise.resolve({ url: 'http(s)://<replay-host>/<record-name>（演示回放地址）' }); },
-        talk: function () { return Promise.resolve({ ok: true, demo: true }); },
-        recordings: function (id) {
-          var list = demoRecordings.filter(function (r) { return pick(r, ['device_id', 'DeviceID', 'deviceId']) === id; });
-          return Promise.resolve(list.length ? list : demoRecordings);
-        },
-        events: function (id) {
-          var list = demoEvents.filter(function (e) { return pick(e, ['device_id', 'DeviceID', 'deviceId']) === id; });
-          return Promise.resolve(list.length ? list : demoEvents);
-        }
-      };
-    }
 
     function doRequest(url, method, body) {
       var opts = { method: method, headers: { 'Accept': 'application/json' }, credentials: 'same-origin' };
@@ -207,7 +169,6 @@
     function request(method, path, body) { return doRequest(prefix + path, method, body); }
     function enc(id) { return encodeURIComponent(String(id || '')); }
     return {
-      isDemo: false,
       devices: function () { return request('GET', '/devices'); },
       stream: function (id) { return request('GET', '/devices/' + enc(id) + '/stream'); },
       ptz: function (id, direction, durationMs) {
@@ -519,12 +480,12 @@
     };
 
     root.innerHTML = '';
+    // 未指定设备时显示占位文案；真实设备名由 /devices 结果回填。
     var shell = global.document.createElement('div');
-    shell.className = 'embed-root' + (cfg.demo ? ' is-demo' : '');
+    shell.className = 'embed-root';
     shell.setAttribute('data-theme', cfg.theme);
     var header = '<div class="embed-header">' +
-      '<div class="row"><span class="badge badge-primary badge-dot">' + icon('camera') + ' 摄像头中心 · 嵌入卡片</span>' +
-      (cfg.demo ? '<span class="badge badge-warn">演示占位</span>' : '') + '</div>' +
+      '<div class="row"><span class="badge badge-primary badge-dot">' + icon('camera') + ' 摄像头中心 · 嵌入卡片</span></div>' +
       '<div class="embed-device-name">' + esc(state.deviceName) + '</div>' +
       '<div class="embed-device-id mono">' + esc(state.deviceId || '自动选择第一个设备') + '</div></div>';
     var blocksHtml = cfg.features.map(function (f) {
@@ -603,7 +564,7 @@
               : pick(data, ['url', 'URL', 'stream_url', 'StreamURL', 'webrtc_url']);
             state.streamProfile = pick(data, ['profile', 'Profile', 'stream_profile']) || 'main';
             setBody('live', renderLive(state));
-            setBadge('live', api.isDemo ? '演示' : '占位', 'info');
+            setBadge('live', '占位', 'info');
           }).catch(function (err) {
             if (err && err.status === 403) hideBlock('live');
             else setBody('live', errorBody(err));

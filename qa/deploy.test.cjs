@@ -38,14 +38,15 @@ function fixture(t) {
 
 test('sync selects production sources only', () => {
   for (const name of ['core/go.mod', 'core/go.sum', 'core/internal/gb28181/bridge.go',
-    'web/js/talk-worklet.js', 'web/js/views/preview.js', 'web/css/tokens.css', 'web/embed-demo.html']) {
+    'web/js/talk-worklet.js', 'web/js/views/preview.js', 'web/css/tokens.css', 'web/embed.html']) {
     assert.ok(sync.allowed(name), name)
   }
   for (const name of ['core/settings.json', 'core/config.yaml', 'core/internal/record/retention_test.go',
     'core/internal/.backup/main.go', 'core/internal/backup/main.go', 'web/injected.html',
     'web/js/secret.js', 'web/js/tokens.js', 'web/js/.hidden/app.js', 'web/js/app.test.js',
     'web/js/../credentials.js', 'web/js/config/auth.js', 'web/js/views/baby.js.bak',
-    'web/js/tmp/debug.js', 'web/js/config.js', 'web/js/auth.log', 'web/js/recordings.mp4']) {
+    'web/js/tmp/debug.js', 'web/js/config.js', 'web/js/auth.log', 'web/js/recordings.mp4',
+    'web/embed-demo.html']) {
     assert.equal(sync.allowed(name), false, name)
   }
 })

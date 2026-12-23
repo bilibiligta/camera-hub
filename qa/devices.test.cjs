@@ -100,7 +100,7 @@ function page(protocol, overrides = {}, device = {}) {
     auth: { isAdmin: () => true, requireAdmin: () => true },
     WebRTCPlayer: { isAudioEnabled: () => false },
     api: {
-      isDemo: () => false, getToken: () => 'session-a', loadDevices: async () => [],
+      getToken: () => 'session-a', loadDevices: async () => [],
       createDevice: async config => { saved.push(['create', structuredClone(config)]); return {ok: true}; },
       updateDevice: async (id, config) => { saved.push(['update', id, structuredClone(config)]); return {ok: true}; },
       xiaomiLogin: async config => { logins.push(structuredClone(config)); return {ok: true}; },

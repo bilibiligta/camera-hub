@@ -111,7 +111,7 @@
       if (token !== CH.api.getToken()) return;
       if (!res.ok) { u.toast(res.error || '算法配置保存失败', 'error'); return; }
       CH.applyAlgorithm(Object.assign({}, config, res.data));
-      u.toast((res.demo ? '演示模式下' : '') + (config.enabled ? '算法配置已保存' : '本地分析已关闭'), 'ok');
+      u.toast(config.enabled ? '算法配置已保存' : '本地分析已关闭', 'ok');
     } catch (_) {
       if (token === CH.api.getToken()) u.toast('算法配置保存失败，请检查连接和管理员权限', 'error');
     } finally {

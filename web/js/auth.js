@@ -53,7 +53,7 @@
   }
 
   function current(ticket) {
-    return !CH.api.isDemo() && revision === ticket.revision && CH.api.getToken() === ticket.token;
+    return revision === ticket.revision && CH.api.getToken() === ticket.token;
   }
 
   function reload() {
@@ -103,7 +103,7 @@
   }
 
   function markFirstRun() {
-    if (CH.api.isDemo() || state.firstRun) return;
+    if (state.firstRun) return;
     clearSession(true);
   }
 
@@ -112,7 +112,7 @@
   }
 
   function handleUnauthorized() {
-    if (CH.api.isDemo() || state.firstRun) return;
+    if (state.firstRun) return;
     if (!state.unlocked && !CH.api.getToken()) {
       if (!dialog) openModal('login');
       return;
@@ -125,7 +125,7 @@
   }
 
   async function restore() {
-    if (CH.api.isDemo() || dialog) return false;
+    if (dialog) return false;
     var request = ++restoreVersion, ticket = snapshot();
     function valid() { return request === restoreVersion && current(ticket); }
     try {
@@ -169,10 +169,6 @@
 
   function openModal(mode) {
     if (dialog) return dialog.close;
-    if (CH.api.isDemo()) {
-      CH.ui.toast('请先退出离线演示模式并重新加载页面', 'warn');
-      return;
-    }
     var setup = state.firstRun || (mode === 'setup' && !state.configured);
     var body =
       '<div>' + CH.ui.infoHint(
@@ -279,7 +275,7 @@
   }
 
   function logout() {
-    if (dialog || !state.unlocked || CH.api.isDemo()) return;
+    if (dialog || !state.unlocked) return;
     return showDialog('logout', {
       title: '退出登录？',
       body: '<p>将结束本机预览和控制，并清除本机会话与页面数据。</p>',
@@ -318,7 +314,7 @@
 
   // 另一个标签页退出或切换账号后，先清空旧页面，再校验共享存储中的新身份。
   global.addEventListener('storage', function (event) {
-    if (CH.api.isDemo() || (event.key !== null && event.key !== 'camera-hub-session')) return;
+    if (event.key !== null && event.key !== 'camera-hub-session') return;
     if ((event.newValue || '') !== CH.api.getToken()) return;
     discardView();
     emit();

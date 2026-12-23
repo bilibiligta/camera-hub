@@ -58,8 +58,7 @@ async function browser(page, opts = {}) {
   const storage = new Map();
   const window = {
     localStorage: {getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v)},
-    location: {search: '', href: 'https://example.invalid/?demo=1&color=light#/settings', reload() { b.reloaded = true; }},
-    history: { replaceState(_data, _title, url) { b.replaced = url; } },
+    location: {search: '', href: 'https://example.invalid/?color=light#/settings', reload() { b.reloaded = true; }},
     setInterval(fn, delay) { assert.equal(delay, 5000); b.poll = fn; },
     CH: { icon: () => '', deviceCard: () => '', WebRTCPlayer: {isAudioEnabled: () => false} }
   };
@@ -76,7 +75,6 @@ async function browser(page, opts = {}) {
   scripts[1].runInContext(ctx);
   const CH = b.CH = window.CH;
   const api = CH.api = {
-    restoreDemoPreference() {}, isDemo() { return b.demo; }, setDemo(value) { b.demo = value; },
     setBase() {}, getToken() { return b.token; },
     loadDevices: async () => [{id: 'one', name: '门口 <一>', enabled: true, capabilities: {audio: true, record: true}}],
     loadEvents: async () => b.events,
@@ -334,15 +332,6 @@ test('无需单独开启对讲', async () => {
   assert.equal(b.CH.store.defaultSettings().talkEnabled,true);
 });
 
-test('切换演示模式清理查询参数并重载，避免真实和示例数据混用', async () => {
-  const b = await browser('settings');
-  b.el('demo-mode').checked = true;
-  b.el('demo-mode').fire('change');
-  assert.equal(b.demo, true);
-  assert.equal(b.reloaded, true);
-  assert.equal(b.replaced, 'https://example.invalid/?color=light#/settings');
-});
-
 test('目录占用和单设备配额独立，初次加载保留不足 1 MB 的分片', async () => {
   const b = await browser('recording');
   assert.match(b.el('record-devices').innerHTML, /256 KB \/ 4 MB/);
@@ -359,7 +348,7 @@ test('目录占用和单设备配额独立，初次加载保留不足 1 MB 的�
   assert.match(b.html, /录像目录总占用.*2 MB/);
 });
 
-test('统计接口失败不误报零用量或演示额度', async () => {
+test('统计接口失败不误报零用量', async () => {
   const b = await browser('recording', {api: {loadStorage: async () => { throw new Error(); }}});
   assert.match(b.el('record-storage').innerHTML, /暂无统计/);
   assert.match(b.view('overview'), /暂无统计/);

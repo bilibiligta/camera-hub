@@ -1,4 +1,4 @@
-/* REST 客户端：默认连接真实后端，显式开关才进入离线演示模式
+/* REST 客户端：始终连接真实后端，不存在离线演示模式
  * 所有地址均为相对路径，源码不含任何真实地址、会话标识或凭据。
  * V2：认证改为用户名/密码（会话标识由后端签发），新增设备 CRUD / 算法配置 / 录像路径。
  */
@@ -8,7 +8,7 @@
   var PREFIX = '/api/v1';
   var SESSION_KEY = 'camera-hub-session';
   var LEGACY_TOKEN_KEY = 'camera-hub-token'; // 仅用于迁移旧会话标识，界面文案已统一为"会话"
-  var DEMO_KEY = 'camera-hub-demo';
+  var LEGACY_DEMO_KEY = 'camera-hub-demo'; // 旧版本遗留的演示开关键，启动时一次性清除
 
   var ENDPOINTS = {
     setup: PREFIX + '/setup',
@@ -54,7 +54,6 @@
     webrtc: function (id) { return PREFIX + '/devices/' + encodeURIComponent(id) + '/webrtc'; }
   };
 
-  var demo = false;
   var base = '';
 
   function storageGet(key) {
@@ -93,13 +92,9 @@
     return base + path;
   }
 
-  function setDemo(value) {
-    demo = !!value;
-    if (demo) storageSet(DEMO_KEY, '1'); else storageRemove(DEMO_KEY);
-  }
-
-  function restoreDemoPreference() {
-    setDemo(storageGet(DEMO_KEY) === '1');
+  /* 旧版本可能残留演示开关，升级后一次性清除，避免界面停在假数据上 */
+  function purgeLegacyDemo() {
+    storageRemove(LEGACY_DEMO_KEY);
   }
 
   function apiError(message, status) {
@@ -162,18 +157,14 @@
   }
 
   function read(path, options) {
-    if (demo) return Promise.resolve(null);
     return request('GET', path, undefined, options);
   }
 
   function write(method, path, body, payload, options) {
-    if (demo) {
-      return Promise.resolve({ ok: true, demo: true, data: payload || null });
-    }
     return request(method, path, body, options).then(function (data) {
-      return { ok: true, demo: false, data: data };
+      return { ok: true, data: data };
     }).catch(function (err) {
-      return { ok: false, demo: false, error: err.message, status: err.status || 0, data: payload || null };
+      return { ok: false, error: err.message, status: err.status || 0, data: payload || null };
     });
   }
 
@@ -181,9 +172,6 @@
    * 不能复用 request()，因为后者强制 JSON 序列化与 JSON 解析；这里需要纯文本交换。
    * 地址始终是同源相对路径，由 camera-hub 后端转发到本机 go2rtc，浏览器无需直连服务器内网地址。 */
   async function webrtcSignal(id, sdp, gbChannel, profile, caller) {
-    if (demo) {
-      throw apiError('演示模式不支持实时画面', 0);
-    }
     var url = apiURL(gbChannel ? PREFIX + '/gb28181/channels/' + encodeURIComponent(gbChannel) + '/webrtc'
       : ENDPOINTS.webrtc(id) + (profile === 'sub' ? '?profile=sub' : ''));
     var opts = {
@@ -240,13 +228,12 @@
   }
 
   function session() {
-    if (demo) return Promise.resolve({ authenticated: false, role: 'view', demo: true });
     return request('GET', ENDPOINTS.authSession, undefined, {skipAuthChallenge:true});
   }
 
   async function mediaRequest(id, download, signal) {
     var token = getToken();
-    if (!token || demo) throw apiError('请先登录', 401);
+    if (!token) throw apiError('请先登录', 401);
     var path = ENDPOINTS.recordingsDelete(id) + (download ? '?download=1' : '');
     var res = await fetch(apiURL(path), {
       headers: { Authorization: 'Bearer ' + token }, credentials: 'same-origin', cache: 'no-store',
@@ -304,13 +291,12 @@
       calls.push({ key: 'record', promise: write('POST', ENDPOINTS.settings, recording) });
     }
     if (!calls.length) {
-      return Promise.resolve({ ok: true, demo: demo, localOnly: localOnly, data: null });
+      return Promise.resolve({ ok: true, localOnly: localOnly, data: null });
     }
     return Promise.all(calls.map(function (c) { return c.promise; })).then(function (results) {
       var failed = results.filter(function (r) { return !r.ok; });
       return {
         ok: failed.length === 0,
-        demo: !!results.find(function (r) { return r.demo; }),
         localOnly: localOnly,
         data: results.map(function (r) { return r.data; }),
         error: failed.length ? failed.map(function (r) { return r.error; }).join('；') : ''
@@ -342,9 +328,6 @@
     return {
       ENDPOINTS: ENDPOINTS,
       setBase: setBase,
-      isDemo: function () { return demo; },
-      setDemo: setDemo,
-      restoreDemoPreference: restoreDemoPreference,
       getToken: getToken,
       setToken: setToken,
       clearToken: clearToken,
@@ -381,7 +364,6 @@
       /* 小米账号登录：直接用 request 以保留 401 携带的验证码/二次验证信息。
        * 成功 resolve；需要验证时 reject 的 err.status=401 且 err.detail 含 captcha/verify_phone 等。 */
       xiaomiLogin: function (payload, signal) {
-        if (demo) return Promise.resolve({ok:false, error:'演示模式不连接小米服务'});
         // skipAuthChallenge：401 表示"需要验证码/二次验证"，不是本平台会话失效
         return request('POST', ENDPOINTS.xiaomiLogin, payload, { skipAuthChallenge: true, signal:signal, timeoutMs:25000 }).then(function (data) {
           return { ok: true, data: data };
@@ -409,12 +391,11 @@
       /* 仅在用户显式执行需要该执行器的动作时按需开启对应闸门（cold start 全关，不在启动时自动开）。
        * keys 省略时开启 ptz+audio；安全停锁存时后端拒绝，不重试。 */
       enableActuatorGates: function (keys) {
-        if (demo) return Promise.resolve({ ok: true, demo: true });
         var list = Array.isArray(keys) && keys.length ? keys : ['ptz', 'audio'];
         return Promise.all(list.map(function (key) {
           return write('POST', ENDPOINTS.safety, { key: key, enabled: true });
         })).then(function (results) {
-          return { ok: results.every(function (r) { return r.ok; }), demo: false };
+          return { ok: results.every(function (r) { return r.ok; }) };
         });
       },
 
@@ -437,12 +418,12 @@
         return write('POST', ENDPOINTS.talk, { device_id: id, on: start, mode: mode || undefined, source: source || 'web_ui_manual' }, null, {timeoutMs: 12000});
       },
       speech: function (text, voice, signal) {
-        if (demo || !getToken()) return Promise.reject(apiError('请先登录真实设备平台', 401));
+        if (!getToken()) return Promise.reject(apiError('请先登录真实设备平台', 401));
         return request('POST', PREFIX + '/broadcast/speech', {text: text, voice: voice}, {audio: true, timeoutMs: 16000, signal: signal});
       },
       sendAudio: async function (id, frame, signal) {
         var token = getToken();
-        if (demo || !token) throw apiError('请先登录', 401);
+        if (!token) throw apiError('请先登录', 401);
         var response = await fetch(apiURL(ENDPOINTS.talkById(id) + '/audio'), {
           mode: 'same-origin', redirect: 'error', cache: 'no-store',
           method: 'POST', credentials: 'same-origin', signal: signal, body: frame,
@@ -475,13 +456,12 @@
         });
       },
       deleteRecording: function (id) {
-        if (demo) return Promise.resolve({ ok: true, demo: true, data: null });
         return write('DELETE', ENDPOINTS.recordingsDelete(id));
       }
     };
   }
 
   global.CH = global.CH || {};
+  purgeLegacyDemo();
   global.CH.api = api();
 })(window);
-

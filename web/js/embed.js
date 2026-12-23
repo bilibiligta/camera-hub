@@ -7,7 +7,6 @@
  *   features live,ptz,talk,record,algo,alarm 逗号分隔；省略=全部，空串=无
  *   theme    auto（默认）/ light / dark
  *   base     API 基址，默认相对路径（同源部署时留空）
- *   demo     值为 1 时进入纯占位演示，不发任何网络请求
  *
  * 使用场景：本独立页用于脱离 HA 的嵌入场景；HA 内请使用集成卡片（令牌由 HA 后端保管并代理注入，
  * 不经过 URL），两者互不引用。独立嵌入时 token 走 URL 会留在浏览器历史，属于已知取舍。
@@ -36,8 +35,7 @@
       device: q.get('device') || '',
       features: featuresValue === null ? undefined : featuresValue,
       theme: theme,
-      base: q.get('base') || '',
-      demo: q.get('demo') === '1'
+      base: q.get('base') || ''
     });
   }
 
