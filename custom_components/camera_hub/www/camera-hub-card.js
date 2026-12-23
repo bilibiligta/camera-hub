@@ -200,7 +200,6 @@ class CameraHubCard extends HTMLElement {
     this._media = createCardMedia({
       ui: { toast },
       api: {
-        isDemo: () => false,
         webrtcSignal: (_, offer) => call('offer', offer),
         talk: async (_, action) => {
           try { await call(action); return {ok:true}; }
@@ -300,7 +299,6 @@ class CameraHubCard extends HTMLElement {
     this._replay?.dispose();
     this._replayMedia?.WebRTCPlayer.dispose();
     const media = createCardMedia({api:{
-      isDemo: () => false,
       webrtcSignal: (_, payload) => this._hass.callWS({
         type:'camera_hub/media', action:'offer', device_id:device, payload, session, recording
       })
