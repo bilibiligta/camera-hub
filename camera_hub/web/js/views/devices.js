@@ -136,9 +136,9 @@
       '<div class="section-title">设备（' + list.length + '）</div>' +
       (list.length ? '<div class="grid grid-auto">' + list.map(function (d) { return deviceCard(d, false); }).join('') + '</div>'
         : CH.ui.emptyState('没有匹配的设备', '换个协议或关键词试试，或点击「添加设备」', 'search')) +
-      '<div class="mt-4">' + CH.ui.noteBox(
+      '<div class="mt-4"><div class="note-box is-info"><span>' +
         '设备配置以受限权限（0600）保存在<strong>本机 /data</strong>，编辑时接入字段留空保留原值。小米账号登录和设备发现需要连接小米云。' +
-        '所有设备<strong>默认静音</strong>，可在实时画面或此处按设备切换。', 'info') + '</div>';
+        '所有设备<strong>默认静音</strong>，可在实时画面或此处按设备切换。</span></div></div>';
   }
 
   /* GB28181 服务器信息卡：本程序作为国标服务器时，展示供设备端填写的注册参数。
@@ -173,8 +173,7 @@
       '<span class="badge badge-primary">已启用</span></div>' +
       '<div class="gb-columns"><dl class="key-value">' + dl + '</dl><div class="gb-units">' + channels + '</div></div>' +
       '<dialog id="gb-dialog"><div class="row"><button class="button" type="button" data-gb-close>关闭预览</button><button class="button" type="button" data-gb-sound>开启预览声音</button></div><div class="player-stage"></div></dialog>' +
-      '<div class="mt-2">' + CH.ui.infoHint('密码由加载项配置注入，不在此显示。选择已注册通道加入设备列表后可进行录像、云台和对讲。告警只产生提醒。', '', '国标服务器说明') +
-        '<span class="small muted"> 说明</span></div>' +
+      '<p class="field-hint mt-2">密码由加载项配置注入，不在此显示。选择已注册通道加入设备列表后可进行录像、云台和对讲。告警只产生提醒。</p>' +
       '</section>';
   }
 

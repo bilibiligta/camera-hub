@@ -57,6 +57,9 @@
   CH.localDetection = localDetection;
   CH.eventItem = eventItem;
 
+  // 来源语义：设备原生上报 = 设备自己推上来的告警；平台本地分析 = 本程序按画面/声音自行判断后的提醒。
+  var ORIGIN_LABELS = {native: '设备原生上报', local: '平台本地分析', unknown: '来源未标注'};
+
   function origin(e) {
     if (localDetection(e) || e.Data?.source === 'local-model') return 'local';
     if (e.Type === 'gb28181_alarm' || e.Data?.source) return 'native';
@@ -66,16 +69,23 @@
   function observed() {
     var state = CH.store.state;
     return state.devices.map(function (device) {
-      var kinds = new Set();
+      var native = new Set(), local = new Set();
       state.events.forEach(function (e) {
-        if (e.DeviceID === device.ID && origin(e) === 'native') kinds.add(CH.store.eventType(e.Type)?.label || e.Type);
+        if (e.DeviceID !== device.ID) return;
+        var kind = origin(e);
+        var label = CH.store.eventType(e.Type)?.label || e.Type;
+        if (kind === 'native') native.add(label);
+        else if (kind === 'local') local.add(label);
       });
       var topics = (state.settings.eventTopics || {})[device.ID];
       var declared = Array.isArray(topics) ? topics.map(function (kind) { return CH.store.eventType(kind)?.label; }).filter(Boolean) : [];
       var status = (state.settings.eventSubscriptions || {})[device.ID];
       var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[status];
-      var text = kinds.size ? '已收到 ' + Array.from(kinds).join('、')
-        : device.Capabilities?.Events ? '已配置事件，近期无上报' : '近期无上报';
+      var parts = [];
+      if (native.size) parts.push('设备原生 ' + Array.from(native).join('、'));
+      if (local.size) parts.push('本地分析 ' + Array.from(local).join('、'));
+      var text = parts.length ? '已收到 ' + parts.join('；')
+        : device.Capabilities?.Events ? '已订阅，近期无上报' : '近期无上报';
       return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + (declared.length ? '设备声明 ' + declared.join('、') + ' · ' : '') + text) + '</span></div>';
     }).join('');
   }
@@ -89,7 +99,7 @@
       (state.devices.length ? '<select id="events-device" aria-label="按设备筛选" style="width:auto;max-width:100%">' +
         option('', '全部设备', deviceFilter) + state.devices.map(function (d) { return option(d.ID, d.Name, deviceFilter); }).join('') + '</select>' : '') +
       '<select id="events-source" aria-label="按来源筛选" style="width:auto">' +
-        [['','全部来源'],['native','设备上报'],['local','本地检测'],['unknown','其他来源']].map(function (v) { return option(v[0], v[1], sourceFilter); }).join('') +
+        [['','全部来源'],['native',ORIGIN_LABELS.native],['local',ORIGIN_LABELS.local],['unknown',ORIGIN_LABELS.unknown]].map(function (v) { return option(v[0], v[1], sourceFilter); }).join('') +
       '</select></div>';
   }
 
@@ -138,7 +148,7 @@
       '<div class="event-layout"><div>' + filters(s) + '<div class="row" style="margin-bottom:12px;flex-wrap:wrap">' + chips + '</div>' +
       '<section class="card"><div class="event-feed" id="events-feed">' + feed() + '</div></section>' +
       '</div><div>' + (eventOnly || !s.devices.length ? '' :
-        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">设备声明来自 ONVIF 事件主题，不代表检测已开启。已收到仅统计近期实际告警。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
+        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">设备原生上报指设备自己推送上来的告警；平台本地分析指本程序按画面或声音自行判断后生成的提醒（如移动侦测、声音侦测），两者来源不同但都会在左侧事件流中出现。设备声明来自 ONVIF 事件主题，不代表检测已开启。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
   }
 
   function mount() {

@@ -450,7 +450,7 @@ test('事件中心组合筛选设备和来源，近期设备上报排除本地�
   source.value='local'; source.fire('change');
   assert.match(feed.innerHTML,/77%/);
   assert.doesNotMatch(feed.innerHTML,/ONVIF/);
-  assert.doesNotMatch(b.el('events-observed').innerHTML,/声音/);
+  assert.match(b.el('events-observed').innerHTML,/本地分析 声音检测/);
   assert.match(b.el('events-observed').innerHTML,/已收到/);
 });
 
@@ -474,6 +474,6 @@ test('ONVIF 声明的主题与已收到的事件分开展示', async () => {
   b.algorithm.event_topics = {one:['human','unknown']};
   await b.poll();
   const card = b.el('events-observed').innerHTML;
-  assert.match(card,/设备声明 人形识别 · 已收到 移动侦测/);
+  assert.match(card,/设备声明 人形识别 · 已收到 设备原生 移动侦测/);
   assert.doesNotMatch(card,/unknown/);
 });

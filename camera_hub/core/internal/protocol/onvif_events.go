@@ -164,8 +164,17 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 	case "initialized", "deleted":
 		return model.Event{}, false
 	}
+	// 部分设备把人员/徘徊/声音/越线结果作为通用 Motion 主题的 Data 字段。
+	// 仅对明确阳性字段细化已经识别的主题，避免把未知主题误升级为告警。
+	var specificKind model.EventType
 	for _, item := range n.Message.Data {
-		switch strings.ToLower(strings.TrimSpace(item.Name)) {
+		name := strings.ToLower(strings.TrimSpace(item.Name))
+		active := false
+		switch strings.ToLower(strings.TrimSpace(item.Value)) {
+		case "true", "1", "active", "on", "yes", "detected":
+			active = true
+		}
+		switch name {
 		case "ismotion", "state", "ismotiondetected", "isactive", "active", "alarm", "logicalstate",
 			"isinside", "isdetected", "detected", "ishuman", "issounddetected", "isloitering", "islinecrossed":
 			switch strings.ToLower(strings.TrimSpace(item.Value)) {
@@ -173,6 +182,22 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 				return model.Event{}, false
 			}
 		}
+		if !active || specificKind != "" {
+			continue
+		}
+		switch name {
+		case "ishuman":
+			specificKind = model.EventHuman
+		case "isloitering":
+			specificKind = model.EventLoiter
+		case "issounddetected":
+			specificKind = model.EventSound
+		case "islinecrossed":
+			specificKind = model.EventLineCross
+		}
+	}
+	if specificKind != "" {
+		kind = specificKind
 	}
 	when, err := time.Parse(time.RFC3339, strings.TrimSpace(n.Message.Timestamp))
 	if err != nil {
