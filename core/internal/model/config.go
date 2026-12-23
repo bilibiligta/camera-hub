@@ -70,6 +70,7 @@ func SupportedAlgorithmModel(model string) bool {
 
 // NormalizeAlgorithm 把算法配置归一化到安全默认；非法动作一律回退为 notify。
 func NormalizeAlgorithm(cfg AlgorithmConfig) AlgorithmConfig {
+	cfg.Model = strings.Join(AlgorithmModels(cfg), ",")
 	if cfg.Confidence <= 0 || cfg.Confidence > 1 {
 		cfg.Confidence = 0.7
 	}

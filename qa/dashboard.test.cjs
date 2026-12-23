@@ -147,7 +147,7 @@ test('分析结果区分原生上报、外部哭声与本地帧差和音量得�
   assert.match(b.html, /本地音量检测 · 检测得分 91%/);
   assert.match(b.html, /外部哭声提醒/);
   assert.match(b.html, /已调度 3 个任务，含设备告警订阅/);
-  assert.match(b.html, /1 台设备符合条件/);
+  assert.match(b.html, /1 台设备并行分析/);
   assert.doesNotMatch(b.html, /XM 设备上报|外部原文|63%|baby-dnd|baby-cooldown/);
 });
 
@@ -187,6 +187,14 @@ test('算法保存只接受提醒动作，使用服务端返回值且不会重�
   assert.equal(b.CH.store.state.settings.algorithmScheduled, 4);
   assert.equal(b.renders, renders);
   assert.equal(b.el('algo-save').disabled, false);
+});
+
+test('算法配置可以同时保存多个本地检测模型', async () => {
+  const b = await browser('baby');
+  b.el('algo-model').value = 'local-motion,local-sound';
+  await b.el('algo-save').fire('click');
+  assert.equal(b.writes[0].model, 'local-motion,local-sound');
+  assert.equal(b.CH.store.state.settings.algorithmModel, 'local-motion,local-sound');
 });
 
 test('配置保存失败保留草稿，退出会话后迟到的成功响应不污染当前会话', async () => {
