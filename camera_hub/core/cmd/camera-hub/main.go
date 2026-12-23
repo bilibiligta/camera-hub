@@ -112,6 +112,9 @@ func main() {
 	// 国标平台端（SIP UAS）默认关闭；启动失败只影响国标能力，不影响 RTSP/ONVIF 等主流程。
 	// 安全约束：国标服务只做视频接入与点流，告警只转提醒，不驱动任何执行器。
 	apiServer := api.NewServer(hub, auth, webDir)
+	// 定时广播执行器：进程内特权路径，只有到点的 scheduled 任务会被认领；
+	// 不对外暴露新接口，也不放宽任何 HTTP 鉴权。生命周期跟随进程 ctx。
+	apiServer.StartBroadcastExecutor(ctx)
 	cfg.GB28181, err = apiServer.LoadGBPreferences(filepath.Join(filepath.Dir(cfg.SettingsFile), "gb-server.json"), cfg.GB28181)
 	if err != nil {
 		log.Print("国标网页配置无效，暂停注册服务，请在设置页恢复部署配置")

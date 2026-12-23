@@ -17,6 +17,8 @@ func newTestServer(t *testing.T) (*Server, *Authenticator, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := model.DefaultConfig()
+	// 广播数据目录由录像目录的父目录推导；指向临时目录，避免测试写到真实 /data。
+	cfg.Record.Dir = filepath.Join(dir, "recordings")
 	cfg.DevicesFile = filepath.Join(dir, "devices.json")
 	cfg.SettingsFile = filepath.Join(dir, "settings.json")
 	cfg.Go2RTC.APIURL = ""

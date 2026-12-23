@@ -35,15 +35,22 @@ type Server struct {
 	embedTokens *EmbedTokenManager
 	// gb28181 是可选的国标平台服务；默认 nil 时相关接口返回 404。
 	gb28181 GB28181Service
+	// broadcastMedia 是广播音频文件库；broadcastTasks 是广播任务记录。
+	// 两者只做存储与记录，不驱动任何执行器，因此不构成新的动作入口。
+	broadcastMedia *broadcastMediaStore
+	broadcastTasks *broadcastTaskStore
 }
 
 // NewServer 构造 HTTP 服务。
 func NewServer(hub *Hub, auth *Authenticator, staticDir string) *Server {
+	dataDir := broadcastDataDir(hub.config)
 	return &Server{
-		hub:       hub,
-		auth:      auth,
-		staticDir: staticDir,
-		xiaomiPTZ: hub.xiaomiPTZ,
+		hub:            hub,
+		auth:           auth,
+		staticDir:      staticDir,
+		xiaomiPTZ:      hub.xiaomiPTZ,
+		broadcastMedia: newBroadcastMediaStore(dataDir),
+		broadcastTasks: newBroadcastTaskStore(dataDir),
 	}
 }
 
@@ -71,6 +78,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/audio/", s.authRequired(s.handleAudio))
 	mux.HandleFunc("/api/v1/audio", s.authRequired(s.handleAudioAlias))
 	mux.HandleFunc("/api/v1/broadcast/speech", s.authRequired(s.handleSpeech))
+	// 广播媒体库与任务记录：只存文件与状态；播送动作仍由持人工会话的前端发起。
+	mux.HandleFunc("/api/v1/broadcast/media", s.authRequired(s.handleBroadcastMedia))
+	mux.HandleFunc("/api/v1/broadcast/media/", s.authRequired(s.handleBroadcastMediaItem))
+	mux.HandleFunc("/api/v1/broadcast/tasks", s.authRequired(s.handleBroadcastTasks))
+	mux.HandleFunc("/api/v1/broadcast/tasks/", s.authRequired(s.handleBroadcastTaskItem))
 	mux.HandleFunc("/api/v1/talk/", s.authRequired(s.handleTalk))
 	mux.HandleFunc("/api/v1/talk", s.authRequired(s.handleTalkAlias))
 	mux.HandleFunc("/api/v1/record/", s.authRequired(s.handleRecord))

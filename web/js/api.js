@@ -26,6 +26,10 @@
     audioById: function (id) { return PREFIX + '/audio/' + encodeURIComponent(id); },
     talk: PREFIX + '/talk',
     talkById: function (id) { return PREFIX + '/talk/' + encodeURIComponent(id); },
+    broadcastMedia: PREFIX + '/broadcast/media',
+    broadcastMediaItem: function (id) { return PREFIX + '/broadcast/media/' + encodeURIComponent(id); },
+    broadcastTasks: PREFIX + '/broadcast/tasks',
+    broadcastTask: function (id) { return PREFIX + '/broadcast/tasks/' + encodeURIComponent(id); },
     recordings: PREFIX + '/recordings',
     recordingsDelete: function (id) {
       // id 为完整相对路径 <deviceId>/<file>，逐段编码以保留路径分隔符
@@ -248,6 +252,106 @@
     return res;
   }
 
+  /* 广播媒体库的音频是二进制，且必须带会话标识读取。
+   * 不能复用 request()：后者强制 JSON 解析，也不适合大块音频体。
+   * 整段音频会读进内存交给解码器，因此设 15 秒上限，避免弱网时页面一直挂着。 */
+  function broadcastMediaBlob(id, signal) {
+    var token = getToken();
+    if (!token) return Promise.reject(apiError('请先登录', 401));
+    var url;
+    try { url = apiURL(ENDPOINTS.broadcastMediaItem(id)); } catch (err) { return Promise.reject(err); }
+    var opts = {
+      headers: { Authorization: 'Bearer ' + token },
+      credentials: 'same-origin', cache: 'no-store', mode: 'same-origin', redirect: 'error'
+    };
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 15000) : null;
+    function cancel() { controller.abort(); }
+    if (controller) {
+      opts.signal = controller.signal;
+      if (signal && signal.aborted) cancel();
+      else if (signal) signal.addEventListener('abort', cancel, { once: true });
+    } else if (signal) opts.signal = signal;
+    return fetch(url, opts)
+      .then(function (res) {
+        // 会话在下载途中失效时按未授权处理，避免把错误内容当音频解码。
+        if (res.status === 401 && token === getToken() && global.CH && global.CH.auth &&
+            typeof global.CH.auth.handleUnauthorized === 'function') {
+          global.CH.auth.handleUnauthorized();
+        }
+        if (!res.ok) {
+          throw apiError(res.status === 404 ? '音频已从媒体库移除' : '无法读取媒体库音频', res.status);
+        }
+        return res.blob();
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') throw apiError('读取媒体库音频超时', 0);
+        throw err;
+      })
+      .finally(function () {
+        if (timer) clearTimeout(timer);
+        if (controller && signal) signal.removeEventListener('abort', cancel);
+      });
+  }
+
+  /* 上传走 multipart：boundary 必须由浏览器自己生成，所以不能复用 request() 的 JSON 分支，
+   * 也不能手动设 Content-Type。失败一律转成 {ok:false,error,status}，页面只负责显示中文原因。 */
+  function uploadMedia(file, signal) {
+    var token = getToken();
+    if (!token) return Promise.resolve({ ok: false, error: '请先登录', status: 401 });
+    var url;
+    try { url = apiURL(ENDPOINTS.broadcastMedia); } catch (err) {
+      return Promise.resolve({ ok: false, error: err.message, status: 0 });
+    }
+    // FormData 是宿主全局（与 fetch/AbortController 同级），不挂在 window 上，不能写 global.FormData。
+    var form = new FormData();
+    form.append('file', file, (file && file.name) || 'audio');
+    var opts = {
+      method: 'POST', body: form,
+      headers: { Accept: 'application/json', Authorization: 'Bearer ' + token },
+      credentials: 'same-origin', cache: 'no-store', mode: 'same-origin', redirect: 'error'
+    };
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    // 单文件上限 10MB，nas/手机热点的上行可能很慢，给 60 秒。
+    var timer = controller ? setTimeout(function () { controller.abort(); }, 60000) : null;
+    function cancel() { controller.abort(); }
+    if (controller) {
+      opts.signal = controller.signal;
+      if (signal && signal.aborted) cancel();
+      else if (signal) signal.addEventListener('abort', cancel, { once: true });
+    } else if (signal) opts.signal = signal;
+    return fetch(url, opts)
+      .then(function (res) {
+        if (res.status === 401 && token === getToken() && global.CH && global.CH.auth &&
+            typeof global.CH.auth.handleUnauthorized === 'function') {
+          global.CH.auth.handleUnauthorized();
+        }
+        return res.text().then(function (text) {
+          var parsed = null;
+          try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+          if (!res.ok) {
+            return {
+              ok: false,
+              error: (parsed && parsed.error) || ('上传失败 HTTP ' + res.status),
+              status: res.status
+            };
+          }
+          if (!parsed || typeof parsed !== 'object') {
+            return { ok: false, error: '上传结果无法解析', status: res.status };
+          }
+          return { ok: true, data: parsed };
+        });
+      })
+      .catch(function (err) {
+        var message = err && err.name === 'AbortError' ? '上传超时或已取消' : ((err && err.message) || '上传失败');
+        return { ok: false, error: message, status: 0 };
+      })
+      .finally(function () {
+        if (timer) clearTimeout(timer);
+        if (controller && signal) signal.removeEventListener('abort', cancel);
+      });
+  }
+
   /* 前端内部设置键映射到后端能力；其余键仅为本机界面偏好 */
   var SAFETY_KEYS = {
     ptzEnabled: 'ptz',
@@ -421,6 +525,23 @@
         if (!getToken()) return Promise.reject(apiError('请先登录真实设备平台', 401));
         return request('POST', PREFIX + '/broadcast/speech', {text: text, voice: voice}, {audio: true, timeoutMs: 16000, signal: signal});
       },
+
+      /* 广播媒体库：列表只读本地索引，10 秒足够；写操作统一走 write 助手，失败不抛异常。 */
+      mediaLibrary: function () { return read(ENDPOINTS.broadcastMedia, { timeoutMs: 10000 }); },
+      uploadMedia: uploadMedia,
+      deleteMedia: function (id) { return write('DELETE', ENDPOINTS.broadcastMediaItem(id)); },
+      mediaBlob: broadcastMediaBlob,
+
+      /* 广播任务记录：创建带定时时由后端决定状态（pending/scheduled），前端只上报执行结果。 */
+      broadcastTasks: function () { return read(ENDPOINTS.broadcastTasks, { timeoutMs: 10000 }); },
+      createBroadcastTask: function (payload, signal) {
+        return write('POST', ENDPOINTS.broadcastTasks, payload, null, { timeoutMs: 15000, signal: signal });
+      },
+      updateBroadcastTask: function (id, patch, signal) {
+        return write('PATCH', ENDPOINTS.broadcastTask(id), patch, null, { timeoutMs: 15000, signal: signal });
+      },
+      deleteBroadcastTask: function (id) { return write('DELETE', ENDPOINTS.broadcastTask(id)); },
+
       sendAudio: async function (id, frame, signal) {
         var token = getToken();
         if (!token) throw apiError('请先登录', 401);
