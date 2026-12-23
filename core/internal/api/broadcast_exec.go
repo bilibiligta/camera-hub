@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +17,7 @@ import (
 	"camera-hub/internal/model"
 )
 
-// 服务端定时广播执行器（v1.7.32）。
+// 服务端即时和定时广播执行器。
 //
 // 它把「到点的 scheduled 任务」真正播出去，替代此前只能由人工会话在浏览器里回报状态的做法。
 // 设计边界（与项目安全规则一致，不得放宽）：
@@ -25,8 +27,8 @@ import (
 //   - 音频按 160 字节 / 20 毫秒一帧匀速发送，不突发灌包；单任务总时长上限 300 秒，超时强制停止并置 failed。
 //   - 审计只走 recordDiagnostic 与任务 Error 字段，且 Error 一律经 sanitizeBroadcastTaskError；不写流地址、凭据、令牌。
 const (
-	// broadcastExecTickInterval 是扫描间隔：固定 5 秒，不做时钟对齐；到点任务最多晚一个 tick 被处理，落在两次扫描之间也不会漏。
-	broadcastExecTickInterval = 5 * time.Second
+	// broadcastExecTickInterval 是扫描间隔：固定 1 秒，不做时钟对齐；到点任务最多晚一个 tick 被处理，落在两次扫描之间也不会漏。
+	broadcastExecTickInterval = time.Second
 	// broadcastExecMissWindow 是允许的扫描/调度抖动窗口。超过它仍未开始的到点任务视为已错过（例如进程停机期间到点），
 	// 明确置 failed 并写明原因，不静默跳过、不补播。
 	broadcastExecMissWindow = 60 * time.Second
@@ -37,9 +39,9 @@ const (
 	broadcastExecFrameInterval = 20 * time.Millisecond
 	// broadcastExecMaxConcurrentDevices 是同一任务内同时播送的设备数上限。
 	broadcastExecMaxConcurrentDevices = 4
-	// broadcastExecMaxALawBytes 是任务音频的 A-law 字节上限：比时长上限多 10 秒，确保「超时」只由明确的时长预算触发；
+	// broadcastExecMaxALawBytes 是任务音频的 A-law 字节上限：含段间与结束静音。
 	// 更长的音频在准备阶段就拒绝，不浪费一次必然超时的播送。
-	broadcastExecMaxALawBytes = 310 * 8000
+	broadcastExecMaxALawBytes = 300 * 8000
 	// broadcastExecTranscodeTimeout 是单次 ffmpeg 转码的上限。
 	broadcastExecTranscodeTimeout = 60 * time.Second
 	// broadcastExecALawSilence 是 G.711 A-law 静音字节，用于把音频尾部补齐到整帧。
@@ -102,13 +104,23 @@ func (o broadcastExecOptions) ffmpegBinary() string {
 	return "ffmpeg"
 }
 
-// StartBroadcastExecutor 启动服务端定时广播执行器：立即扫描一轮，之后每 5 秒扫描一轮，直到 ctx 被取消。
+// StartBroadcastExecutor 启动服务端定时广播执行器：立即扫描一轮，之后每秒扫描一轮，直到 ctx 被取消。
 //
 // 本方法不阻塞、不返回错误：内部自起 goroutine，生命周期由调用方持有的 ctx 决定（取消即停止扫描、
 // 并中止在途任务）。单轮扫描或单个任务写库失败只记诊断，不会 panic，也不会退出循环。
 func (s *Server) StartBroadcastExecutor(ctx context.Context) {
 	if s == nil || s.hub == nil || s.hub.Talk() == nil || s.broadcastTasks == nil {
 		return
+	}
+	// 上一进程的在途任务无法续播，避免旧版 pending/running 记录占满名额。
+	tasks, err := s.broadcastTasks.list(0)
+	if err != nil {
+		recordDiagnostic("broadcast", "error", "恢复广播任务失败")
+	}
+	for _, task := range tasks {
+		if task.Status == "running" || task.Status == "pending" {
+			s.finishBroadcastTask(task.ID, "failed", 0, len(task.DeviceIDs), broadcastExecErrAborted)
+		}
 	}
 	go func() {
 		ticker := time.NewTicker(broadcastExecTickInterval)
@@ -118,11 +130,13 @@ func (s *Server) StartBroadcastExecutor(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-s.broadcastTasks.wake:
+				s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, time.Now())
+			case <-ticker.C:
 				if ctx.Err() != nil {
 					return
 				}
-				s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, now)
+				s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, time.Now())
 			}
 		}
 	}()
@@ -139,6 +153,9 @@ func (s *Server) runDueBroadcastTasks(ctx context.Context, opt broadcastExecOpti
 		recordDiagnostic("broadcast", "error", "扫描定时广播任务失败：读取任务记录出错")
 		return
 	}
+	// 同一控制锁下按预约时间先后串行播送，同秒任务按提交顺序。
+	slices.Reverse(tasks)
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].ScheduledAt < tasks[j].ScheduledAt })
 	due := make([]broadcastTask, 0, len(tasks))
 	for _, task := range tasks {
 		if task.Status != "scheduled" {
@@ -179,7 +196,25 @@ func (s *Server) runDueBroadcastTasks(ctx context.Context, opt broadcastExecOpti
 			s.finishBroadcastTask(due[i].ID, "failed", 0, len(broadcastExecDeviceIDs(due[i].DeviceIDs)), broadcastExecErrAborted)
 			continue
 		}
-		s.executeBroadcastTask(ctx, opt, &due[i])
+		s.runClaimedBroadcast(ctx, opt, &due[i])
+	}
+}
+
+// 在复核状态前注册取消函数，覆盖“已认领但还在排队”和“正在写音频”两个窗口。
+func (s *Server) runClaimedBroadcast(ctx context.Context, opt broadcastExecOptions, task *broadcastTask) {
+	runCtx, cancel := context.WithCancel(ctx)
+	store := s.broadcastTasks
+	store.mu.Lock()
+	store.cancel[task.ID] = cancel
+	store.mu.Unlock()
+	defer func() {
+		cancel()
+		store.mu.Lock()
+		delete(store.cancel, task.ID)
+		store.mu.Unlock()
+	}()
+	if current, ok := s.findBroadcastTask(task.ID); ok && current.Status == "running" {
+		s.executeBroadcastTask(runCtx, opt, task)
 	}
 }
 
@@ -320,6 +355,9 @@ func (s *Server) finishBroadcastTask(id, status string, ok, failed int, reason s
 		patch.Error = sanitizeBroadcastTaskError(reason)
 	}
 	if _, err := s.broadcastTasks.update(id, patch); err != nil {
+		if current, ok := s.findBroadcastTask(id); ok && current.Status == "canceled" {
+			return
+		}
 		recordDiagnostic("broadcast", "error", "写回定时广播任务结果失败："+id)
 		return
 	}
@@ -328,7 +366,7 @@ func (s *Server) finishBroadcastTask(id, status string, ok, failed int, reason s
 }
 
 // sendBroadcastALaw 以固定节奏播送 A-law 原始流：每 20 毫秒一帧、每帧 160 字节。
-// 每帧之后重新计时，上一帧写慢了只降速、不会把欠下的帧一次补发出去；ctx 到时立刻停手。
+// 从每帧写入开始计时，避免额外叠加设备写入耗时，也不追补积压帧。
 func (s *Server) sendBroadcastALaw(ctx context.Context, talk *control.ScheduledTalk, alaw []byte, interval time.Duration) error {
 	block := padBroadcastALaw(alaw)
 	if len(block) == 0 {
@@ -342,23 +380,29 @@ func (s *Server) sendBroadcastALaw(ctx context.Context, talk *control.ScheduledT
 			return ctx.Err()
 		case <-timer.C:
 		}
+		started := time.Now()
 		if err := s.hub.Talk().WriteScheduled(ctx, talk, block[offset:offset+broadcastExecFrameBytes]); err != nil {
 			return err
 		}
 		// 每帧之后重新计时：上一帧写慢了只降速，不会把欠下的帧一次补发出去。
-		timer.Reset(interval)
+		timer.Reset(interval - time.Since(started))
 	}
-	return nil
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // prepareBroadcastALaw 准备任务要播送的 A-law 原始流：
-// media_ids 优先（按序读取媒体库文件，经 ffmpeg 转 8000 Hz 单声道 A-law）；没有媒体时才用 text/voice 走既有 synthesize。
+// media_ids 优先（按序读取媒体库文件，经 ffmpeg 转 8000 Hz 单声道 A-law）；有文字时追加合成语音，最后加静音让设备播放缓冲排空。
 func (s *Server) prepareBroadcastALaw(ctx context.Context, task broadcastTask, opt broadcastExecOptions) ([]byte, error) {
 	if opt.DecodedALaw != nil {
 		return opt.DecodedALaw, nil
 	}
+	decoded := make([]byte, 0, 8000)
 	if len(task.MediaIDs) > 0 {
-		decoded := make([]byte, 0, 8000)
 		for _, raw := range task.MediaIDs {
 			id := strings.ToLower(strings.TrimSpace(raw))
 			if !validBroadcastMediaID(id) {
@@ -381,10 +425,12 @@ func (s *Server) prepareBroadcastALaw(ctx context.Context, task broadcastTask, o
 		if len(decoded) == 0 {
 			return nil, errors.New("广播音频为空")
 		}
-		return decoded, nil
 	}
 	text := strings.TrimSpace(task.Text)
 	if text == "" {
+		if len(decoded) > 0 {
+			return finishBroadcastALaw(decoded, nil)
+		}
 		return nil, errors.New(broadcastExecErrNoAudio)
 	}
 	voice := strings.TrimSpace(task.Voice)
@@ -405,7 +451,20 @@ func (s *Server) prepareBroadcastALaw(ctx context.Context, task broadcastTask, o
 	if len(alaw) == 0 {
 		return nil, errors.New("广播音频为空")
 	}
-	return alaw, nil
+	return finishBroadcastALaw(decoded, alaw)
+}
+
+func finishBroadcastALaw(media, speech []byte) ([]byte, error) {
+	// 8 kHz 单声道，段间 250ms，结束前保留 1.2s 静音供设备排空缓冲。
+	const gap, tail = 2000, 9600
+	if len(media) > 0 && len(speech) > 0 {
+		media = append(media, bytes.Repeat([]byte{broadcastExecALawSilence}, gap)...)
+	}
+	if len(media)+len(speech)+tail > broadcastExecMaxALawBytes {
+		return nil, errBroadcastAudioTooLong
+	}
+	media = append(media, speech...)
+	return append(media, bytes.Repeat([]byte{broadcastExecALawSilence}, tail)...), nil
 }
 
 // broadcastLimitedBuffer 限制转码输出体积，超限时让写入失败，避免长音频撑爆内存。

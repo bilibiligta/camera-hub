@@ -22,8 +22,8 @@ import (
 type execFakeAdapter struct {
 	device *model.Device
 
-	opens atomic.Int32
-	ends  atomic.Int32
+	opens  atomic.Int32
+	ends   atomic.Int32
 	frames atomic.Int32
 
 	firstOnce  sync.Once
@@ -32,6 +32,7 @@ type execFakeAdapter struct {
 	mu         sync.Mutex
 	frameTimes []time.Time
 	frameSizes []int
+	mode       any
 	talkErr    error
 	writeErr   error
 	openBlock  time.Duration
@@ -73,6 +74,7 @@ func (a *execFakeAdapter) Talk(ctx context.Context, on bool) error {
 	}
 	a.opens.Add(1)
 	a.mu.Lock()
+	a.mode = ctx.Value(model.TalkModeKey{})
 	block, err := a.openBlock, a.talkErr
 	a.mu.Unlock()
 	if block > 0 {
@@ -904,4 +906,36 @@ func TestScheduledBroadcastRechecksBeforeClaim(t *testing.T) {
 			t.Fatalf("已取消的任务不得建链或发送：opens=%d frames=%d", adapter.opens.Load(), adapter.frames.Load())
 		}
 	})
+}
+
+func TestBroadcastImmediateServerExecution(t *testing.T) {
+	server, auth, _ := newTestServer(t)
+	header := adminHeader(t, auth)
+	adapter := newExecFakeAdapter("cam-gate")
+	adapter.device.Protocol = model.ProtocolGB28181
+	execAttachAdapter(t, server, adapter)
+	rec := doRequest(t, server, "POST", "/api/v1/broadcast/tasks", header, `{"device_ids":["cam-gate"],"text":"你好"}`)
+	var created struct{ Item broadcastTask }
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || rec.Code != 201 {
+		t.Fatal("创建失败")
+	}
+	select {
+	case <-server.broadcastTasks.wake:
+	default:
+		t.Fatal("未唤醒执行器")
+	}
+	server.runDueBroadcastTasks(t.Context(), execOpts([]byte{1}, time.Millisecond), time.Now())
+	if task := execTaskByID(t, server, created.Item.ID); task.Status != "done" || adapter.mode != model.TalkBroadcast || adapter.ends.Load() != 1 {
+		t.Fatalf("服务端国标播送异常 %s %v", task.Status, adapter.mode)
+	}
+}
+
+func TestBroadcastSpeechTail(t *testing.T) {
+	raw, err := finishBroadcastALaw([]byte{1}, []byte{2, 3})
+	if err != nil || len(raw) != 11603 || raw[0] != 1 || raw[2001] != 2 || raw[2002] != 3 || !bytes.Equal(raw[2003:], bytes.Repeat([]byte{0xd5}, 9600)) {
+		t.Fatal("媒体与语音顺序或末尾静音异常")
+	}
+	if _, err := finishBroadcastALaw(make([]byte, broadcastExecMaxALawBytes), []byte{1}); !errors.Is(err, errBroadcastAudioTooLong) {
+		t.Fatal("拼接后超过时长须拒绝")
+	}
 }

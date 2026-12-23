@@ -105,6 +105,24 @@ func TestAlgorithmConfig(t *testing.T) {
 	}
 }
 
+func TestAlgorithmConfigAcceptsParallelModels(t *testing.T) {
+	server, auth, _ := newTestServer(t)
+	defer server.hub.Close()
+	header := adminHeader(t, auth)
+	rec := doRequest(t, server, http.MethodPost, "/api/v1/algorithms", header,
+		`{"enabled":true,"model":"local-motion, local-sound,local-motion","confidence":0.8,"action":"notify"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("parallel algorithm config failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var view map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view["model"] != "local-motion,local-sound" {
+		t.Fatalf("parallel models were not normalized: %#v", view["model"])
+	}
+}
+
 func mustJSON(value string) string {
 	data, err := json.Marshal(value)
 	if err != nil {

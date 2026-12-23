@@ -350,10 +350,10 @@
 
   function cancelTask(id){
     if(!id)return Promise.resolve();
-    if(!CH.api||typeof CH.api.deleteBroadcastTask!=='function'){taskStatus('当前版本不支持取消任务');return Promise.resolve();}
+    if(!CH.api||typeof CH.api.updateBroadcastTask!=='function'){taskStatus('当前版本不支持取消任务');return Promise.resolve();}
     if(!allowAdmin('取消播送任务'))return Promise.resolve();
     taskStatus('正在取消任务…');
-    return CH.api.deleteBroadcastTask(id).then(function(result){
+    return CH.api.updateBroadcastTask(id,{status:'canceled'}).then(function(result){
       if(result&&result.ok){
         // 取消走服务端：定时任务是否执行由服务端状态决定，和当前页面是否打开无关。
         taskStatus('任务已取消');
@@ -447,6 +447,16 @@
         }
         return;
       }
+      // Immediate jobs are also executed by the server. This keeps broadcasting
+      // alive when the page is hidden or the user navigates elsewhere.
+      ended=true;
+      if(taskId){
+        status.textContent='已提交，服务端正在播送，关闭本页不影响';
+        loadTasks();
+      }else{
+        status.textContent='播送任务未创建'+(taskNote||'');
+      }
+      return;
       if(taskId){
         patchTask(taskId,{status:'running',ok_devices:0,failed_devices:0});
         loadTasks();

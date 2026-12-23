@@ -163,29 +163,24 @@ func TestBroadcastTaskLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("解析创建响应失败: %v", err)
 	}
-	if created.Item.Status != "pending" || created.Item.TotalDevices != 1 || created.Item.Text != "大家早上好" {
+	if created.Item.Status != "scheduled" || created.Item.ScheduledAt == "" || created.Item.TotalDevices != 1 || created.Item.Text != "大家早上好" {
 		t.Fatalf("任务初始状态异常: %+v", created.Item)
 	}
 
 	path := "/api/v1/broadcast/tasks/" + created.Item.ID
-	if upd := doRequest(t, server, "PATCH", path, header, `{"status":"running"}`); upd.Code != http.StatusOK {
-		t.Fatalf("推进到运行中应 200，实际 %d: %s", upd.Code, upd.Body.String())
+	if upd := doRequest(t, server, "PATCH", path, header, `{"status":"running"}`); upd.Code != http.StatusConflict {
+		t.Fatal("客户端不应能认领任务")
+	}
+	if _, err := server.broadcastTasks.update(created.Item.ID, broadcastTask{Status: "running"}); err != nil {
+		t.Fatal(err)
 	}
 	if del := doRequest(t, server, "DELETE", path, header, ""); del.Code != http.StatusConflict {
 		t.Fatalf("运行中任务不可删除应 409，实际 %d", del.Code)
 	}
-	done := doRequest(t, server, "PATCH", path, header, `{"status":"done","ok_devices":1}`)
-	if done.Code != http.StatusOK {
-		t.Fatalf("推进到完成应 200，实际 %d: %s", done.Code, done.Body.String())
-	}
-	var finished struct {
-		Item broadcastTask `json:"item"`
-	}
-	if err := json.Unmarshal(done.Body.Bytes(), &finished); err != nil {
-		t.Fatalf("解析完成响应失败: %v", err)
-	}
-	if finished.Item.Status != "done" || finished.Item.OkDevices != 1 || finished.Item.EndedAt == "" {
-		t.Fatalf("完成状态应带结束时间与结果: %+v", finished.Item)
+	server.finishBroadcastTask(created.Item.ID, "done", 1, 0, "")
+	finished := execTaskByID(t, server, created.Item.ID)
+	if finished.Status != "done" || finished.OkDevices != 1 || finished.EndedAt == "" {
+		t.Fatal("完成状态应带结束时间与结果")
 	}
 	if again := doRequest(t, server, "PATCH", path, header, `{"status":"running"}`); again.Code != http.StatusConflict {
 		t.Fatalf("终态不可回退应 409，实际 %d", again.Code)
@@ -236,25 +231,59 @@ func TestBroadcastTaskValidation(t *testing.T) {
 
 // TestBroadcastTaskErrorSanitized 确认错误摘要不会把凭据类文本写进任务记录。
 func TestBroadcastTaskErrorSanitized(t *testing.T) {
+	server, _, _ := newTestServer(t)
+	task, err := server.broadcastTasks.create(broadcastTask{Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.finishBroadcastTask(task.ID, "failed", 0, 1, "token=secret")
+	got := execTaskByID(t, server, task.ID)
+	if got.Error == "" || strings.Contains(got.Error, "secret") {
+		t.Fatal("记录未脱敏")
+	}
+}
+
+func TestBroadcastLimitsAndReferences(t *testing.T) {
 	server, auth, _ := newTestServer(t)
 	header := adminHeader(t, auth)
-	rec := doRequest(t, server, "POST", "/api/v1/broadcast/tasks", header, `{"device_ids":["cam-gate"]}`)
-	var created struct {
-		Item broadcastTask `json:"item"`
+	var item broadcastMediaItem
+	var err error
+	for i := 0; i < 20; i++ {
+		item, err = server.broadcastMedia.save("file.wav", []byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
-		t.Fatalf("解析创建响应失败: %v", err)
+	if _, err := server.broadcastMedia.save("extra.wav", []byte{1}); err == nil {
+		t.Fatal("媒体库超过20条")
 	}
-	path := "/api/v1/broadcast/tasks/" + created.Item.ID
-	if upd := doRequest(t, server, "PATCH", path, header, `{"status":"running"}`); upd.Code != http.StatusOK {
-		t.Fatalf("推进失败: %d", upd.Code)
+	path := "/api/v1/broadcast/media/" + item.ID
+	if response := doRequest(t, server, "PATCH", path, header, `{"name":"新名称"}`); response.Code != 200 || !strings.Contains(response.Body.String(), "新名称") {
+		t.Fatal("重命名失败")
 	}
-	leak := `{"status":"failed","error":"rtsp://admin:secret@10.0.0.9/live"}`
-	failed := doRequest(t, server, "PATCH", path, header, leak)
-	if failed.Code != http.StatusOK {
-		t.Fatalf("失败回报应 200，实际 %d", failed.Code)
+	body := `{"device_ids":["cam-gate"],"media_ids":["` + item.ID + `"]}`
+	for i := 0; i < 20; i++ {
+		if response := doRequest(t, server, "POST", "/api/v1/broadcast/tasks", header, body); response.Code != 201 {
+			t.Fatal(response.Code)
+		}
 	}
-	if strings.Contains(failed.Body.String(), "rtsp://") || strings.Contains(failed.Body.String(), "secret") {
-		t.Fatalf("任务记录不得回显凭据类原文: %s", failed.Body.String())
+	if response := doRequest(t, server, "POST", "/api/v1/broadcast/tasks", header, body); response.Code != 409 {
+		t.Fatal("不能淘汰预约任务")
+	}
+	if response := doRequest(t, server, "DELETE", path, header, ""); response.Code != 409 {
+		t.Fatal("不应允许删除未播完的素材")
+	}
+	items, err := server.broadcastTasks.list(0)
+	if err != nil || len(items) != 20 {
+		t.Fatal("任务列表异常")
+	}
+	if response := doRequest(t, server, "PATCH", "/api/v1/broadcast/tasks/"+items[0].ID, header, `{"status":"canceled"}`); response.Code != 200 {
+		t.Fatal(response.Code)
+	}
+	if response := doRequest(t, server, "POST", "/api/v1/broadcast/tasks", header, body); response.Code != 201 {
+		t.Fatal("应淘汰已取消任务")
+	}
+	if _, ok := server.findBroadcastTask(items[0].ID); ok {
+		t.Fatal("仍保留已取消任务")
 	}
 }

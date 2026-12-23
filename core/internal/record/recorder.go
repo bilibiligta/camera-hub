@@ -36,6 +36,7 @@ var (
 )
 
 type RecordOptions struct {
+	Profile string `json:"profile,omitempty"`
 	Audio    bool          `json:"audio"`
 	Duration time.Duration `json:"duration_ms,omitempty"`
 }
@@ -49,6 +50,7 @@ type recording struct {
 }
 
 type Recorder struct {
+	subSource func(string) string
 	safety      *control.SafetyState
 	mu          sync.Mutex
 	lookup      func(string) protocol.Adapter
@@ -60,6 +62,16 @@ type Recorder struct {
 	schedules   map[string]Schedule
 	pausedUntil map[string]time.Time
 	plansFile   string
+}
+
+func validProfile(profile string) bool {
+	return profile == "" || profile == "main" || profile == "sub"
+}
+
+func (r *Recorder) SetSubSource(resolve func(string) string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.subSource = resolve
 }
 
 func NewRecorder(adapters map[string]protocol.Adapter, safety *control.SafetyState, config model.RecordConfig) *Recorder {
@@ -154,7 +166,7 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		return fmt.Errorf("%w: 录像时长不能为负数", model.ErrUnsupported)
 	}
 	r.mu.Lock()
-	lookup, relay := r.lookup, r.relay
+	lookup, relay, subSource := r.lookup, r.relay, r.subSource
 	r.mu.Unlock()
 	adapter := lookup(id)
 	if adapter == nil || adapter.Device() == nil {
@@ -181,8 +193,17 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		return model.ErrConflict
 	}
 	cfg := r.config
-	audio := opts.Audio || r.plans[id].Audio
-	if audio && !cfg.Audio {
+	plan := r.plans[id]
+	profile := opts.Profile
+	if profile == "" {
+		profile = plan.Profile
+	}
+	if !validProfile(profile) {
+		r.mu.Unlock()
+		return model.ErrUnsupported
+	}
+	audio := opts.Audio || plan.Audio
+	if audio && !cfg.Audio && !(plan.Audio && plan.TemporaryAudio) {
 		r.mu.Unlock()
 		return fmt.Errorf("%w: 录制音频需在配置中单独开启", model.ErrDisabled)
 	}
@@ -210,7 +231,14 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	}
 	var source string
 	var err error
-	if selectable, ok := provider.(protocol.RecordingSourceProvider); ok {
+	relayID := id
+	if profile == "sub" {
+		if subSource == nil || subSource(id) == "" {
+			return fmt.Errorf("%w: 未配置有效的 RTSP 子码流", model.ErrUnsupported)
+		}
+		source = subSource(id)
+		relayID = ".camera-hub-sub-" + id
+	} else if selectable, ok := provider.(protocol.RecordingSourceProvider); ok {
 		source, err = selectable.RecordingSource(startup, audio)
 	} else {
 		source, err = provider.SourceURL(startup)
@@ -221,7 +249,7 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if err != nil {
 		return errors.New("无法获取录像源，请检查设备和媒体服务")
 	}
-	source, err = recordSource(startup, relay, id, source)
+	source, err = recordSource(startup, relay, relayID, source)
 	if startup.Err() != nil {
 		return startupFailure(startup)
 	}

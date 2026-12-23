@@ -453,7 +453,14 @@
       replayDeviceArchive: function (id, index) {
         return read(PREFIX + '/devices/' + encodeURIComponent(id) + '/archive-play?index=' + encodeURIComponent(index), {timeoutMs:20000});
       },
-      loadRecordings: function () { return read(ENDPOINTS.recordings); },
+      loadRecordings: function (filters) {
+        var query = [];
+        filters = filters || {};
+        if (filters.deviceId) query.push('device_id=' + encodeURIComponent(filters.deviceId));
+        if (filters.from) query.push('from=' + encodeURIComponent(filters.from));
+        if (filters.to) query.push('to=' + encodeURIComponent(filters.to));
+        return read(ENDPOINTS.recordings + (query.length ? '?' + query.join('&') : ''));
+      },
       // 存储统计需遍历录像目录（可能在 NAS 上），放宽到 15 秒
       loadStorage: function () { return read(ENDPOINTS.recordStorage, { timeoutMs: 15000 }); },
       loadRecordPolicies: function () { return read(ENDPOINTS.recordPolicies, { timeoutMs: 15000 }); },
@@ -529,10 +536,11 @@
       /* 广播媒体库：列表只读本地索引，10 秒足够；写操作统一走 write 助手，失败不抛异常。 */
       mediaLibrary: function () { return read(ENDPOINTS.broadcastMedia, { timeoutMs: 10000 }); },
       uploadMedia: uploadMedia,
+      renameMedia: function (id, name) { return write('PATCH', ENDPOINTS.broadcastMediaItem(id), { name: name }); },
       deleteMedia: function (id) { return write('DELETE', ENDPOINTS.broadcastMediaItem(id)); },
       mediaBlob: broadcastMediaBlob,
 
-      /* 广播任务记录：创建带定时时由后端决定状态（pending/scheduled），前端只上报执行结果。 */
+      /* 广播任务记录：即时和定时均由服务端执行，前端只查询或取消。 */
       broadcastTasks: function () { return read(ENDPOINTS.broadcastTasks, { timeoutMs: 10000 }); },
       createBroadcastTask: function (payload, signal) {
         return write('POST', ENDPOINTS.broadcastTasks, payload, null, { timeoutMs: 15000, signal: signal });
@@ -559,7 +567,7 @@
         // 保存规则不应覆盖其他登录会话刚修改的自动化开关。
         return write('POST', ENDPOINTS.eventRules, { rules: toBoolRules(rules) });
       },
-      startRecording: function (id) { return write('POST', ENDPOINTS.record(id), { audio: false }, null, { timeoutMs: 20000 }); },
+      startRecording: function (id, options) { options = options || {}; return write('POST', ENDPOINTS.record(id), { audio: !!options.audio, profile: options.profile || '' }, null, { timeoutMs: 20000 }); },
       stopRecording: function (id) { return write('DELETE', ENDPOINTS.record(id), undefined, null, { timeoutMs: 12000 }); },
       saveRecordPlan: function (id, plan) {
         return write('PUT', ENDPOINTS.recordPlan(id), {
@@ -569,6 +577,7 @@
       saveRecordPolicy: function (id, policy) {
         return write('PUT', ENDPOINTS.recordPolicy(id), {
           enabled: policy.enabled === undefined ? undefined : !!policy.enabled,
+          profile: policy.profile || 'main',
           audio: policy.audio,
           event_recording: policy.eventRecording,
           schedule: policy.schedule,

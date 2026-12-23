@@ -66,8 +66,9 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 	if err != nil {
 		return false
 	}
-	if attempt.queried.CompareAndSwap(false, true) {
-		a.discoverEventTopics(ctx, services.events, attempt)
+	if !attempt.queried.Load() && a.discoverEventTopics(ctx, services.events, attempt) {
+		// 只有成功返回或设备明确不支持时才停止查询。临时网络错误应在重连后重试。
+		attempt.queried.Store(true)
 	}
 	subscription, err := a.soap(ctx, services.events, createPullPoint,
 		`<tev:CreatePullPointSubscription><tev:InitialTerminationTime>PT60S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>`)

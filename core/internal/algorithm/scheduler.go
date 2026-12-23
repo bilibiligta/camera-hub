@@ -85,9 +85,21 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 				events: in.Adapter, device: model.Device{Protocol: d.Protocol},
 			}
 		}
-		selected := cfg.Devices == "" && cfg.Model != "local-cry" || strings.Contains(","+cfg.Devices+",", ","+id+",")
-		if local && selected && !strings.Contains(","+cfg.Paused+",", ","+id+",") && in.Relay != nil && (cfg.Model == "local-motion" || (cfg.Model == "local-sound" || cfg.Model == "local-cry" && os.Getenv("CAMERA_HUB_CRY_SOCKET") != "") && d.Capabilities.Audio) {
-			wanted[jobKey{kind: localAnalysis, id: id}] = jobSpec{adapter: in.Adapter, relay: in.Relay, cfg: cfg}
+		for _, modelName := range model.AlgorithmModels(cfg) {
+			selected := strings.Contains(","+cfg.Devices+",", ","+id+",")
+			if cfg.Devices == "" {
+				selected = modelName != "local-cry"
+			}
+			eligible := modelName == "local-motion" ||
+				((modelName == "local-sound" || modelName == "local-cry") && d.Capabilities.Audio)
+			if modelName == "local-cry" && os.Getenv("CAMERA_HUB_CRY_SOCKET") == "" {
+				eligible = false
+			}
+			if local && selected && !strings.Contains(","+cfg.Paused+",", ","+id+",") && in.Relay != nil && eligible {
+				spec := cfg
+				spec.Model = modelName
+				wanted[jobKey{kind: localAnalysis, id: id, name: modelName}] = jobSpec{adapter: in.Adapter, relay: in.Relay, cfg: spec}
+			}
 		}
 	}
 	r.reconcile(ctx, wanted, out, false)

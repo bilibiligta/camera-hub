@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ import (
 const (
 	broadcastMediaMaxFileBytes = 10 << 20  // 单文件 10 MiB
 	broadcastMediaMaxTotal     = 200 << 20 // 库总量 200 MiB
-	broadcastMediaMaxCount     = 200       // 条目数上限
+	broadcastMediaMaxCount     = 20        // 条目数上限
 	broadcastMediaMaxNameLen   = 120
 )
 
@@ -274,6 +275,23 @@ func (m *broadcastMediaStore) open(id string) (*os.File, broadcastMediaItem, err
 }
 
 // remove 删除文件与索引条目。
+func (m *broadcastMediaStore) rename(id, name string) (broadcastMediaItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	index, err := m.load()
+	if err != nil {
+		return broadcastMediaItem{}, err
+	}
+	for i, item := range index.Items {
+		if item.ID == id {
+			item.Name = sanitizeMediaName(name, item.Ext)
+			index.Items[i] = item
+			return item, m.persist(index)
+		}
+	}
+	return broadcastMediaItem{}, model.ErrNotFound
+}
+
 func (m *broadcastMediaStore) remove(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -309,9 +327,9 @@ func (s *Server) handleBroadcastMedia(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"items":       items,
-			"total_bytes": total,
-			"limit_bytes": int64(broadcastMediaMaxTotal),
+			"items":          items,
+			"total_bytes":    total,
+			"limit_bytes":    int64(broadcastMediaMaxTotal),
 			"max_file_bytes": int64(broadcastMediaMaxFileBytes),
 		})
 	case http.MethodPost:
@@ -391,10 +409,41 @@ func (s *Server) handleBroadcastMediaItem(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Content-Disposition", "inline; filename=\""+item.Ext+"\"")
 		w.Header().Set("Cache-Control", "no-store")
 		http.ServeContent(w, r, item.Name+item.Ext, info.ModTime(), file)
+	case http.MethodPatch:
+		if err := requireAdmin(r); err != nil {
+			handleError(w, err)
+			return
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
+			writeError(w, http.StatusBadRequest, errors.New("请输入音频名称"))
+			return
+		}
+		item, err := s.broadcastMedia.rename(id, body.Name)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"item": item})
 	case http.MethodDelete:
 		if err := requireAdmin(r); err != nil {
 			handleError(w, err)
 			return
+		}
+		s.broadcastTasks.refs.Lock()
+		defer s.broadcastTasks.refs.Unlock()
+		tasks, err := s.broadcastTasks.list(0)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		for _, task := range tasks {
+			if broadcastActive(task.Status) && slices.Contains(task.MediaIDs, id) {
+				writeError(w, http.StatusConflict, errors.New("未结束的任务正在使用该音频"))
+				return
+			}
 		}
 		if err := s.broadcastMedia.remove(id); err != nil {
 			handleError(w, err)

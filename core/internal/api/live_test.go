@@ -45,6 +45,14 @@ func TestGBAlarmDeviceAlias(t *testing.T) {
 			t.Fatal("alarm mapped to wrong device")
 		}
 	}
+	// 设备上报未知通道时，唯一父设备通道仍可归一化到配置设备。
+	single := &Hub{events: make(chan model.Event, 1), configs: map[string]model.DeviceConfig{
+		"front": {Protocol: model.ProtocolGB28181, GB28181DeviceID: "parent", GB28181Channel: "configured-channel", Enabled: true},
+	}}
+	single.Emit(model.Event{DeviceID: "parent", Type: model.EventGB28181Alarm, Data: map[string]any{"channel_id": "device-reported-channel"}})
+	if got := (<-single.events).DeviceID; got != "front" {
+		t.Fatalf("unique GB parent fallback mapped to %q", got)
+	}
 }
 
 func TestSubstreamSelectionAndCleanup(t *testing.T) {

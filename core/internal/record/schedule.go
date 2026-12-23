@@ -146,7 +146,7 @@ func (r *Recorder) LoadPlans(settingsFile string) error {
 		if _, ok := r.plans[p.DeviceID]; !ok {
 			continue
 		}
-		if p.Schedule.Validate() != nil || p.RetentionDays < 0 || p.MaxBytes < 0 {
+		if p.Schedule.Validate() != nil || p.RetentionDays < 0 || p.MaxBytes < 0 || !validProfile(p.Profile) {
 			return errors.New("录像计划配置无效")
 		}
 		if !r.config.Audio {
@@ -164,6 +164,9 @@ func (r *Recorder) persistLocked() error {
 	}
 	data := make([]savedPlan, 0, len(r.plans))
 	for _, p := range r.plans {
+		if p.TemporaryAudio {
+			p.Audio = false
+		}
 		data = append(data, savedPlan{p, r.schedules[p.DeviceID]})
 	}
 	dir := filepath.Dir(r.plansFile)
@@ -194,11 +197,11 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 		r.mu.Unlock()
 		return model.ErrNotFound
 	}
-	if r.safety.Snapshot().SafetyStopped || (plan.Audio && !r.config.Audio) {
+	if r.safety.Snapshot().SafetyStopped || (plan.Audio && !r.config.Audio && !plan.TemporaryAudio) {
 		r.mu.Unlock()
 		return model.ErrDisabled
 	}
-	if plan.RetentionDays < 0 || plan.MaxBytes < 0 {
+	if plan.RetentionDays < 0 || plan.MaxBytes < 0 || !validProfile(plan.Profile) {
 		r.mu.Unlock()
 		return model.ErrUnsupported
 	}

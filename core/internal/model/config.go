@@ -43,6 +43,31 @@ type AlgorithmConfig struct {
 	Action     string  // 只允许 "notify"
 }
 
+// AlgorithmModels 返回去重后的本地分析模型。Model 继续使用字符串字段，
+// 逗号分隔值用于兼容旧配置，同时允许多个模型并行运行。
+func AlgorithmModels(cfg AlgorithmConfig) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, item := range strings.Split(cfg.Model, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func SupportedAlgorithmModel(model string) bool {
+	switch model {
+	case "local-motion", "local-sound", "local-cry":
+		return true
+	default:
+		return false
+	}
+}
+
 // NormalizeAlgorithm 把算法配置归一化到安全默认；非法动作一律回退为 notify。
 func NormalizeAlgorithm(cfg AlgorithmConfig) AlgorithmConfig {
 	if cfg.Confidence <= 0 || cfg.Confidence > 1 {

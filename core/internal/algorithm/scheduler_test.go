@@ -300,6 +300,22 @@ func TestAnalysisReconfiguration(t *testing.T) {
 	})
 }
 
+func TestParallelLocalAnalysisModels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := activeRegistry(t)
+		r.SetEnabledInternal(true)
+		s := camera("parallel", model.ProtocolONVIF)
+		out := make(chan model.Event, 4)
+		r.Sync(t.Context(), inputsFor(s), model.AlgorithmConfig{
+			Enabled: true, Model: "local-motion, local-sound, local-motion",
+		}, out)
+		synctest.Wait()
+		if r.Scheduled() != 3 || s.registrationCount() != 2 {
+			t.Fatalf("parallel models were not scheduled independently: jobs=%d registrations=%d", r.Scheduled(), s.registrationCount())
+		}
+	})
+}
+
 func TestRegisteredONVIFDetectorLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, _ := activeRegistry(t)

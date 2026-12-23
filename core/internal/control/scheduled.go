@@ -93,7 +93,11 @@ func (c *TalkController) StartScheduled(ctx context.Context, deviceID, owner str
 	c.active[deviceID] = state
 	c.mu.Unlock()
 
-	err := adapter.Talk(openCtx, true)
+	mode := model.TalkAuto
+	if adapter.Device().Protocol == model.ProtocolGB28181 {
+		mode = model.TalkBroadcast
+	}
+	err := adapter.Talk(context.WithValue(openCtx, model.TalkModeKey{}, mode), true)
 	if err == nil {
 		err = openCtx.Err()
 	}

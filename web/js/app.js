@@ -79,7 +79,7 @@
   function normalizeRecordPolicy(p) {
     return {
       deviceId: p.device_id || p.deviceId || p.DeviceID,
-      enabled: !!p.enabled, schedule: p.schedule, recording: !!p.recording, starting: !!p.starting,
+      enabled: !!p.enabled, profile: p.profile === 'sub' ? 'sub' : 'main', schedule: p.schedule, recording: !!p.recording, starting: !!p.starting,
       kind: p.kind, error: p.error, audio: !!p.audio, eventRecording: p.event_recording !== false,
       retentionDays: Number(p.retention_days || p.retentionDays) || CH.store.state.settings.retentionDays,
       quotaMB: p.max_bytes !== undefined ? Number(p.max_bytes) / 1048576 : Number(p.quotaMB || 0),
