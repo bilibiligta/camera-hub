@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -148,6 +149,7 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 	h.ptz.SetLookup(h.lookup)
 	h.audio.SetLookup(h.lookup)
 	h.recorder.SetLookup(h.lookup)
+	h.recorder.SetSubSource(h.recordSubSource)
 	h.recorder.SetRelay(h.go2rtc)
 	h.SetEventRules(rules)
 	h.algorithms = algorithm.NewRegistry(h.safety)
@@ -315,6 +317,20 @@ func (h *Hub) Emit(event model.Event) {
 			matches = append(matches, id)
 		}
 		h.mu.RUnlock()
+		// 某些设备在告警 XML 中发送父设备编号和未登记的通道编号。
+		// 只有同一父设备下恰好一个已配置通道时才回退映射，避免多通道误归属。
+		if len(matches) == 0 && event.DeviceID != "" {
+			h.mu.RLock()
+			for id, cfg := range h.configs {
+				if cfg.Protocol != model.ProtocolGB28181 || cfg.MediaServerURL != "" || !cfg.Enabled {
+					continue
+				}
+				if cfg.GB28181DeviceID == event.DeviceID || cfg.GB28181Channel == event.DeviceID {
+					matches = append(matches, id)
+				}
+			}
+			h.mu.RUnlock()
+		}
 		// 设备级告警无通道时，不把它误归到多通道录像机的任意一路。
 		if len(matches) == 1 {
 			event.DeviceID = matches[0]
@@ -839,13 +855,20 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		return fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作")
 	}
 	cfg = model.NormalizeAlgorithm(cfg)
-	if cfg.Enabled && cfg.Model != "local-motion" && cfg.Model != "local-sound" && cfg.Model != "local-cry" {
+	models := model.AlgorithmModels(cfg)
+	if cfg.Enabled && len(models) == 0 {
 		return fmt.Errorf("%w: 请选择支持的本地检测方式", model.ErrUnsupported)
 	}
+	for _, name := range models {
+		if !model.SupportedAlgorithmModel(name) {
+			return fmt.Errorf("%w: 请选择支持的本地检测方式", model.ErrUnsupported)
+		}
+	}
+	cfg.Model = strings.Join(models, ",")
 	h.settingsMu.Lock()
 	defer h.settingsMu.Unlock()
 	next := h.settingsSnapshot()
-	if cfg.Enabled && cfg.Model == "local-cry" && (cfg.Devices == "" || !algorithm.CryAvailable()) {
+	if cfg.Enabled && slices.Contains(models, "local-cry") && (cfg.Devices == "" || !algorithm.CryAvailable()) {
 		return fmt.Errorf("%w: 请先启动本地哭声服务并选择设备", model.ErrUnsupported)
 	}
 	if cfg.Enabled && cfg.Devices != "" {

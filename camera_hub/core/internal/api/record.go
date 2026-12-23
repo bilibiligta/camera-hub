@@ -10,11 +10,14 @@ import (
 	"time"
 
 	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
 	"camera-hub/internal/record"
 )
 
 // 保留原有策略字段，附加定时时段和真实的进程状态。轻量轮询走 /record/status。
 type recordPolicyView struct {
+	Profile string `json:"profile"`
+	TemporaryAudio bool `json:"temporary_audio"`
 	EventRecording bool            `json:"event_recording"`
 	DeviceID       string          `json:"deviceId"`
 	Enabled        bool            `json:"enabled"`
@@ -26,6 +29,15 @@ type recordPolicyView struct {
 	record.Status
 }
 
+func (h *Hub) recordSubSource(id string) string {
+	h.mu.RLock()
+	cfg := h.configs[id]
+	h.mu.RUnlock()
+	if !cfg.Enabled { return "" }
+	if cfg.ONVIFVideo == "rtsp" { return protocol.RTSPWithCredentials(cfg.SubStreamURL, "", "") }
+	return protocol.RTSPWithCredentials(cfg.SubStreamURL, cfg.Username, cfg.Password)
+}
+
 func (s *Server) policyView(plan model.RecordingPlan) recordPolicyView {
 	recorder := s.hub.Recorder()
 	cfg := recorder.Config()
@@ -35,7 +47,8 @@ func (s *Server) policyView(plan model.RecordingPlan) recordPolicyView {
 	if plan.MaxBytes <= 0 {
 		plan.MaxBytes = int64(cfg.MaxGB) * 1024 * 1024 * 1024
 	}
-	return recordPolicyView{EventRecording: !plan.DisableEvents, DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
+	if plan.Profile == "" { plan.Profile = "main" }
+	return recordPolicyView{Profile:plan.Profile, TemporaryAudio:plan.TemporaryAudio, EventRecording: !plan.DisableEvents, DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
 		RetentionDays: plan.RetentionDays, MaxBytes: plan.MaxBytes, UsedBytes: recorder.DeviceUsage(plan.DeviceID).UsedBytes,
 		Schedule: recorder.Schedule(plan.DeviceID), Status: recorder.Status(plan.DeviceID)}
 }
@@ -56,6 +69,8 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 		MaxBytes       int64            `json:"max_bytes"`
 		EventRecording *bool            `json:"event_recording"`
 		Audio          *bool            `json:"audio"`
+		TemporaryAudio bool `json:"temporary_audio"`
+		Profile *string `json:"profile"`
 		Schedule       *record.Schedule `json:"schedule"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
@@ -80,6 +95,14 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 	}
 	if body.Audio != nil {
 		plan.Audio = *body.Audio
+		plan.TemporaryAudio = plan.Audio && body.TemporaryAudio && !s.hub.Recorder().Config().Audio
+	}
+	if body.Profile != nil {
+		plan.Profile = *body.Profile
+		if plan.Profile == "sub" && s.hub.recordSubSource(id) == "" {
+			writeError(w,http.StatusBadRequest,errors.New("请先为设备配置有效的 RTSP 子码流"))
+			return
+		}
 	}
 	if err := s.hub.Recorder().SavePlan(plan, body.Schedule); err != nil {
 		handleError(w, err)
@@ -149,6 +172,7 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var body struct {
 			Audio      bool  `json:"audio"`
+			Profile string `json:"profile"`
 			DurationMS int64 `json:"duration_ms"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
@@ -159,7 +183,7 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, errors.New("录像时长无效"))
 			return
 		}
-		options := record.RecordOptions{Audio: body.Audio, Duration: time.Duration(body.DurationMS) * time.Millisecond}
+		options := record.RecordOptions{Profile:body.Profile, Audio: body.Audio, Duration: time.Duration(body.DurationMS) * time.Millisecond}
 		if err := recorder.Start(r.Context(), path, options); err != nil {
 			handleError(w, err)
 			return
@@ -189,7 +213,14 @@ func (s *Server) handleRecordings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ready := files[:0]
+	deviceFilter := strings.TrimSpace(r.URL.Query().Get("device_id"))
+	from, to := time.Time{}, time.Time{}
+	if raw := strings.TrimSpace(r.URL.Query().Get("from")); raw != "" { if t, err := time.Parse(time.RFC3339, raw); err == nil { from = t } }
+	if raw := strings.TrimSpace(r.URL.Query().Get("to")); raw != "" { if t, err := time.Parse(time.RFC3339, raw); err == nil { to = t } }
 	for _, f := range files {
+		if deviceFilter != "" && f.DeviceID != deviceFilter { continue }
+		if !from.IsZero() && f.ModifiedAt.Before(from) { continue }
+		if !to.IsZero() && f.ModifiedAt.After(to) { continue }
 		if !recorder.IsWriting(dir, f.DeviceID, f.Name) {
 			ready = append(ready, f)
 		}

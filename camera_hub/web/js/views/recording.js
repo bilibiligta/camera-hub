@@ -12,6 +12,7 @@
   var missingPolicies = '';
   var currentPlayback;
   var activeDownloads = new Set();
+  var archiveFilter = {deviceId:'', from:'', to:''};
   CH.store.subscribe('auth', function () {
     if (currentPlayback) currentPlayback.close();
     activeDownloads.forEach(function (controller) { controller.abort(); });
@@ -81,7 +82,7 @@
       '<td><div class="small nowrap">' + fmtSize(p.usedMB) + ' / ' + (p.quotaMB ? fmtSize(p.quotaMB) : '未设置') + '</div>' +
         '<div class="progress' + (pct >= 90 ? ' is-danger' : pct >= 75 ? ' is-warn' : '') + '" style="margin-top:6px">' +
         '<span style="width:' + Math.min(100, pct) + '%"></span></div>' +
-        '<div class="field-hint">' + modeLabels[recordingMode(p)] + ' · ' + p.retentionDays + ' 天 · ' + (p.audio ? '含音频' : '仅视频') + '</div>' +
+        '<div class="field-hint">' + modeLabels[recordingMode(p)] + ' · ' + p.retentionDays + ' 天 · ' + (p.audio ? '含音频' : '仅视频') + ' · ' + (p.profile === 'sub' ? '子码流' : '主码流') + '</div>' +
         button('policy', device.ID, '录像策略', locked) + '</td>' +
       '<td><div class="small">' + u.esc(scheduleLabel(scheduleFor(p))) + '</div>' +
         button('schedule', device.ID, '设置时段', locked) + '</td></tr>';
@@ -91,9 +92,15 @@
     var s = CH.store.state;
     if (s.storage.loading) return '<div class="card-pad" role="status">正在读取录像目录…</div>';
     if (s.storage.listUnavailable) return '<div class="card-pad" role="status">未能读取录像列表，请检查目录并刷新。</div>';
-    var pages = Math.max(1, Math.ceil(s.recordings.length / pageSize));
+    var filtered = s.recordings.filter(function (r) {
+      if (archiveFilter.deviceId && r.DeviceID !== archiveFilter.deviceId) return false;
+      if (archiveFilter.from && new Date(r.Start || 0) < new Date(archiveFilter.from + 'T00:00:00')) return false;
+      if (archiveFilter.to && new Date(r.Start || 0) > new Date(archiveFilter.to + 'T23:59:59')) return false;
+      return true;
+    });
+    var pages = Math.max(1, Math.ceil(filtered.length / pageSize));
     page = Math.max(0, Math.min(page, pages - 1));
-    var rows = s.recordings.slice(page * pageSize, (page + 1) * pageSize).map(function (r) {
+    var rows = filtered.slice(page * pageSize, (page + 1) * pageSize).map(function (r) {
       var device = s.devices.find(function (d) { return d.ID === r.DeviceID; });
       return '<div class="event-item"><div class="event-main">' +
         '<div class="event-title">' + u.esc(device ? device.Name : r.DeviceID) + ' · ' +
@@ -104,7 +111,9 @@
           button('delete', r.ID, CH.icon('trash') + '删除', !CH.auth.isAdmin()) +
         '</div></div></div>';
     }).join('');
-    return '<div class="card-head"><h2>已完成的录像</h2><span class="sub">' + s.recordings.length + ' 个分片</span></div>' +
+    var options = '<select id="archive-device"><option value="">全部设备</option>' + s.devices.map(function(d){return '<option value="'+u.esc(d.ID)+'"'+(archiveFilter.deviceId===d.ID?' selected':'')+'>'+u.esc(d.Name)+'</option>';}).join('') + '</select>' +
+      '<input id="archive-from" type="date" value="'+u.esc(archiveFilter.from)+'"><input id="archive-to" type="date" value="'+u.esc(archiveFilter.to)+'">';
+    return '<div class="card-head"><h2>已完成的录像</h2><span class="sub">' + filtered.length + ' / ' + s.recordings.length + ' 个分片</span></div><div class="row" style="padding:10px;gap:8px">'+options+'<button class="button button-sm" data-archive-filter>筛选</button></div>' +
       '<div class="event-feed">' + (rows || u.emptyState('暂无录像', '停止录制或完成一个分片后，刷新即可查看。', 'play')) + '</div>' +
       (pages > 1 ? '<div class="card-foot row-between">' + button('page', page - 1, '上一页', !page) +
         (page + 1) + ' / ' + pages + button('page', page + 1, '下一页', page + 1 === pages) + '</div>' : '');
@@ -223,6 +232,8 @@
         '<p class="field-hint">自动录像需开启自动化联动。事件录像响应移动和人形提醒。定时模式请先在设置时段中安排日期和时间。</p>' +
         u.switchHTML('policy-audio', '录制声音', canRecordAudio && p.audio,
           canRecordAudio ? '新录像生效，摄像头需提供音轨' : '请先启用加载项 record_audio 或 Docker 的 record.audio', !canRecordAudio) +
+        '<label class="field mt-3">录像码流<select id="policy-profile"><option value="main"' + (p.profile !== 'sub' ? ' selected' : '') + '>主码流</option>' +
+          (d.SubStreamURL ? '<option value="sub"' + (p.profile === 'sub' ? ' selected' : '') + '>子码流</option>' : '') + '</select></label>' +
         '<label class="field mt-3">保留天数<input type="number" min="1" max="365" required id="policy-days" value="' +
           Number(p.retentionDays) + '"></label>' +
         '<div class="field-inline mt-3"><label>容量上限 <input type="number" min="1" required id="policy-quota" value="' +
@@ -237,6 +248,7 @@
         if (!days.reportValidity() || !quota.reportValidity()) return true;
         if (!Number.isSafeInteger(mb * 1048576)) { u.toast('容量超出支持范围', 'error'); return true; }
         var patch = { enabled: modal.querySelector('#policy-enabled').checked, retentionDays: Number(days.value), quotaMB: mb };
+        patch.profile = modal.querySelector('#policy-profile').value;
         var selectedMode = modal.querySelector('#policy-mode').value;
         if (canRecordAudio) patch.audio = modal.querySelector('#policy-audio').checked;
         else if (p.audio) patch.audio = false;
@@ -305,7 +317,7 @@
     btn.dataset.busy = 'true';
     btn.textContent = stopping ? '正在停止…' : '等待首帧…';
     var call = stopping ? CH.api.stopRecording : CH.api.startRecording;
-    call(d.ID).then(function (res) {
+    call(d.ID, stopping ? undefined : { audio: !!p.audio, profile: p.profile || 'main' }).then(function (res) {
       if (!res.ok) u.toast('录像操作失败，' + res.error, 'error');
       else u.toast(stopping ? (p.kind === 'schedule' && recordingMode(p) === 'continuous' ? '已暂停至服务器次日零点' : '已结束录像') : '已收到首帧，开始保存录像', 'ok');
       return refresh();
@@ -458,6 +470,12 @@
         page = Number(data.page);
         document.getElementById('record-archive').innerHTML = archiveHTML();
       } else if (data.archive) showArchive(btn, data.archive);
+      else if (data.archiveFilter !== undefined) {
+        archiveFilter.deviceId = (document.getElementById('archive-device') || {}).value || '';
+        archiveFilter.from = (document.getElementById('archive-from') || {}).value || '';
+        archiveFilter.to = (document.getElementById('archive-to') || {}).value || '';
+        page = 0; document.getElementById('record-archive').innerHTML = archiveHTML();
+      }
       else if (data.replay) replay(data.replay);
       else if (data.download) download(btn, data.download);
       else if (data.delete) removeRecording(data.delete);

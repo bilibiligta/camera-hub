@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,17 +16,9 @@ import (
 	"camera-hub/internal/model"
 )
 
-// 广播任务记录：只记录"谁在什么时候对哪些设备播了什么、结果如何"。
-//
-// 执行边界（2026-12-23 用户裁决 ⑦ 后调整，v1.7.32 起）：
-//   - 立即播送：由持真人会话的前端在播送过程中回报状态，本文件只做校验与存储。
-//   - 定时播送：到点执行由进程内执行器 broadcast_exec.go 负责。该执行器只认领
-//     status==scheduled 的任务，走 control 包的特权链路（StartScheduled/WriteScheduled），
-//     不经过任何 HTTP 鉴权入口，也不为事件或算法触发开辟通道。
-//   - 执行器受安全态、全局控制锁、单任务时长上限与诊断审计约束；远程/算法路径
-//     拿不到该特权句柄，因此"事件触发广播"仍不可达。
+// 即时与定时任务由管理员创建，服务端执行。客户端只能主动取消，无法回报结果。
 const (
-	broadcastTaskMaxCount    = 200
+	broadcastTaskMaxCount    = 20
 	broadcastTaskMaxNameLen  = 120
 	broadcastTaskMaxTextLen  = 200
 	broadcastTaskMaxDevices  = 50
@@ -65,12 +58,15 @@ type broadcastTaskIndex struct {
 }
 
 type broadcastTaskStore struct {
-	mu  sync.Mutex
-	dir string
+	mu     sync.Mutex
+	dir    string
+	refs   sync.Mutex // 串行化素材引用检查与删除
+	wake   chan struct{}
+	cancel map[string]context.CancelFunc
 }
 
 func newBroadcastTaskStore(dir string) *broadcastTaskStore {
-	return &broadcastTaskStore{dir: dir}
+	return &broadcastTaskStore{dir: dir, wake: make(chan struct{}, 1), cancel: make(map[string]context.CancelFunc)}
 }
 
 func (t *broadcastTaskStore) indexPath() string { return filepath.Join(t.dir, "tasks.json") }
@@ -129,6 +125,9 @@ func (t *broadcastTaskStore) create(task broadcastTask) (broadcastTask, error) {
 	index.Items = append(index.Items, task)
 	if len(index.Items) > broadcastTaskMaxCount {
 		index.Items = pruneBroadcastTasks(index.Items, broadcastTaskMaxCount)
+		if len(index.Items) > broadcastTaskMaxCount {
+			return broadcastTask{}, fmt.Errorf("已有 %d 个未结束任务，请等待完成或先取消任务: %w", broadcastTaskMaxCount, model.ErrConflict)
+		}
 	}
 	if err := t.persist(index); err != nil {
 		return broadcastTask{}, err
@@ -136,26 +135,26 @@ func (t *broadcastTaskStore) create(task broadcastTask) (broadcastTask, error) {
 	return task, nil
 }
 
-// pruneBroadcastTasks 保留最近的任务，绝不淘汰仍在运行的任务。
+func broadcastActive(status string) bool {
+	return status == "scheduled" || status == "running" || status == "pending"
+}
+
+// 新索引始终按创建顺序追加。相同秒内创建的任务按写入顺序保留。
 func pruneBroadcastTasks(items []broadcastTask, limit int) []broadcastTask {
 	if len(items) <= limit {
 		return items
 	}
-	sorted := make([]broadcastTask, len(items))
-	copy(sorted, items)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].CreatedAt > sorted[j].CreatedAt })
-	kept := make([]broadcastTask, 0, limit)
-	running := make([]broadcastTask, 0, 4)
-	for _, item := range sorted {
-		if item.Status == "running" {
-			running = append(running, item)
+	sort.SliceStable(items, func(i, j int) bool { return items[i].CreatedAt < items[j].CreatedAt })
+	excess := len(items) - limit
+	kept := items[:0]
+	for _, item := range items {
+		if excess > 0 && !broadcastActive(item.Status) {
+			excess--
 			continue
 		}
-		if len(kept)+len(running) < limit {
-			kept = append(kept, item)
-		}
+		kept = append(kept, item)
 	}
-	return append(kept, running...)
+	return kept
 }
 
 // list 返回最近的任务，newest first。
@@ -167,8 +166,10 @@ func (t *broadcastTaskStore) list(limit int) ([]broadcastTask, error) {
 		return nil, err
 	}
 	items := make([]broadcastTask, len(index.Items))
-	copy(items, index.Items)
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
+	for i, item := range index.Items {
+		items[len(items)-1-i] = item
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 	}
@@ -190,7 +191,7 @@ func (t *broadcastTaskStore) update(id string, patch broadcastTask) (broadcastTa
 		}
 		if patch.Status != "" {
 			if patch.Status == item.Status {
-				// 同状态的重复回报（例如周期性进度上报）只更新结果字段。
+				return broadcastTask{}, model.ErrConflict
 			} else if !allowedBroadcastTransition(item.Status, patch.Status) {
 				return broadcastTask{}, fmt.Errorf("任务状态不能从 %s 变为 %s: %w", item.Status, patch.Status, model.ErrConflict)
 			} else {
@@ -215,7 +216,13 @@ func (t *broadcastTaskStore) update(id string, patch broadcastTask) (broadcastTa
 			item.Error = sanitizeBroadcastTaskError(patch.Error)
 		}
 		updated := *item
-		return updated, t.persist(index)
+		if err := t.persist(index); err != nil {
+			return broadcastTask{}, err
+		}
+		if patch.Status == "canceled" && t.cancel[id] != nil {
+			t.cancel[id]()
+		}
+		return updated, nil
 	}
 	return broadcastTask{}, model.ErrNotFound
 }
@@ -271,7 +278,7 @@ func (t *broadcastTaskStore) remove(id string) error {
 func (s *Server) handleBroadcastTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		limit := 50
+		limit := broadcastTaskMaxCount
 		items, err := s.broadcastTasks.list(limit)
 		if err != nil {
 			handleError(w, err)
@@ -347,8 +354,11 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	status := "pending"
-	scheduledAt := ""
+	if text == "" && len(mediaIDs) == 0 {
+		writeError(w, http.StatusBadRequest, errors.New(broadcastExecErrNoAudio))
+		return
+	}
+	scheduledAt := time.Now().UTC().Format(time.RFC3339)
 	if raw := strings.TrimSpace(body.ScheduledAt); raw != "" {
 		when, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
@@ -359,7 +369,6 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, errors.New("定时时间已过期"))
 			return
 		}
-		status = "scheduled"
 		scheduledAt = when.UTC().Format(time.RFC3339)
 	}
 	name := strings.TrimSpace(body.Name)
@@ -369,9 +378,19 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(name)) > broadcastTaskMaxNameLen {
 		name = string([]rune(name)[:broadcastTaskMaxNameLen])
 	}
+	s.broadcastTasks.refs.Lock()
+	defer s.broadcastTasks.refs.Unlock()
+	for _, id := range mediaIDs {
+		f, _, err := s.broadcastMedia.open(id)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, errBroadcastMediaMissing)
+			return
+		}
+		_ = f.Close()
+	}
 	task, err := s.broadcastTasks.create(broadcastTask{
 		Name:        name,
-		Status:      status,
+		Status:      "scheduled",
 		ScheduledAt: scheduledAt,
 		DeviceIDs:   devices,
 		MediaIDs:    mediaIDs,
@@ -381,6 +400,10 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		handleError(w, err)
 		return
+	}
+	select {
+	case s.broadcastTasks.wake <- struct{}{}:
+	default:
 	}
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"item": task})
 }
@@ -399,27 +422,17 @@ func (s *Server) handleBroadcastTaskItem(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		var body struct {
-			Status        string `json:"status"`
-			OkDevices     int    `json:"ok_devices"`
-			FailedDevices int    `json:"failed_devices"`
-			Error         string `json:"error"`
+			Status string `json:"status"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		if body.Status != "" {
-			if _, known := broadcastTaskTransitions[body.Status]; !known {
-				writeError(w, http.StatusBadRequest, errors.New("未知的任务状态"))
-				return
-			}
+		if body.Status != "canceled" {
+			writeError(w, http.StatusConflict, errors.New("客户端只允许取消广播"))
+			return
 		}
-		updated, err := s.broadcastTasks.update(id, broadcastTask{
-			Status:        body.Status,
-			OkDevices:     body.OkDevices,
-			FailedDevices: body.FailedDevices,
-			Error:         body.Error,
-		})
+		updated, err := s.broadcastTasks.update(id, broadcastTask{Status: "canceled", OkDevices: -1, FailedDevices: -1})
 		if err != nil {
 			handleError(w, err)
 			return

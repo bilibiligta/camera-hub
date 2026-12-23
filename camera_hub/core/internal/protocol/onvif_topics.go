@@ -4,6 +4,7 @@ import (
 	"camera-hub/internal/model"
 	"context"
 	"encoding/xml"
+	"errors"
 	"slices"
 	"time"
 )
@@ -40,13 +41,16 @@ func (topics *eventTopics) UnmarshalXML(d *xml.Decoder, root xml.StartElement) e
 	return nil
 }
 
-func (a *ONVIFAdapter) discoverEventTopics(ctx context.Context, endpoint string, attempt *subscriptionAttempt) {
+// discoverEventTopics 返回是否已完成能力探测。临时错误保留 false，以便重连时重试。
+func (a *ONVIFAdapter) discoverEventTopics(ctx context.Context, endpoint string, attempt *subscriptionAttempt) bool {
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	resp, err := a.soap(probe, endpoint, getEventProperties, `<tev:GetEventProperties/>`)
 	if err == nil {
 		attempt.topics.Store(&resp.TopicSet)
+		return true
 	}
+	return errors.Is(err, model.ErrUnsupported)
 }
 
 func (a *ONVIFAdapter) EventTopics() []model.EventType {

@@ -117,6 +117,8 @@ type Device struct {
 // RecordingPlan 是每摄像头独立的录像保留计划。
 // MaxBytes 为该设备录像目录的容量配额；到阈值后由清理逻辑自动覆盖最旧文件。
 type RecordingPlan struct {
+	Profile string `json:"profile,omitempty"`
+	TemporaryAudio bool `json:"-"`
 	DisableEvents bool   `json:"disable_events,omitempty"`
 	DeviceID      string `json:"device_id"`
 	Enabled       bool   `json:"enabled"`
