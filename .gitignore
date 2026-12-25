@@ -8,6 +8,10 @@ config.yaml
 deploy/docker/config/
 deploy/docker/record/
 deploy/docker/recordings/
+deploy/docker/models/
+**/*.onnx
+**/*.tflite
+**/__pycache__/
 auth_tokens.json
 **/auth_tokens.json
 
@@ -51,3 +55,4 @@ go2rtc.yaml
 *.recording.json
 
 /docs/PROJECT_MEMORY.md
+/docs/local-requirements/
