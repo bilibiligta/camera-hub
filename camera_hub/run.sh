@@ -1,29 +1,39 @@
-#!/command/with-contenv bashio
+#!/command/with-contenv bash
 # camera-hub HAOS 加载项启动脚本
-# 约定：从 /data/options.json 读取配置（bashio），以非 root 用户 abc 运行二进制。
+# 约定：从 /data/options.json 读取配置，以非 root 用户 abc 运行二进制。
 # 不修改 Home Assistant 现有配置，不触碰 Supervisor。
 
 set -euo pipefail
 umask 077
 
 # ---------------- 读取加载项配置 ----------------
-MQTT_HOST="$(bashio::config 'mqtt_host')"
-MQTT_PORT="$(bashio::config 'mqtt_port')"
-MQTT_USER="$(bashio::config 'mqtt_user')"
-MQTT_PASS="$(bashio::config 'mqtt_password')"
-TOPIC_PREFIX="$(bashio::config 'topic_prefix')"
-HTTP_PORT="$(bashio::config 'http_port')"
-RECORD_PATH="$(bashio::config 'record_path')"           # go2rtc 本地临时/快照目录
-RECORDING_PATH="$(bashio::config 'recording_path')"     # 核心录像根路径（可指向 /share 下的 NAS 挂载）
-LOG_LEVEL="$(bashio::config 'log_level')"
+fatal() { echo "camera-hub: $*" >&2; exit 1; }
+warn() { echo "camera-hub: $*" >&2; }
+
+# 只读 Supervisor 写入的本地选项。保留显式 false，不把配置内容放进参数或日志。
+read_option() {
+  jq -r --arg key "$1" --arg fallback "${2:-}" \
+    'if .[$key] == null then $fallback else .[$key] end' /data/options.json
+}
+jq -e 'type == "object"' /data/options.json >/dev/null || fatal "Invalid /data/options.json"
+GO2RTC_ENABLED="$(read_option 'go2rtc_enabled' 'true')"
+MQTT_HOST="$(read_option 'mqtt_host')"
+MQTT_PORT="$(read_option 'mqtt_port')"
+MQTT_USER="$(read_option 'mqtt_user')"
+MQTT_PASS="$(read_option 'mqtt_password')"
+TOPIC_PREFIX="$(read_option 'topic_prefix')"
+HTTP_PORT="$(read_option 'http_port' '8020')"
+RECORD_PATH="$(read_option 'record_path' '/data/record')"
+RECORDING_PATH="$(read_option 'recording_path' '/data/recordings')"
+LOG_LEVEL="$(read_option 'log_level')"
 # GB28181 平台端（SIP UAS）：默认关闭，开启后国标设备可直接注册进本程序
-GB28181_ENABLED="$(bashio::config 'gb28181_enabled')"
-GB28181_SERVER_ID="$(bashio::config 'gb28181_server_id')"
-GB28181_REALM="$(bashio::config 'gb28181_realm')"
-GB28181_PASSWORD="$(bashio::config 'gb28181_password')"
-GB28181_MEDIA_TRANSPORT="$(bashio::config 'gb28181_media_transport')"
-GB28181_PORT_RANGE="$(bashio::config 'gb28181_port_range')"
-GB28181_STRICT_AUTH="$(bashio::config 'gb28181_strict_auth')"
+GB28181_ENABLED="$(read_option 'gb28181_enabled')"
+GB28181_SERVER_ID="$(read_option 'gb28181_server_id')"
+GB28181_REALM="$(read_option 'gb28181_realm')"
+GB28181_PASSWORD="$(read_option 'gb28181_password')"
+GB28181_MEDIA_TRANSPORT="$(read_option 'gb28181_media_transport')"
+GB28181_PORT_RANGE="$(read_option 'gb28181_port_range')"
+GB28181_STRICT_AUTH="$(read_option 'gb28181_strict_auth')"
 
 # ---------------- 导出给核心进程 ----------------
 export CAMERA_HUB_HTTP_ADDR=":${HTTP_PORT}"
@@ -35,7 +45,8 @@ export CAMERA_HUB_MQTT_USER="${MQTT_USER}"
 export CAMERA_HUB_MQTT_PASS="${MQTT_PASS}"
 export CAMERA_HUB_TOPIC_PREFIX="${TOPIC_PREFIX}"
 # 核心录像根路径只认一个本地路径：recording_path（部署层负责把 NAS 挂到该路径）
-export CAMERA_HUB_RECORD_AUDIO="$(bashio::config 'record_audio' 'false')"
+CAMERA_HUB_RECORD_AUDIO="$(read_option 'record_audio' 'false')"
+export CAMERA_HUB_RECORD_AUDIO
 export CAMERA_HUB_RECORD_PATH="${RECORDING_PATH}"
 export CAMERA_HUB_GO2RTC_URL="http://127.0.0.1:1984"
 export CAMERA_HUB_LOG_LEVEL="${LOG_LEVEL}"
@@ -113,29 +124,29 @@ elif command -v su-exec >/dev/null 2>&1; then
 elif command -v gosu >/dev/null 2>&1; then
   RUNAS=(gosu abc)
 else
-  bashio::exit.nok "Missing privilege-drop utility"
+  fatal "Missing privilege-drop utility"
 fi
 
 # 按架构选择二进制
 case "$(uname -m)" in
   x86_64|amd64)  SUFFIX=amd64 ;;
   aarch64|arm64) SUFFIX=aarch64 ;;
-  *) bashio::exit.nok "Unsupported architecture: $(uname -m)" ;;
+  *) fatal "Unsupported architecture: $(uname -m)" ;;
 esac
 
 # Dockerfile 已在构建时按架构把二进制放到带后缀路径（amd64 / aarch64）
 CORE_BIN="/opt/camera-hub/bin/camera-hub-${SUFFIX}"
 GO2RTC_BIN="/opt/camera-hub/bin/go2rtc-${SUFFIX}"
 
-[ -x "${CORE_BIN}" ] || bashio::exit.nok "Missing binary: ${CORE_BIN}"
+[ -x "${CORE_BIN}" ] || fatal "Missing binary: ${CORE_BIN}"
 
 # 中继仅用于小米。关闭、缺少或端口冲突时不要向其他进程提供小米凭据，原生设备继续启动。
 export CAMERA_HUB_GO2RTC_ENABLED=false
-if bashio::config.true 'go2rtc_enabled'; then
+if [ "$GO2RTC_ENABLED" = true ]; then
   if [ ! -x "${GO2RTC_BIN}" ]; then
-    bashio::log.warning "Xiaomi relay is unavailable. Native media remains enabled."
+    warn "Xiaomi relay is unavailable. Native media remains enabled."
   elif wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
-    bashio::log.warning "Xiaomi relay port in use. Keeping the integration disabled."
+    warn "Xiaomi relay port in use. Keeping the integration disabled."
   else
     "${RUNAS[@]}" env -i PATH="$PATH" HOME="${CONF_DIR}" TZ="${TZ:-UTC}" \
       "${GO2RTC_BIN}" -c "${CONF_DIR}/go2rtc.yaml" -c /opt/camera-hub/relay-local.yaml &
@@ -149,31 +160,42 @@ if bashio::config.true 'go2rtc_enabled'; then
       sleep 0.3
     done
     if [ "$CAMERA_HUB_GO2RTC_ENABLED" != true ]; then
-      bashio::log.warning "Xiaomi relay did not start. Native media remains enabled."
+      warn "Xiaomi relay did not start. Native media remains enabled."
     fi
   fi
 fi
 
 # 仅用户选择后启动。隔离环境变量，模型目录只读，不下载模型或外发样本。
 unset CAMERA_HUB_VISION_SOCKET CAMERA_HUB_CRY_SOCKET
-if [ "$(bashio::config 'local_ai' 'false')" = true ]; then
+if [ "$(read_option 'local_ai' 'false')" = true ]; then
   ai_dir="$(mktemp -d /run/camera-hub-ai.XXXXXX)"
   chown abc:abc "$ai_dir"
   models=/share/camera-hub/models
   worker=/opt/camera-hub/vision/worker.py
   export CAMERA_HUB_VISION_SOCKET="$ai_dir/vision.sock"
-  "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
-    CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker" &
   if [ -f "$models/baby_cry.onnx" ]; then
     export CAMERA_HUB_CRY_SOCKET="$ai_dir/cry.sock"
-    "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
-      CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" python3 -B "$worker" cry &
   fi
+  (
+    # 仅显式启用 AI 时补装依赖。失败不阻塞核心启动。
+    if ! command -v python3 >/dev/null || ! python3 -I -B -c 'import cv2, numpy' >/dev/null 2>&1; then
+      if ! env -i PATH="$PATH" apk add --no-cache python3 py3-opencv py3-numpy; then
+        warn "Optional AI dependencies unavailable. Check Alpine connectivity and restart to retry."
+        exit 0
+      fi
+    fi
+    if [ -n "${CAMERA_HUB_CRY_SOCKET:-}" ]; then
+      "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
+        CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" python3 -B "$worker" cry &
+    fi
+    exec "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
+      CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker"
+  ) &
 fi
 
-bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
-HTTPS_ENABLED="$(bashio::config 'https_enabled')"
-if bashio::config.true 'https_enabled'; then
+echo "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
+HTTPS_ENABLED="$(read_option 'https_enabled')"
+if [ "$HTTPS_ENABLED" = true ]; then
   tls_dir="$(mktemp -d /run/camera-hub-tls.XXXXXX)"
   cp /ssl/fullchain.pem "$tls_dir/cert.pem"
   cp /ssl/privkey.pem "$tls_dir/key.pem"

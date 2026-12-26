@@ -1,6 +1,6 @@
 # camera-hub HAOS 加载项镜像
 # 核心与媒体服务使用预编译文件，录像依赖 Alpine FFmpeg。
-ARG BUILD_FROM
+ARG BUILD_FROM=ghcr.nju.edu.cn/home-assistant/base:3.24
 FROM ${BUILD_FROM} AS package
 ARG TARGETARCH
 ARG BUILD_ARCH
@@ -26,7 +26,7 @@ FROM ${BUILD_FROM}
 COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 COPY --from=package /out/ /opt/camera-hub/bin/
 RUN set -eu; \
-    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng python3 py3-opencv py3-numpy; \
+    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng bash jq; \
     mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
       getent group abc >/dev/null || addgroup -S -g 1000 abc; \

@@ -26,7 +26,7 @@ jobs:
         run: |
           base=$(awk -F'"' -v key="$ARCH:" '$1 ~ key { print $2 }' camera_hub/build.yaml)
           test -n "$base"
-          docker build --progress=plain --build-arg BUILD_FROM="$base" --build-arg BUILD_ARCH="$ARCH" -t camera-hub-addon:ci camera_hub
+          docker buildx build --pull --load --progress=plain --build-arg BUILD_FROM="$base" --build-arg BUILD_ARCH="$ARCH" -t camera-hub-addon:ci camera_hub
       - name: Start with fresh and legacy options
         run: |
           python3 -m venv "$RUNNER_TEMP/ha-yaml"
@@ -35,21 +35,42 @@ jobs:
           import json, yaml
           from pathlib import Path
           options = yaml.safe_load(Path('camera_hub/config.yaml').read_text())['options']
-          for name in ('fresh', 'legacy'):
+          for name in ('fresh', 'legacy', 'ai'):
               root = Path(name)
               root.mkdir()
               if name == 'legacy':
                   options.pop('local_ai', None)
+                  options['http_port'] = 8021
+                  config = root/'camera-hub'
+                  config.mkdir()
+                  (config/'config.yaml').write_text('server:\n  listen: "${CAMERA_HUB_HTTP_ADDR}"\n# retained\n')
+              if name == 'ai':
+                  options.update(local_ai=True, go2rtc_enabled=False, http_port=8020)
               (root/'options.json').write_text(json.dumps(options))
           PY
           for mode in fresh legacy; do
+            port=8020
+            if [ "$mode" = legacy ]; then port=8021; fi
             docker run -d --name "$mode" --network none -v "$PWD/$mode:/data" camera-hub-addon:ci
             ready=false
             for i in {1..45}; do
-              if docker exec "$mode" wget -q -O /dev/null http://127.0.0.1:8020/; then ready=true; break; fi
+              if docker exec "$mode" wget -q -O /dev/null "http://127.0.0.1:$port/"; then ready=true; break; fi
               test "$(docker inspect -f '{{.State.Running}}' "$mode")" = true || break
               sleep 1
             done
             if ! "$ready"; then docker logs --tail 50 "$mode"; exit 1; fi
+            if [ "$mode" = legacy ]; then docker exec legacy grep -q retained /data/camera-hub/config.yaml; fi
             docker stop -t 15 "$mode"
           done
+      - name: Check optional AI starts independently
+        run: |
+          docker run -d --name ai -v "$PWD/ai:/data" camera-hub-addon:ci
+          for i in {1..120}; do
+            if docker exec ai sh -ec 'test -S /run/camera-hub-ai.*/vision.sock && wget -q -O /dev/null http://127.0.0.1:8020/'; then
+              docker stop -t 15 ai
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs --tail 40 ai
+          exit 1
