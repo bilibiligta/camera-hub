@@ -42,7 +42,7 @@
 
 ## 本地分析选项
 
-基础移动与普通声音不需要 `local_ai`。启用 `local_ai: true` 并重启后，加载项启动单线程 OpenCV 视觉进程，人形使用内置 HOG。可选文件放入 `/share/camera-hub/models`，确保 `abc` 可读。
+基础移动与普通声音不需要 `local_ai`。从 1.7.37 起，基础镜像不再预装视觉依赖。开启 `local_ai: true` 后，如果容器缺少依赖，启动脚本会在后台从 Alpine 仓库安装 Python、NumPy 和 OpenCV。首次启用或重建容器后需能访问软件源，并留足存储空间。下载失败时，核心预览和录像仍可启动，恢复网络后重启以重试。不会自动下载模型。人形使用内置 HOG。可选文件放入 `/share/camera-hub/models`，确保 `abc` 可读。
 
 - 人脸匹配需要 `face_detection_yunet_2023mar.onnx`、`face_recognition_sface_2021dec_int8.onnx` 或对应的非量化版本，以及 `faces/` 下的单人脸登记图片。
 - 婴儿面部遮挡使用 `baby_face_cover.onnx`。启动时存在 `baby_cry.onnx` 才另起啼哭分类进程。加载项不会下载这些权重，也未附带训练好的婴儿 ONNX 模型。替换文件后重启并检查各检测项是否就绪。输入、输出和限制见[模型说明](../docs/ALGORITHM.md)。

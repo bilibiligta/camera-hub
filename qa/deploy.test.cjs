@@ -133,6 +133,18 @@ test('Docker isolates broadcast data from the recording mount and the relay', ()
   assert.match(read('deploy/docker/fnos.sh'), /test -w \/data\/broadcast-media/)
 })
 
+test('HAOS boots without Supervisor API access or the optional AI dependency set', () => {
+  const run = read('camera_hub/run.sh')
+  const image = read('camera_hub/Dockerfile')
+  assert.match(image, /^ARG BUILD_FROM=\S+/m)
+  assert.doesNotMatch(image,/py3-opencv|py3-numpy/)
+  assert.match(run,/\/data\/options\.json/)
+  assert.doesNotMatch(run,/bashio::|with-contenv bashio/)
+  assert.match(run,/read_option 'local_ai' 'false'[\s\S]+apk add --no-cache python3 py3-opencv py3-numpy/)
+  assert.match(read('camera_hub/config.yaml'),/local_ai: "bool\?"/)
+  assert.ok(read('camera_hub/.dockerignore').includes('!vision/worker.py'))
+})
+
 test('HAOS uses one manifest and the Xiaomi relay cannot read recordings or block core startup', () => {
   assert.ok(!fs.existsSync(path.join(root, 'deploy/haos-addon/config.yaml')))
   const config = read('camera_hub/config.yaml')

@@ -4,6 +4,14 @@
 
 ## 恢复与分工
 
+### 2026-12-26 v1.7.37 HAOS 安装问题
+
+用户本机由 1.7.34 升级到 1.7.36 失败，卸载后全新安装也失败。1.7.36 已在 main 出现，但未创建正式发布。用户提供的界面消息未包含 Supervisor 底层错误。不能据此确定本机失败在拉取、构建还是启动。
+
+19:01–19:04 主 Agent 构建实际加载项目录。两名 Agent 同期独立核对 Supervisor 构建参数、镜像清单和软件源。原 CI 仅构建通用 Docker 镜像。新增 [HAOS 实际构建测试](https://github.com/bilibiligta/camera-hub/actions/runs/51938325625) 在两架构上均构建成功，但无 Supervisor 的隔离容器启动均因访问 Supervisor 失败退出。按 Supervisor 的本地 options.json 接口改用 jq，保留显式 false 和旧配置。默认安装去除可选 OpenCV 依赖，显式开启时再在后台安装。该模式需要能访问 Alpine 软件源，不自动下载模型。
+
+[修复后测试](https://github.com/bilibiligta/camera-hub/actions/runs/51938894749) 使用加载项自身 build.yaml、Dockerfile 和构建上下文，amd64 和 aarch64 均通过全新配置、缺少 local_ai 的旧选项、自定义端口、已有配置文件保留和独立 AI 进程检查。前两种配置关闭容器网络。通用 Linux CI 另含 Docker 广播跨容器卷验证。272 项 Node、本机需求、HA 卡片和双架构同步校验通过。尚需验证真实 Supervisor 安装与升级，尤其是用户网络和存储环境。不要把容器测试写成真机通过。
+
 ### 2026-12-26 v1.7.36 发布前复核
 
 以已发布的 v1.7.35（5c5a998）为基线。14:33–14:34 完成分工和启动核对。本机时钟跳至 14:42，14:43–14:45 三名 Agent 同期开发、复测，主 Agent 同期接入 Docker 独立广播库和国标事件分类。
