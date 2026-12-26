@@ -39,7 +39,7 @@
       ? '<div class="player-stage" id="player-stage"></div>'
       : '<div class="player-placeholder">' + CH.icon('camera') +
           '<strong>设备已停用</strong>' +
-          '<p>' + u.esc(d.StreamError || '流尚未注册成功，请检查设备地址与 go2rtc 连接后重试。') + '</p>' +
+          '<p>' + u.esc(d.StreamError || '请确认设备已启用并检查网络连接。') + '</p>' +
         '</div>';
 
     var player =
@@ -504,7 +504,7 @@
       if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
       view.userStopped = false;
       playToggle.textContent = '停止播放'; view.state = 'connecting';
-      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:d.Protocol === 'xiaomi' || d.Protocol === 'gb28181', profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
+      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:true, profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
     });
 
     var fullscreen = document.getElementById('preview-fullscreen');
@@ -567,7 +567,7 @@
     view.player = CH.WebRTCPlayer.attach({
       container: stage,
       deviceId: view.id,
-      autoRecover: d.Protocol === 'xiaomi' || d.Protocol === 'gb28181',
+      autoRecover: true,
       profile: view.profile,
       onStatus: function (state) { playerStatus(view, state); }
     });

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"sync"
 
+	"camera-hub/internal/diagnostics"
+
 	gbsip "github.com/mickeyzzc/gb28181-go/platform/sip"
 )
 
@@ -57,6 +59,11 @@ func (m *MemoryStore) UpsertGB28181Device(_ context.Context, device gbsip.GB2818
 	m.devices[device.ID] = device
 	cb := m.onDevice
 	m.mu.Unlock()
+	if device.Status == "online" && (!existed || old.Status != "online") {
+		diagnostics.RecordAction(diagnostics.ActionDeviceOnline)
+	} else if device.Status == "offline" && old.Status == "online" {
+		diagnostics.RecordAction(diagnostics.ActionDeviceOffline)
+	}
 	if cb != nil && (!existed || old.Status != device.Status) {
 		cb(device)
 	}
@@ -122,6 +129,9 @@ func (m *MemoryStore) getChannel(channelID string) (gbsip.GB28181Channel, bool) 
 func (m *MemoryStore) MarkDeviceOffline(_ context.Context, id string) error {
 	m.mu.Lock()
 	if device, ok := m.devices[id]; ok {
+		if device.Status == "online" {
+			diagnostics.RecordAction(diagnostics.ActionDeviceOffline)
+		}
 		device.Status = "offline"
 		m.devices[id] = device
 	}

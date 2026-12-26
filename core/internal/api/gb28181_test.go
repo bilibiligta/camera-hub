@@ -1,10 +1,12 @@
 package api
 
 import (
+	"camera-hub/internal/media"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"camera-hub/internal/control"
@@ -16,6 +18,33 @@ import (
 type fakeGB28181Service struct {
 	status gb28181.StatusView
 	url    string
+}
+
+type nativeGBProbe struct {
+	fakeGB28181Service
+	calls atomic.Int32
+}
+
+func (p *nativeGBProbe) OpenNative(ctx context.Context, _ string) (*media.Input, error) {
+	p.calls.Add(1)
+	return nil, media.ErrClosed
+}
+
+func TestGBPreviewRejectsInvalidOfferBeforePointing(t *testing.T) {
+	s, auth, _ := newTestServer(t)
+	defer s.hub.Close()
+	service := &nativeGBProbe{}
+	s.SetGB28181(service)
+	header := adminHeader(t, auth)
+	path := "/api/v1/gb28181/channels/unit/webrtc"
+	bad := doRequest(t, s, "POST", path, header, "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 8\r\na=sendonly\r\n")
+	if bad.Code != 400 || service.calls.Load() != 0 {
+		t.Fatal("invalid offer reached SIP")
+	}
+	got := doRequest(t, s, "POST", path, header, "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n")
+	if got.Code != 502 || service.calls.Load() != 1 {
+		t.Fatalf("did not use native channel path, status=%d", got.Code)
+	}
 }
 
 func (f *fakeGB28181Service) Devices() []gb28181.DeviceView { return f.status.Devices }

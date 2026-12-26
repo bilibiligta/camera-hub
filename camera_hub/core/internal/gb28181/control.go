@@ -114,6 +114,10 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 		diagnostics.Record("gb28181", "error", "通道 "+id+" 不在线: "+err.Error())
 		return err
 	}
+	if s.broadcasts[id].ended() {
+		delete(s.broadcasts, id)
+		delete(s.talks, id)
+	}
 	if _, waiting := s.pendingVoice[id]; waiting || s.broadcasts[id] != nil || s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
@@ -163,12 +167,17 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 				select {
 				case <-h.Ready():
 					ready = true
+				case <-h.Done():
 				case <-deadline.Done():
 				}
 			}()
 		}
 		if ready && wait.Err() == nil && service.Err() == nil && s.snapshotRunning() {
-			s.broadcasts[id], s.talks[id] = frames, deviceID
+			b := &voiceBroadcast{frames: frames, done: h.Done()}
+			if b.ended() {
+				return model.ErrConflict
+			}
+			s.broadcasts[id], s.talks[id] = b, deviceID
 			return nil
 		}
 		_ = s.server.StopBroadcast(deviceID)
@@ -192,12 +201,26 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 		return errors.New("国标广播未收到设备音频邀请，请检查摄像头语音广播设置和 SIP 网络")
 	}
 	diagnostics.Record("gb28181", "info", "通道 "+id+" 尝试 SIP 点对点音频会话")
-	if err := s.server.StartTalk(id, deviceID, id); err != nil {
+	// Reserve only this channel during the SIP handshake. A stop request
+	// can cancel it while other channels keep sending audio.
+	wait, cancel := s.setupContext(ctx)
+	defer cancel()
+	s.pendingVoice[id] = voiceInvite{device: deviceID, cancel: cancel}
+	defer delete(s.pendingVoice, id)
+	func() {
+		s.talkMu.Unlock()
+		defer s.talkMu.Lock()
+		err = s.server.StartTalkContext(wait, id, deviceID, id)
+	}()
+	if err != nil {
+		if wait.Err() != nil {
+			return wait.Err()
+		}
 		reason, _ := talkRejection(err)
 		diagnostics.Record("gb28181", "error", "通道 "+id+" SIP 点对点失败: "+reason)
 		return errors.New("国标" + reason)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := wait.Err(); err != nil {
 		_ = s.server.StopTalk(id)
 		return err
 	}
@@ -209,6 +232,22 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 	diagnostics.Record("gb28181", "info", "通道 "+id+" SIP 点对点音频会话已建立")
 	s.talks[id] = deviceID
 	return nil
+}
+
+type voiceBroadcast struct {
+	frames chan []byte
+	done   <-chan struct{}
+}
+
+func (b *voiceBroadcast) ended() bool {
+	if b != nil {
+		select {
+		case <-b.done:
+			return true
+		default:
+		}
+	}
+	return false
 }
 
 // WriteTalkAudio 只接受已建立的对讲会话。帧为单声道 8kHz G.711 A-law。
@@ -238,13 +277,19 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 	if err != nil {
 		return err
 	}
-	if frames := s.broadcasts[id]; frames != nil && s.talks[id] == deviceID {
+	if b := s.broadcasts[id]; b != nil && s.talks[id] == deviceID {
+		frames := b.frames
 		if len(alaw)%160 != 0 || len(alaw)/160 > cap(frames) {
 			return model.ErrUnsupported
 		}
 		for len(alaw) > 0 {
+			if b.ended() {
+				return model.ErrConflict
+			}
 			select {
 			case frames <- append([]byte(nil), alaw[:160]...):
+			case <-b.done:
+				return model.ErrConflict
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(100 * time.Millisecond):
@@ -265,7 +310,7 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 func (s *Service) endVoice(id string) error {
 	deviceID := s.talks[id]
 	defer delete(s.talks, id)
-	if s.broadcasts[id] != nil {
+	if b := s.broadcasts[id]; b != nil {
 		delete(s.broadcasts, id)
 		if err := s.server.StopBroadcast(deviceID); err != nil {
 			diagnostics.Record("gb28181", "error", "停止语音广播失败")

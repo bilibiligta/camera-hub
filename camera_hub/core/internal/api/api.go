@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"camera-hub/internal/control"
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 // Server 提供 REST API 与 Web UI 静态资源。
 // 所有 /api/v1 接口强制鉴权；所有写操作额外要求管理员角色与人工会话上下文。
 type Server struct {
+	snapshots   snapshotCache
 	gbPrefs     *gbPreferences
 	discovering atomic.Bool
 	speaking    atomic.Bool
@@ -285,36 +288,81 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			index, err := reader.DeviceArchive(ctx)
 			if err != nil {
-				handleError(w, err)
+				writeArchiveError(w, err)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, index)
 			return
 		case "archive-play":
-			if r.Method != http.MethodGet {
-				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+			if r.Method != http.MethodGet && r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET 或 POST"))
 				return
 			}
 			if err := requireAdmin(r); err != nil {
 				handleError(w, err)
 				return
 			}
-			reader, ok := s.hub.lookup(id).(protocol.ArchiveReplayReader)
+			adapter := s.hub.lookup(id)
+			reader, ok := adapter.(protocol.ArchiveReplayReader)
 			if !ok {
 				handleError(w, model.ErrUnsupported)
 				return
 			}
-			index, err := strconv.Atoi(r.URL.Query().Get("index"))
-			if err != nil {
+			query, parseErr := url.ParseQuery(r.URL.RawQuery)
+			index, err := strconv.Atoi(query.Get("index"))
+			if parseErr != nil || len(query["index"]) != 1 || err != nil || index < 1 || index > 8 {
 				handleError(w, model.ErrUnsupported)
 				return
 			}
+			var start time.Time
+			if values, specified := query["start"]; specified {
+				start, err = time.Parse(time.RFC3339Nano, values[0])
+				if r.Method != http.MethodPost || len(values) != 1 || err != nil || start.IsZero() || start.UTC().Year() < 1 || start.UTC().Year() > 9999 {
+					writeError(w, http.StatusBadRequest, errors.New("回放起点需在 POST 请求中指定一个带时区的时间"))
+					return
+				}
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
+			if r.Method == http.MethodPost {
+				offer := readPreviewOffer(w, r)
+				if offer == nil {
+					return
+				}
+				var result []byte
+				if !start.IsZero() {
+					archive, ok := reader.(interface {
+						AnswerArchiveAt(context.Context, int, []byte, time.Time) ([]byte, error)
+					})
+					if !ok {
+						handleError(w, model.ErrUnsupported)
+						return
+					}
+					result, err = archive.AnswerArchiveAt(ctx, index, offer, start.UTC())
+				} else if archive, ok := reader.(interface {
+					AnswerArchive(context.Context, int, []byte) ([]byte, error)
+				}); ok {
+					result, err = archive.AnswerArchive(ctx, index, offer)
+				} else {
+					handleError(w, model.ErrUnsupported)
+					return
+				}
+				if err != nil {
+					writeArchiveError(w, err)
+					return
+				}
+				if ctx.Err() != nil || len(result) == 0 || len(result) > maxSDP || s.hub.lookup(id) != adapter {
+					writeError(w, http.StatusBadGateway, fmt.Errorf("设备录像回放协商失败，请检查 ONVIF Replay 和编码"))
+					return
+				}
+				diagnostics.RecordAction(diagnostics.ActionPlayback)
+				writePreviewAnswer(w, result)
+				return
+			}
 			url, err := reader.ReplayArchive(ctx, index)
 			if err != nil {
-				handleError(w, err)
+				writeArchiveError(w, err)
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")
@@ -811,6 +859,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
+		diagnostics.RecordAction(diagnostics.ActionLogin)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"authenticated": true,
 			"role":          string(role),
@@ -833,6 +882,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		handleError(w, err)
 		return
 	}
+	diagnostics.RecordAction(diagnostics.ActionLogout)
 	owner := control.SessionID(bearerToken(authorization))
 	s.hub.talk.CancelSession(owner)
 	s.hub.ptz.CancelSession(owner)
@@ -845,6 +895,10 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEventList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+		return
+	}
+	if r.URL.Query().Has("history") {
+		s.serveEventHistory(w, r)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.hub.RecentEvents())
@@ -992,6 +1046,7 @@ func (s *Server) afterSafetyChange() {
 	if !state.RecordEnabled {
 		s.hub.recorder.ForceStopAll()
 	}
+	s.hub.recorder.RefreshBuffers()
 }
 
 func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
@@ -1004,11 +1059,12 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			Enabled    bool    `json:"enabled"`
-			Model      string  `json:"model"`
-			Devices    string  `json:"devices"`
-			Confidence float64 `json:"confidence"`
-			Action     string  `json:"action"`
+			Enabled    bool                `json:"enabled"`
+			Model      string              `json:"model"`
+			Devices    string              `json:"devices"`
+			Targets    map[string][]string `json:"targets"`
+			Confidence float64             `json:"confidence"`
+			Action     string              `json:"action"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			handleError(w, err)
@@ -1022,6 +1078,7 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 			Enabled:    body.Enabled,
 			Model:      body.Model,
 			Devices:    body.Devices,
+			Targets:    body.Targets,
 			Confidence: body.Confidence,
 			Action:     body.Action,
 		}
@@ -1055,6 +1112,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if info, err := os.Stat(target); err == nil && info.IsDir() {
 		target = filepath.Join(target, "index.html")
 	}
+	// 页面、样式和脚本一起升级。保留条件请求，避免跨版本复用旧样式或旧信令代码。
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeFile(w, r, target)
 }
 

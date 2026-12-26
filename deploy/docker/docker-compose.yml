@@ -18,9 +18,6 @@ services:
         target: /config/go2rtc.yaml
         bind:
           create_host_path: false
-      - "${RECORD_PATH:-./record}:/record"
-      # 回放使用核心生成的同一路径。媒体服务仅需读取录像。
-      - "${RECORDING_PATH:-./recordings}:/data/recordings:ro"
     healthcheck:
       test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:1984/api/streams"]
       interval: 10s
@@ -40,10 +37,8 @@ services:
     network_mode: host
     restart: unless-stopped
     stop_grace_period: 30s
-    depends_on:
-      go2rtc:
-        condition: service_healthy
     environment:
+      - CAMERA_HUB_GO2RTC_ENABLED
       - "TZ=${TZ:-Asia/Shanghai}"
       - "CAMERA_HUB_HTTP_ADDR=${CAMERA_HUB_HTTP_ADDR:-:8080}"
       - "CAMERA_HUB_GO2RTC_URL=${CAMERA_HUB_GO2RTC_URL:-http://127.0.0.1:1984}"

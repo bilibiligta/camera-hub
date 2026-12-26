@@ -31,10 +31,11 @@ func TestLANReadOnly(t *testing.T) {
 			if ip == nil || !ip.IsPrivate() || ip.To4() == nil {
 				t.Fatal("须指定局域网 IPv4 地址")
 			}
+			client := lanTestClient(t, target.host)
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 			defer cancel()
 			t.Run("RTSP", func(t *testing.T) {
-				c, err := net.DialTimeout("tcp4", net.JoinHostPort(target.host, "554"), 4*time.Second)
+				c, err := client.Transport.(*http.Transport).DialContext(ctx, "tcp4", net.JoinHostPort(target.host, "554"))
 				if err != nil {
 					t.Fatal("RTSP 不可达")
 				}
@@ -53,7 +54,6 @@ func TestLANReadOnly(t *testing.T) {
 				t.Log("RTSP 检查不证明 SIP 已注册，须另行核对平台目录和 RTP")
 				return
 			}
-			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
 			a := NewONVIFAdapter(model.DeviceConfig{ONVIFEndpoint: target.host, Username: os.Getenv("CAMERA_HUB_TEST_ONVIF_USER"), Password: os.Getenv("CAMERA_HUB_TEST_ONVIF_PASSWORD")}, client, nil)
 			services, err := a.resolveServices(ctx)
 			if err != nil {
@@ -69,4 +69,24 @@ func TestLANReadOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only the explicitly selected private IPv4 address is allowed for the
+// opt-in device tests, including the device's advertised media ports.
+func lanTestClient(t *testing.T, host string) *http.Client {
+	t.Helper()
+	ip := net.ParseIP(host)
+	if !ip.IsPrivate() || ip.To4() == nil {
+		t.Fatal("invalid test target")
+	}
+	dialer := net.Dialer{Timeout: 4 * time.Second}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, target string) (net.Conn, error) {
+		addr, _, err := net.SplitHostPort(target)
+		if err != nil || !ip.Equal(net.ParseIP(addr)) {
+			return nil, model.ErrUnsupported
+		}
+		return dialer.DialContext(ctx, network, target)
+	}}, Timeout: 10 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
 }

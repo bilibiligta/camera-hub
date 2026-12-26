@@ -212,13 +212,15 @@ function makeDocument() {
       get outerHTML() { return '<div id="' + this.id + '">' + this.innerHTML + this._text + '</div>'; },
       addEventListener(type, cb) {
         (this._handlers[type] = this._handlers[type] || []).push(cb);
-        this[type] = cb; // 兼容既有测试里 element.click() 的调用方式
+        if (type !== 'close') this[type] = cb; // 保留原生 dialog.close()，兼容已有 element.click() 调用
       },
       removeEventListener() {},
       appendChild(child) { this.children.push(child); this._extra += child.outerHTML || child.textContent || child.innerHTML || ''; return child; },
       setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
       querySelector() { return null; }, querySelectorAll() { return []; },
       closest() { return null; }, matches() { return false; },
+      showModal() { this.open = true; },
+      close() { this.open = false; fire(this, 'close'); },
       focus() {}, select() {}, scrollIntoView() {}, remove() {},
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } }
     };
@@ -335,7 +337,7 @@ function loadPage(options = {}) {
   }
 
   vm.runInContext(VIEW_SRC, sandbox);
-  return { hub, view: hub.router.view, elements, document, calls, toasts, fetches };
+  return { hub, view: hub.router.view, elements, document, calls, toasts, fetches, window, sandbox };
 }
 
 /* ---------------- 页面契约 ---------------- */
@@ -522,4 +524,272 @@ test('CH.Broadcast 仍导出 encode/chunks/pacedSend，编码、分包与帧节�
   }, { aborted: false }, () => now, async ms => { now += ms; });
   assert.deepEqual(starts, [0, 20, 40, 60]);
   assert.equal(now, 80);
+});
+
+function openStudio(options = {}) {
+  const submitted = [];
+  const page = loadPage({
+    media: MEDIA_PAYLOAD, devices: [{ ID: 'speaker', Enabled: true, Capabilities: { Talk: true } }],
+    ...options,
+    api: {
+      async createBroadcastTask(body) {
+        submitted.push(plain(body));
+        return { ok: true, data: { item: { id: 'created' } } };
+      },
+      ...options.api
+    }
+  });
+  const el = id => page.document.getElementById('broadcast-' + id);
+  const speaker = { value: 'speaker', checked: true };
+  const selected = [];
+  page.document.querySelectorAll = selector => selector.includes('broadcast-device')
+    ? (selector.includes(':checked') && !speaker.checked ? [] : [speaker])
+    : selected;
+  const click = (id, dataset) => fire(el(id), 'click', dataset ? { target: { dataset } } : {});
+  page.view.mount();
+  return { ...page, el, click, speaker, submitted, selected };
+}
+
+test('新建与媒体库分开弹窗，秒级定时，纯文字无需客户端解码，退出页面不取消后台任务', async () => {
+  const page = openStudio();
+  await settle();
+  const html = page.view.render();
+  assert.equal((html.match(/<dialog\b/g) || []).length, 2);
+  assert.match(html, /id="broadcast-at"[^>]*step="1"/);
+  assert.match(html, /bc-sources/);
+  page.click('new');
+  assert.equal(page.document.getElementById('bc-dialog').open, true);
+  page.speaker.checked = true;
+  page.el('name').value = '测试任务';
+  page.el('text').value = '完整的最后一个字';
+  page.el('at').value = '2099-01-02T12:13:47';
+  await page.el('start').click();
+  page.view.unmount();
+  assert.deepEqual(page.submitted, [{
+    name: '测试任务', device_ids: ['speaker'], media_ids: [], voice: 'cmn', text: '完整的最后一个字',
+    scheduled_at: new Date('2099-01-02T12:13:47').toISOString()
+  }]);
+  assert.ok(!page.calls.some(v => /talk|sendAudio|updateBroadcastTask/.test(v)));
+});
+
+test('逐行重发保留重复媒体、文字、音色与设备选择，允许改设备和时间，运行中可停止', async () => {
+  const page = openStudio({ tasks: [{
+    id: 'old', name: '前一条', status: 'running', text: 'end', voice: 'en-us',
+    device_ids: ['speaker'], media_ids: ['m-gate','m-yard','m-gate']
+  }] });
+  await settle();
+  assert.match(page.el('tasks').innerHTML, /data-task-replay="old"/);
+  assert.match(page.el('tasks').innerHTML, /data-task-stop="old"/);
+  page.click('tasks', { taskStop: 'old' });
+  await settle();
+  assert.ok(page.calls.includes('updateBroadcastTask:old'));
+  page.speaker.checked = false;
+  page.click('tasks', { taskReplay: 'old' });
+  await settle();
+  assert.equal(page.speaker.checked, true);
+  assert.equal(page.el('name').value, '前一条');
+  assert.equal(page.el('text').value, 'end');
+  assert.equal(page.el('voice').value, 'en-us');
+  assert.match(page.el('segments').innerHTML, /晨间提示/);
+  page.speaker.value = 'changed';
+  page.el('at').value = '2099-03-04T10:00:01';
+  page.click('now');
+  await page.el('start').click();
+  assert.deepEqual(page.submitted, [{
+    name:'前一条', device_ids:['changed'], media_ids:['m-gate','m-yard','m-gate'],
+    text:'end', voice:'en-us', scheduled_at:''
+  }]);
+});
+
+test('本地与媒体库混排，上传失败不发残缺任务，重试复用已上传的片段', async () => {
+  const uploads = [];
+  const page = openStudio({ api: {
+    async uploadMedia(file) {
+      uploads.push(file.name);
+      if (uploads.length === 2) return {ok:false,status:500};
+      return { ok:true, data:{item:{id:'clip-'+uploads.length, name:file.name, size:file.size}} };
+    }
+  }});
+  await settle();
+  page.el('files').files = [new File(['first'], 'first.wav'), new File(['last'], 'last.wav')];
+  fire(page.el('files'),'change');
+  page.el('media-select').value = 'm-gate';
+  page.click('media-append');
+  await page.el('start').click();
+  assert.equal(page.submitted.length,0);
+  assert.match(page.el('status').textContent,/上传失败/);
+  await page.el('start').click();
+  assert.deepEqual(uploads,['first.wav','last.wav','last.wav']);
+  assert.deepEqual(page.submitted[0].media_ids,['clip-1','clip-3','m-gate']);
+});
+
+test('管理弹窗按选中行重命名和批删，直接引用媒体 ID 无需下载', async () => {
+  const renamed = [];
+  const page = openStudio({ api: {async renameMedia(id,name){renamed.push([id,name]);return {ok:true};}} });
+  page.window.confirm = () => true;
+  page.window.prompt = () => '改名';
+  await settle();
+  page.click('library-open');
+  assert.equal(page.el('library').open,true);
+  page.selected.push({value:'m-gate'});
+  page.click('media-rename');
+  await settle();
+  assert.deepEqual(renamed,[['m-gate','改名']]);
+  page.selected.push({value:'m-yard'});
+  page.click('media-delete');
+  await settle();
+  assert.deepEqual(page.calls.filter(v=>v.startsWith('deleteMedia:')),['deleteMedia:m-gate','deleteMedia:m-yard']);
+  page.click('media-list',{mediaAdd:'m-gate'});
+  await settle();
+  page.speaker.checked = true;
+  await page.el('start').click();
+  assert.deepEqual(page.submitted[0].media_ids,['m-gate']);
+});
+
+test('录音分段超限立即停收并释放麦克风，未超限的录音按实际格式保存', async () => {
+  let recorder, releases = 0;
+  const uploaded = [];
+  const page = openStudio({api:{async uploadMedia(file){
+    uploaded.push(file);
+    return {ok:true,data:{item:{id:'recorded'}}};
+  }}});
+  page.sandbox.navigator.mediaDevices = { async getUserMedia() {
+    return {getTracks(){return [{stop(){releases++;}}];}};
+  }};
+  page.sandbox.MediaRecorder = page.window.MediaRecorder = class {
+    constructor(){recorder=this;this.mimeType='audio/mp4';}
+    start(slice){this.slice=slice;this.state='recording';}
+    stop(){this.state='inactive';this.onstop();}
+  };
+  await settle();
+  await page.el('record').click();
+  assert.ok(recorder.slice > 0);
+  recorder.ondataavailable({data:{size:10*1024*1024}});
+  recorder.ondataavailable({data:{size:1}});
+  assert.equal(releases,1);
+  assert.match(page.el('record-status').textContent,/10\s*MB/);
+  await page.el('record').click();
+  recorder.ondataavailable({data:new Blob(['recording'])});
+  await page.el('record').click();
+  await page.el('start').click();
+  assert.equal(releases,2);
+  assert.equal(uploaded.length,1);
+  assert.match(uploaded[0].name,/\.m4a$/);
+  assert.deepEqual(page.submitted[0].media_ids,['recorded']);
+});
+
+
+test('页面离开时撤销未完成上传，既不建任务也不向后台发送取消', async () => {
+  let resolveUpload, signal;
+  const page = openStudio({api:{uploadMedia(file, controller) {
+    signal = controller;
+    return new Promise(resolve => {resolveUpload = resolve;});
+  }}});
+  await settle();
+  page.el('files').files = [new File(['sample'],'sample.wav')];
+  fire(page.el('files'),'change');
+  const starting = page.el('start').click();
+  page.view.unmount();
+  assert.equal(signal.aborted,true);
+  resolveUpload({ok:true,data:{item:{id:'stored'}}});
+  await starting;
+  assert.equal(page.submitted.length,0);
+  assert.ok(!page.calls.some(v=>v.startsWith('updateBroadcastTask:')));
+});
+
+test('麦克风权限在页面关闭后才返回时，立即释放且不启动录音', async () => {
+  const page = openStudio();
+  let approve, released = 0, started = 0;
+  page.sandbox.navigator.mediaDevices = { getUserMedia() {
+    return new Promise(resolve => {approve = resolve;});
+  }};
+  page.window.MediaRecorder = class { constructor(){started++;} };
+  const pending = page.el('record').click();
+  page.view.unmount();
+  approve({getTracks(){return [{stop(){released++;}}];}});
+  await pending;
+  assert.equal(released,1);
+  assert.equal(started,0);
+});
+
+test('媒体已满时仍可引用，已删除的片段不会被静默跳过，超长文字不会被截取提交', async () => {
+  const items = Array.from({length:20},(_,i)=>({id:'m'+i,name:'提示'+i,ext:'.wav',size:1}));
+  const page = openStudio({media:{items},tasks:[{id:'old',status:'done',media_ids:['deleted','m2'],device_ids:['speaker']}]});
+  await settle();
+  page.el('media-input').files = [new File(['extra'],'extra.wav')];
+  await page.el('media-upload').click();
+  assert.match(page.el('media-status').textContent,/20/);
+  assert.ok(!page.calls.includes('uploadMedia'));
+  page.click('tasks',{taskReplay:'old'});
+  await page.el('start').click();
+  assert.match(page.el('status').textContent,/不可用|移除|替换/);
+  page.click('segments',{removeSegment:'0'});
+  page.el('text').value = '播'.repeat(201);
+  await page.el('start').click();
+  assert.equal(page.submitted.length,0);
+  assert.match(page.el('status').textContent,/200/);
+  page.el('text').value = '播'.repeat(199)+'末';
+  await page.el('start').click();
+  assert.equal(page.submitted[0].text,'播'.repeat(199)+'末');
+  assert.deepEqual(page.submitted[0].media_ids,['m2']);
+});
+
+test('真实 API 配合模拟请求，手工合成片段只上传一次，任务只带媒体 ID 和选中设备', async () => {
+  const page = openStudio({realApi:true, respond(url,opts) {
+    if (url.endsWith('/speech')) return new Response(new Blob(['RIFFsynthetic']),{ headers:{'Content-Type':'audio/wav'} });
+    if (opts.method === 'POST' && url.endsWith('/media')) return jsonResponse({item:{id:'speech-clip'}},201);
+    if (opts.method === 'POST' && url.endsWith('/tasks')) return jsonResponse({item:{id:'task'}},201);
+    return jsonResponse({items:[]});
+  }});
+  await settle();
+  page.el('text').value = '合成语音';
+  page.el('voice').value = 'cmn';
+  await page.el('speech').click();
+  await Promise.all([page.el('start').click(),page.el('start').click()]);
+  await settle();
+  const writes = page.fetches.filter(f=>f.opts.method==='POST');
+  assert.deepEqual(writes.map(f=>f.url.split('/').pop()),['speech','media','tasks']);
+  const clip = writes[1].opts.body.get('file');
+  assert.equal(await clip.text(),'RIFFsynthetic');
+  assert.deepEqual(JSON.parse(writes[2].opts.body),{
+    name:'广播任务',device_ids:['speaker'],media_ids:['speech-clip'],text:'',voice:'',scheduled_at:''
+  });
+});
+
+test('日期输入不完整不得转成立即任务，提交过程中冻结可编辑项', async () => {
+  let complete;
+  const page = openStudio({api:{createBroadcastTask(){return new Promise(resolve=>{complete=resolve;});}}});
+  await settle();
+  page.el('text').value = '测试';
+  page.el('at').validity = {badInput:true};
+  await page.el('start').click();
+  assert.equal(complete,undefined);
+  page.el('at').validity.badInput = false;
+  const pending = page.el('start').click();
+  const locked = page.el('text').disabled;
+  complete({ok:false,status:400});
+  await pending;
+  assert.equal(locked,true);
+  assert.equal(page.el('text').disabled,false);
+  assert.equal(page.el('text').value,'测试');
+});
+
+test('会话切换从外部关闭任务弹窗时释放录音，不保留未提交的录音片段', async () => {
+  const page = openStudio();
+  let released = 0;
+  page.sandbox.navigator.mediaDevices = { async getUserMedia() {
+    return {getTracks(){return [{stop(){released++;}}];}};
+  }};
+  page.window.MediaRecorder = class {
+    start(){this.state='recording';this.ondataavailable({data:new Blob(['sample'])});}
+    stop(){this.state='inactive';this.onstop();}
+  };
+  await settle();
+  page.click('new');
+  await page.el('record').click();
+  const editor = page.document.getElementById('bc-dialog');
+  editor.close();
+  assert.equal(released,1);
+  page.view.unmount();
+  assert.doesNotMatch(page.el('segments').innerHTML,/录音-/);
 });

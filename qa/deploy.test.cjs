@@ -85,6 +85,27 @@ test('unexpected target files halt publication, and an incomplete swap rolls bac
   assert.equal(get('camera_hub/bin/camera-hub-arm64'), 'old')
 })
 
+test('HAOS publish retries transient locks during swap and rollback, with a limit', t => {
+  const {stage, get, api} = fixture(t)
+  const dirty = api.differences(stage, api.snapshot(stage))
+  const rename = fs.renameSync
+  let initial = 0, locked = 0, restore = 0
+  const fail = code => { throw Object.assign(new Error(code), {code}) }
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === path.join(stage, 'previous/core') && ++initial === 1) fail('EPERM')
+    if (from === path.join(stage, 'web')) { locked++; fail('EBUSY') }
+    if (from === path.join(stage, 'previous/core') && ++restore === 1) fail('EBUSY')
+    return rename(from, to)
+  })
+  assert.throws(() => api.publish(stage, dirty), {code: 'EBUSY'})
+  assert.equal(initial, 2)
+  assert.equal(restore, 2)
+  assert.equal(locked, 5)
+  assert.equal(get('camera_hub/core/config.example.yaml'), 'old')
+  assert.equal(get('camera_hub/web/index.html'), 'old')
+  assert.equal(get('.tools/haos-stage/web/index.html'), 'new')
+})
+
 test('source and destination directory links cannot escape the package', t => {
   const {dir, stage, api} = fixture(t)
   const input = api.snapshot(stage)
@@ -102,7 +123,7 @@ test('both bundled relay binaries match their declared architecture, features an
   assert.throws(() => sync.verifyELF(amd, 'arm64'), /ELF64/)
 })
 
-test('HAOS uses one manifest and Compose shares playback storage read-only with the relay', () => {
+test('HAOS uses one manifest and the Xiaomi relay cannot read recordings or block core startup', () => {
   assert.ok(!fs.existsSync(path.join(root, 'deploy/haos-addon/config.yaml')))
   const config = read('camera_hub/config.yaml')
   assert.match(config, /^slug: "camera_hub"$/m)
@@ -112,7 +133,8 @@ test('HAOS uses one manifest and Compose shares playback storage read-only with 
   for (const file of ['go2rtc.yaml', 'config.yaml']) assert.ok(run.includes('if [ ! -f "$' + '{CONF_DIR}/' + file + '" ]; then'))
   assert.doesNotMatch(run, /chown\s+-R/)
   const [relay, core] = read('deploy/docker/docker-compose.yml').split('\n  camera-hub:\n')
-  assert.match(relay, /RECORDING_PATH.*:\/data\/recordings:ro"/)
+  assert.doesNotMatch(relay, /RECORDING_PATH|RECORD_PATH|:\/record\b|\/data\/recordings/)
+  assert.doesNotMatch(core, /depends_on:\s+go2rtc:/)
   assert.match(core, /RECORDING_PATH.*:\/data\/recordings"/)
   assert.match(read('camera_hub/relay-local.yaml'), /listen: "127\.0\.0\.1:1984"/)
   for (const [prefix, dockerfile] of [['', 'deploy/docker/Dockerfile'], ['camera_hub/', 'camera_hub/Dockerfile']]) {

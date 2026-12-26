@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"time"
 
 	"camera-hub/internal/model"
@@ -24,26 +26,49 @@ func runAnalysis(ctx context.Context, adapter Source, relay Relay, id string, cf
 	if ctx.Err() != nil {
 		return
 	}
-	src, err := relay.RelayURL(id)
-	if err != nil {
-		return
-	}
-	args, err := analysisArgs(src, id, cfg.Model)
-	if err != nil {
-		return
-	}
-	// 注册流即可，不使用返回的预览地址，更不向子进程传递设备凭据。
-	register := adapter.StreamURL
-	if raw, ok := adapter.(interface {
-		RawStreamURL(context.Context) (string, error)
-	}); ok {
-		register = raw.RawStreamURL
+	if mask := visionMask(cfg.Model); mask != 0 {
+		// 服务未就绪时不为不可用的模型启动 FFmpeg，基础帧差仍可独立工作。
+		selected := model.AlgorithmModels(cfg)
+		if !slices.Contains(selected, "local-motion") {
+			available := VisionAvailable(ctx)
+			if !slices.ContainsFunc(selected, func(name string) bool { return available[name] }) {
+				return
+			}
+		}
 	}
 	registration, stopRegistration := context.WithTimeout(ctx, analysisRegistrationTimeout)
-	_, err = register(registration)
+	var src string
+	var err error
+	localID := id
+	if native, ok := adapter.(localProvider); ok {
+		src, err = native.MediaInput(registration, "main")
+		if err == nil {
+			u, parseErr := url.Parse(src)
+			if parseErr != nil || !net.ParseIP(u.Hostname()).IsLoopback() {
+				stopRegistration()
+				return
+			}
+			localID = strings.TrimPrefix(u.Path, "/")
+		}
+	} else if relay != nil {
+		src, err = relay.RelayURL(id)
+		if err == nil {
+			register := adapter.StreamURL
+			if raw, ok := adapter.(interface {
+				RawStreamURL(context.Context) (string, error)
+			}); ok {
+				register = raw.RawStreamURL
+			}
+			_, err = register(registration)
+		}
+	}
 	expired := registration.Err() != nil
 	stopRegistration()
 	if err != nil || expired || ctx.Err() != nil {
+		return
+	}
+	args, err := analysisArgs(src, localID, cfg.Model)
+	if err != nil {
 		return
 	}
 	process, cancel := context.WithCancel(ctx)
@@ -82,6 +107,11 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 		return nil, model.ErrUnsupported
 	}
 	args := []string{"-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "15000000", "-fflags", "+discardcorrupt", "-threads", "1", "-allowed_media_types"}
+	if visionMask(detector) != 0 {
+		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf",
+			"fps=2,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=bgr24",
+			"-threads", "1", "-f", "rawvideo", "pipe:1"), nil
+	}
 	switch detector {
 	case "local-motion":
 		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf", "fps=2,scale=160:90,format=gray", "-threads", "1", "-f", "rawvideo", "pipe:1"), nil
@@ -95,6 +125,9 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 }
 
 func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmConfig, out chan<- model.Event, onStall func()) error {
+	if mask := visionMask(cfg.Model); mask != 0 {
+		return analyzeVision(ctx, rd, id, cfg, mask, out, onStall)
+	}
 	var kind model.EventType
 	var size int
 	switch cfg.Model {

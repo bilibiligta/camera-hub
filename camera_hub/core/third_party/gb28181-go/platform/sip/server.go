@@ -189,7 +189,7 @@ type Server struct {
 	talkSeq      int
 
 	perDeviceMu  map[string]*sync.Mutex // serialize SIP handling per device
-	inviteMu     map[string]*sync.Mutex // serialize InviteChannel per channel (issue #169)
+	inviteMu     platform.ChannelLocks  // serialize InviteChannel per channel (issue #169)
 	authFailures *authFailureTracker    // REGISTER brute-force backstop (issue #38)
 
 	// gbLoc pins the zone for naive GB/T 28181 device-clock timestamps
@@ -238,7 +238,6 @@ func NewServer(cfg Config, deviceMgr *platform.DeviceManager, sessionMgr *platfo
 		talks:         make(map[string]*talkSession),
 		broadcasts:    make(map[string]*broadcastSession),
 		perDeviceMu:   make(map[string]*sync.Mutex),
-		inviteMu:      make(map[string]*sync.Mutex),
 	}
 	s.alarmLinkage = newAlarmLinkage(
 		s.InviteChannel, s.ByeChannel,
@@ -479,6 +478,9 @@ func (s *Server) Stop() error {
 		s.cancel()
 		s.cancel = nil
 	}
+	for id := range s.broadcasts {
+		s.detachBroadcast(id)
+	}
 	srv := s.gosipSrv
 	s.gosipSrv = nil
 	s.mu.Unlock()
@@ -702,24 +704,23 @@ func (s *Server) buildRequest(method sip.RequestMethod, serverHost string, from,
 // Idempotent: when the channel already has an active session it returns nil
 // without sending anything (auto-INVITE fires on every device re-REGISTER).
 func (s *Server) InviteChannel(deviceID, channelID string) error {
+	return s.InviteChannelContext(context.Background(), deviceID, channelID)
+}
+
+// InviteChannelContext limits setup only. An established receiver is shared
+// and survives cancellation of the request that opened it.
+func (s *Server) InviteChannelContext(ctx context.Context, deviceID, channelID string) error {
+	if err := s.inviteMu.Lock(ctx, channelID); err != nil {
+		return err
+	}
+	defer s.inviteMu.Unlock(channelID)
+
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
 	if srv == nil {
 		return fmt.Errorf("gb28181: SIP server not started")
 	}
-
-	// Serialize per channel (issue #169): concurrent InviteChannel calls
-	// (auto-INVITE on every device re-REGISTER, recorder start, alarm
-	// linkage) used to race the receiver check below — both saw no receiver,
-	// both ran inviteCore, and the second sessionMgr.Invite recycled the
-	// first's half-open session mid-handshake (Invite's idempotency guard
-	// BYEs whatever it finds), tearing each other's media down. Under the
-	// gate the check-then-invite sequence is atomic; a caller that waited
-	// finds the winner's receiver and no-ops.
-	inviteMu := s.getInviteMu(channelID)
-	inviteMu.Lock()
-	defer inviteMu.Unlock()
 
 	// Idempotency: an active receiver means the session is already up — but
 	// surface the live session to the CURRENT recorder before returning. A
@@ -797,10 +798,14 @@ func (s *Server) InviteChannel(deviceID, channelID string) error {
 		return fmt.Errorf("gb28181: recorder for camera %q not running — deferring INVITE for channel %s", cameraID, channelID)
 	}
 
-	if err := s.inviteCore(deviceID, ch, netAddr, serverHost, onAU, onAudio); err != nil {
+	if err := s.inviteCoreContext(ctx, deviceID, ch, netAddr, serverHost, onAU, onAudio); err != nil {
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = s.sessionMgr.Bye(channelID)
+		return err
+	}
 	_ = s.sessionMgr.MarkPlaying(channelID)
 	if cameraID != "" {
 		if enrol := s.enroller(); enrol != nil {
@@ -812,7 +817,9 @@ func (s *Server) InviteChannel(deviceID, channelID string) error {
 	// some stall their stream mid-session — a zombie receiver then blocks
 	// every future auto-INVITE. Recycling the session forces a fresh stream
 	// (and a fresh IDR) from the device.
-	go s.watchSession(deviceID, channelID)
+	if !s.cfg.ManagedLiveSessions {
+		go s.watchSession(deviceID, channelID)
+	}
 	slog.Info("gb28181: INVITE answered, ACK sent", "channel", channelID, "device", deviceID)
 	return nil
 }
@@ -824,6 +831,13 @@ func (s *Server) InviteChannel(deviceID, channelID string) error {
 // (#560) — the caller supplies the AU/audio callbacks and owns post-answer
 // policy (watchdog, recorder notification, teardown).
 func (s *Server) inviteCore(deviceID string, ch *platform.Channel, netAddr, serverHost string, onAU func(au [][]byte, ptsTicks int64, isIDR bool), onAudio platform.AudioFrameHandler) error {
+	return s.inviteCoreContext(context.Background(), deviceID, ch, netAddr, serverHost, onAU, onAudio)
+}
+
+func (s *Server) inviteCoreContext(ctx context.Context, deviceID string, ch *platform.Channel, netAddr, serverHost string, onAU func(au [][]byte, ptsTicks int64, isIDR bool), onAudio platform.AudioFrameHandler) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	channelID := ch.ID
 	sdp, err := s.sessionMgr.Invite(ch, serverHost, netAddr, nil, onAU, onAudio)
 	if err != nil {
@@ -866,13 +880,22 @@ func (s *Server) inviteCore(deviceID string, ch *platform.Channel, netAddr, serv
 
 	s.decorateOutgoing(deviceID, req)
 
+	if err := ctx.Err(); err != nil {
+		_ = s.sessionMgr.Bye(channelID)
+		return err
+	}
 	tx, err := srv2.Request(req)
 	if err != nil {
 		_ = s.sessionMgr.Bye(channelID)
 		return fmt.Errorf("gb28181: send INVITE to %s: %w", channelID, err)
 	}
 
-	resp, err := s.awaitInviteAnswer(srv2, tx, req)
+	receiver := s.sessionMgr.GetReceiver(channelID)
+	if receiver == nil {
+		_ = tx.Cancel()
+		return net.ErrClosed
+	}
+	resp, err := s.awaitInviteAnswerContext(ctx, receiver.Done(), srv2, tx, req)
 	if err != nil {
 		_ = s.sessionMgr.Bye(channelID)
 		// 486 Busy usually means the device still holds a dialog from before
@@ -898,7 +921,12 @@ func (s *Server) inviteCore(deviceID string, ch *platform.Channel, netAddr, serv
 		}
 		s.mu.Lock()
 		s.dialogs[channelID] = &inviteDialog{req: req, resp: resp}
+		retired := s.sessionMgr.GetReceiver(channelID) != receiver
 		s.mu.Unlock()
+		if retired {
+			_ = s.sendByeForChannel(channelID)
+			return net.ErrClosed
+		}
 		// Seed the no-PSM audio fallback from the answer SDP: devices that
 		// mux audio into the PS stream without ever sending a Program Stream
 		// Map are otherwise undecodable (the codec is unknowable from raw
@@ -911,7 +939,7 @@ func (s *Server) inviteCore(deviceID string, ch *platform.Channel, netAddr, serv
 		// tcp-active: the device's answer SDP carries its media address —
 		// dial it now that the dialog is confirmed.
 		if s.cfg.MediaTransport == platform.MediaTCPActive {
-			if err := s.sessionMgr.ConnectActiveTCP(channelID, []byte(resp.Body())); err != nil {
+			if err := s.sessionMgr.ConnectActiveTCPContext(ctx, channelID, []byte(resp.Body())); err != nil {
 				slog.Warn("gb28181: tcp-active media connect failed", "channel", channelID, "error", err)
 				_ = s.sessionMgr.Bye(channelID)
 				return fmt.Errorf("gb28181: INVITE to %s: %w", channelID, err)
@@ -1022,6 +1050,10 @@ func (s *Server) watchSession(deviceID, channelID string) {
 // ACKs from it after gosip owns it is safe because gosip (>= 798b72c)
 // clones instead of mutating the shared Via in SetViaHop (#95/#87).
 func (s *Server) awaitInviteAnswer(srv gosip.Server, tx sip.ClientTransaction, invite sip.Request) (sip.Response, error) {
+	return s.awaitInviteAnswerContext(context.Background(), nil, srv, tx, invite)
+}
+
+func (s *Server) awaitInviteAnswerContext(ctx context.Context, retired <-chan struct{}, srv gosip.Server, tx sip.ClientTransaction, invite sip.Request) (sip.Response, error) {
 	responses := tx.Responses()
 	deadline := time.NewTimer(s.cfg.InviteTimeout())
 	defer deadline.Stop()
@@ -1030,6 +1062,12 @@ func (s *Server) awaitInviteAnswer(srv gosip.Server, tx sip.ClientTransaction, i
 
 	for {
 		select {
+		case <-retired:
+			_ = tx.Cancel()
+			return nil, net.ErrClosed
+		case <-ctx.Done():
+			_ = tx.Cancel()
+			return nil, ctx.Err()
 		case resp, ok := <-responses:
 			if !ok {
 				return nil, s.checkRTPConfirmed(tx)
@@ -1047,6 +1085,10 @@ func (s *Server) awaitInviteAnswer(srv gosip.Server, tx sip.ClientTransaction, i
 			// 1xx provisional — keep waiting.
 
 		case <-speculative.C:
+			if err := ctx.Err(); err != nil {
+				_ = tx.Cancel()
+				return nil, err
+			}
 			speculative.Stop()
 			if err := srv.Send(buildSpeculativeAck(invite)); err != nil {
 				slog.Debug("gb28181: speculative ACK send failed", "error", err)
@@ -1253,6 +1295,13 @@ func (s *Server) notifyCameraBye(deviceID, channelID string) {
 func (s *Server) OnDeviceOffline(deviceID string) {
 	s.sessionMgr.ByeDevice(deviceID)
 	for _, ch := range s.deviceMgr.Channels(deviceID) {
+		// ByeDevice does not transmit BYE. Discard obsolete dialog state
+		// locally, unless a new receiver already owns the channel.
+		s.mu.Lock()
+		if s.sessionMgr.GetReceiver(ch.ID) == nil {
+			delete(s.dialogs, ch.ID)
+		}
+		s.mu.Unlock()
 		s.notifyCameraBye(deviceID, ch.ID)
 	}
 }
@@ -1262,6 +1311,9 @@ func (s *Server) OnDeviceOffline(deviceID string) {
 // streams recover after NVR restarts (cameras exist; the device re-registers)
 // without waiting for a manual invite.
 func (s *Server) autoInviteDevice(deviceID string) {
+	if s.cfg.ManagedLiveSessions {
+		return
+	}
 	enrol := s.enroller()
 	if enrol == nil {
 		return
@@ -1410,7 +1462,7 @@ func (s *Server) handleRegister(req sip.Request, tx sip.ServerTransaction) {
 			existing.Mu.RUnlock()
 			if addrChanged {
 				slog.Info("gb28181: device address changed — recycling sessions", "device", deviceID, "new_source", req.Source())
-				s.sessionMgr.ByeDevice(deviceID)
+				s.OnDeviceOffline(deviceID)
 			}
 		}
 		s.deviceMgr.Register(&platform.Device{
@@ -1537,11 +1589,8 @@ func (s *Server) requestCatalog(deviceID string) error {
 // teardownDevice stops every session of a device and notifies the bound
 // cameras (used on unregister / keepalive OFF).
 func (s *Server) teardownDevice(deviceID string) {
-	s.sessionMgr.ByeDevice(deviceID)
+	s.OnDeviceOffline(deviceID)
 	s.unsubscribeDevice(deviceID)
-	for _, ch := range s.deviceMgr.Channels(deviceID) {
-		s.notifyCameraBye(deviceID, ch.ID)
-	}
 }
 
 // handleMessage processes device MESSAGE bodies (keepalive, catalog,
@@ -2070,7 +2119,7 @@ func (s *Server) handleBye(req sip.Request, tx sip.ServerTransaction) {
 
 	// A BYE whose Call-ID matches an active talk session ends the intercom
 	// (#341) — the device hung up on the caller.
-	if s.stopTalkOnBye(req) {
+	if s.stopBroadcastOnBye(req) || s.stopTalkOnBye(req) {
 		s.respond(req, tx, statusOK, "OK", nil)
 		return
 	}
@@ -2121,7 +2170,22 @@ func (s *Server) handleBye(req sip.Request, tx sip.ServerTransaction) {
 		byeDevice = s.deviceOfChannel(byeChannel)
 	}
 
+	// A delayed BYE (including one from a finished talk) can have the same
+	// channel as a replacement INVITE. Check and retire under its setup lock.
+	if err := s.inviteMu.Lock(context.Background(), byeChannel); err != nil {
+		return
+	}
+	defer s.inviteMu.Unlock(byeChannel)
 	s.mu.Lock()
+	if dialog := s.dialogs[byeChannel]; dialog != nil {
+		got, hasID := req.CallID()
+		want, known := dialog.resp.CallID()
+		if hasID && known && got.String() != want.String() {
+			s.mu.Unlock()
+			s.respond(req, tx, statusOK, "OK", nil)
+			return
+		}
+	}
 	delete(s.dialogs, byeChannel)
 	s.mu.Unlock()
 	_ = s.sessionMgr.Bye(byeChannel)
@@ -2366,19 +2430,6 @@ func (s *Server) getDeviceMu(deviceID string) *sync.Mutex {
 	if !ok {
 		mu = &sync.Mutex{}
 		s.perDeviceMu[deviceID] = mu
-	}
-	return mu
-}
-
-// getInviteMu returns (creating if needed) the per-channel INVITE mutex
-// (issue #169).
-func (s *Server) getInviteMu(channelID string) *sync.Mutex {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	mu, ok := s.inviteMu[channelID]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.inviteMu[channelID] = mu
 	}
 	return mu
 }

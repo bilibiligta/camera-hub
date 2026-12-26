@@ -2,12 +2,13 @@
 
 安全边界（SEC）：
 - 嵌入令牌只在 config entry 中保存一次；本模块建立 API 客户端后注入 header，
-  实体与服务只暴露设备/事件/流地址，绝不把令牌写入状态、属性或事件总线。
+  实体与服务只暴露设备和事件元数据，媒体地址和嵌入令牌均留在后端。
 - 云台 / 对讲为按压式执行器：服务层强制方向白名单与时长上限，
   且仅允许人工触发（自动化/算法事件不得驱动，后端会再次校验）。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import hashlib
 from pathlib import Path
@@ -28,7 +29,6 @@ from .api import (
     CameraHubApiError,
     CameraHubAuthError,
     CameraHubConnectionError,
-    CameraHubPlaybackError,
 )
 from .const import (
     ATTR_DEVICE_ID,
@@ -44,12 +44,14 @@ from .const import (
     DOMAIN,
     EVENT_RECORDINGS_UPDATED,
     MAX_PTZ_DURATION_MS,
+    MAX_SDP_BYTES,
     MIN_PTZ_DURATION_MS,
     PLATFORMS,
     PTZ_DIRECTIONS,
     SERVICE_PLAY_RECORDINGS,
     SERVICE_PTZ,
     SERVICE_TALK,
+    STREAM_PROFILES,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,6 +63,53 @@ class CameraHubRuntime:
     def __init__(self, api: CameraHubApi, coordinator: "CameraHubCoordinator") -> None:
         self.api = api
         self.coordinator = coordinator
+        self.talks: dict[tuple[str, str], _CardTalk] = {}
+
+
+class _CardTalk:
+    """卡片对讲随 WebSocket 断开或配置条目卸载释放。"""
+
+    def __init__(self, hass: HomeAssistant, runtime: CameraHubRuntime,
+                 connection: Any, device: str, session: str) -> None:
+        self.hass = hass
+        self.runtime = runtime
+        self.connection = connection
+        self.key = (device, session)
+        self.closing: asyncio.Task[bool] | None = None
+        self.disconnected = False
+        runtime.talks[self.key] = self
+        connection.subscriptions[self] = self.disconnect
+        self.opening = hass.async_create_task(runtime.api.async_media(device, "start", "", session))
+
+    def detach(self) -> None:
+        if not self.disconnected:
+            self.connection.subscriptions.pop(self, None)
+        if self.runtime.talks.get(self.key) is self:
+            self.runtime.talks.pop(self.key)
+
+    def disconnect(self) -> None:
+        # HA 自行删除正在遍历的订阅，避免在此处重复删除。
+        self.disconnected = True
+        self.close()
+
+    def close(self) -> asyncio.Task[bool]:
+        if self.closing is None:
+            self.closing = self.hass.async_create_task(self._stop())
+        return self.closing
+
+    async def _stop(self) -> bool:
+        device, session = self.key
+        if not self.opening.done():
+            self.opening.cancel()
+            await asyncio.gather(self.opening, return_exceptions=True)
+        try:
+            await self.runtime.api.async_media(device, "stop", "", session)
+            return True
+        except CameraHubApiError:
+            _LOGGER.warning("卡片对讲停止请求失败，请检查设备状态")
+            return False
+        finally:
+            self.detach()
 
 
 class CameraHubCoordinator(DataUpdateCoordinator):
@@ -149,7 +198,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """卸载平台；最后一个实例卸载时移除服务。"""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        runtime = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if runtime and runtime.talks:
+            await asyncio.gather(*(talk.close() for talk in list(runtime.talks.values())))
     if not hass.data.get(DOMAIN):
         for service in (SERVICE_PTZ, SERVICE_TALK, SERVICE_PLAY_RECORDINGS):
             if hass.services.has_service(DOMAIN, service):
@@ -162,7 +213,9 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-def _get_runtime_for_device(hass: HomeAssistant, device_id: str) -> CameraHubRuntime | None:
+def _get_runtime_for_device(
+    hass: HomeAssistant, device_id: str, *, require_known: bool = False
+) -> CameraHubRuntime | None:
     """按设备 ID 找到所属实例的运行时数据。"""
     runtimes = list(hass.data.get(DOMAIN, {}).values())
     for runtime in runtimes:
@@ -170,8 +223,8 @@ def _get_runtime_for_device(hass: HomeAssistant, device_id: str) -> CameraHubRun
         for device in data.get("devices", []):
             if str(device.get("id")) == str(device_id):
                 return runtime
-    # 兜底：只配置了一个实例时直接使用它
-    return runtimes[0] if len(runtimes) == 1 else None
+    # 保留旧服务的单实例兜底。媒体命令只接受授权列表中的设备。
+    return runtimes[0] if not require_known and len(runtimes) == 1 else None
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
@@ -243,6 +296,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
         except CameraHubApiError as err:
             raise HomeAssistantError(f"读取录像列表失败: {err}") from err
 
+        # 列表可能带有回放入口。卡片点播时用文件名另行发起带权限校验的协商。
+        fields = ("device_id", "name", "id", "recording_id", "size", "modified_at")
+        recordings = [
+            {key: item[key] for key in fields if key in item}
+            for item in recordings
+            if item.get("device_id", device_id) == device_id
+        ]
         # 选择待播放项：优先匹配 recording_id，否则取第一条
         chosen: dict[str, Any] | None = None
         if recording_id:
@@ -259,26 +319,10 @@ def _async_register_services(hass: HomeAssistant) -> None:
         if chosen is None and recordings:
             chosen = recordings[0]
 
-        # 用令牌在 HA 后端换取可播放 url（令牌绝不下发到浏览器/事件总线）。
-        # 拿不到时保持原行为：只广播选中的录像元数据，卡片显示占位。
-        playing_payload: dict[str, Any] = dict(chosen) if chosen else {}
-        if chosen:
-            name = str(chosen.get("name") or chosen.get("id") or "")
-            try:
-                play_info = await runtime.api.async_play_recording(device_id, name)
-                if play_info.get("url"):
-                    playing_payload["url"] = play_info["url"]
-            except CameraHubPlaybackError as err:
-                _LOGGER.debug("录像 %s 回放暂不可用: %s", name, err)
-            except CameraHubAuthError as err:
-                _LOGGER.debug("录像 %s 回放被屏蔽/越权: %s", name, err)
-            except CameraHubApiError as err:
-                _LOGGER.debug("换取录像 %s 播放地址失败: %s", name, err)
-
-        # SEC：广播的是后端换取的可播放 url，绝不含嵌入令牌
+        # 仅广播选中的元数据，刷新列表不额外打开录像。
         hass.bus.async_fire(
             EVENT_RECORDINGS_UPDATED,
-            {"device_id": device_id, "recordings": recordings, "playing": playing_payload},
+            {"device_id": device_id, "recordings": recordings, "playing": chosen or {}},
         )
 
     hass.services.async_register(DOMAIN, SERVICE_PTZ, _handle_ptz, schema=ptz_schema)
@@ -291,25 +335,88 @@ def _async_register_services(hass: HomeAssistant) -> None:
 @websocket_api.websocket_command({
     vol.Required("type"): "camera_hub/media",
     vol.Required("device_id"): vol.All(str, vol.Length(min=1, max=128)),
-    vol.Required("session"): vol.Match(r"^[0-9a-f]{32}$"),
+    vol.Required("session"): vol.All(str, vol.Match(r"^[0-9a-f]{32}\Z")),
     vol.Required("action"): vol.In(["offer", "start", "audio", "stop"]),
+    vol.Optional("profile", default="main"): vol.In(STREAM_PROFILES),
     vol.Optional("recording", default=""): vol.All(str, vol.Length(max=255)),
-    vol.Optional("payload", default=""): vol.All(str, vol.Length(max=524288)),
+    vol.Optional("payload", default=""): vol.All(str, vol.Length(max=MAX_SDP_BYTES)),
 })
 @websocket_api.async_response
 async def _media_command(hass, connection, msg):
     """仅允许管理员在当前连接内操作，音频不经过服务事件总线。"""
     device = msg["device_id"]
-    runtime = _get_runtime_for_device(hass, device)
-    if not connection.user.is_admin or runtime is None:
-        connection.send_error(msg["id"], "unauthorized", "需要管理员权限和已配置的设备")
-        return
+    runtime = (
+        _get_runtime_for_device(hass, device, require_known=True)
+        if connection.user.is_admin else None
+    )
     session = hashlib.sha256(
         f"{connection.user.id}:{id(connection)}:{msg['session']}".encode()
     ).hexdigest()[:32]
+    action = msg["action"]
+    if runtime is None:
+        # 只释放本连接已登记的会话，不为失权请求新建任何控制操作。
+        if action in ("audio", "stop"):
+            for entry in list(hass.data.get(DOMAIN, {}).values()):
+                if active := entry.talks.get((device, session)):
+                    await asyncio.shield(active.close())
+        connection.send_error(msg["id"], "unauthorized", "需要管理员权限和已配置的设备")
+        return
+    talk = runtime.talks.get((device, session))
     try:
-        result = await runtime.api.async_media(device, msg["action"], msg["payload"], session, msg["recording"])
+        if action == "start":
+            if talk is not None:
+                raise CameraHubApiError("当前对讲尚未结束")
+            talk = _CardTalk(hass, runtime, connection, device, session)
+            try:
+                await talk.opening
+            except CameraHubConnectionError:
+                # 未收到启动应答也可能已经成功占用设备。
+                await asyncio.shield(talk.close())
+                raise
+            except CameraHubApiError:
+                talk.detach()
+                raise
+            if talk.disconnected:
+                return
+            if talk.closing or not connection.user.is_admin or (
+                _get_runtime_for_device(hass, device, require_known=True) is not runtime
+            ):
+                await asyncio.shield(talk.close())
+                raise CameraHubApiError("对讲已结束")
+        elif action == "stop" and talk is not None:
+            if not await asyncio.shield(talk.close()):
+                raise CameraHubApiError("停止对讲失败")
+        elif action == "offer":
+            request = runtime.api.async_media(
+                device, action, msg.get("payload", ""), session, msg.get("recording", ""),
+                profile=msg.get("profile", "main"),
+            )
+            # 让 HA 在配置条目卸载时中断实时和回放协商，释放 HTTP 连接。
+            result = await runtime.coordinator.config_entry.async_create_background_task(
+                hass, request, "camera_hub media offer"
+            )
+            if not connection.user.is_admin or (
+                _get_runtime_for_device(hass, device, require_known=True) is not runtime
+            ):
+                connection.send_error(msg["id"], "unauthorized", "设备或访问权限已变更")
+                return
+        else:
+            if action == "audio" and (talk is None or talk.closing or not talk.opening.done()):
+                raise CameraHubApiError("对讲未就绪")
+            await runtime.api.async_media(device, action, msg.get("payload", ""), session)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if action == "start" and talk is not None:
+            talk.close()
+            if talk.disconnected and current and not current.cancelling():
+                return
+        if current is None or current.cancelling() or action not in ("offer", "start"):
+            raise
+        connection.send_error(msg["id"], "media_failed", "媒体协商已取消")
+        return
     except CameraHubApiError:
+        if action == "audio" and talk is not None:
+            await asyncio.shield(talk.close())
         connection.send_error(msg["id"], "media_failed", "请检查设备、媒体服务和授权范围")
         return
     connection.send_result(msg["id"], result if msg["action"] == "offer" else None)

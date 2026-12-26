@@ -78,17 +78,15 @@ func TestBroadcastMediaLifecycle(t *testing.T) {
 	}
 
 	// 索引与音频文件都必须 0600。广播数据目录取录像目录的父目录：测试夹具的录像目录是 <dir>/recordings。
-	indexPath := filepath.Join(dir, "recordings", "broadcast-media", "index.json")
-	audioPath := filepath.Join(dir, "recordings", "broadcast-media", created.Item.ID+".wav")
-	if runtime.GOOS != "windows" {
-		for _, path := range []string{indexPath, audioPath} {
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatalf("文件不存在 %s: %v", path, err)
-			}
-			if info.Mode().Perm() != 0600 {
-				t.Fatalf("%s 权限应为 0600，实际 %o", path, info.Mode().Perm())
-			}
+	indexPath := filepath.Join(dir, "broadcast-media", "index.json")
+	audioPath := filepath.Join(dir, "broadcast-media", created.Item.ID+".wav")
+	for _, path := range []string{indexPath, audioPath} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("文件不存在 %s: %v", path, err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+			t.Fatalf("%s 权限应为 0600，实际 %o", path, info.Mode().Perm())
 		}
 	}
 

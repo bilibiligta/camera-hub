@@ -142,6 +142,10 @@ func TestRelayTalkGo2RTCIntegration(t *testing.T) {
 }
 
 func handleTestTalkConnection(conn net.Conn, received chan<- []byte) {
+	handleTalkCodec(conn, received, 0)
+}
+
+func handleTalkCodec(conn net.Conn, received chan<- []byte, payload byte) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	reader := bufio.NewReader(conn)
@@ -160,7 +164,7 @@ func handleTestTalkConnection(conn net.Conn, received chan<- []byte) {
 			if _, err := io.ReadFull(reader, packet); err != nil {
 				return
 			}
-			if len(packet) > 12 && packet[1]&0x7f == 0 {
+			if len(packet) > 12 && packet[1]&0x7f == payload {
 				select {
 				case received <- packet[12:]:
 				default:
@@ -182,6 +186,9 @@ func handleTestTalkConnection(conn net.Conn, received chan<- []byte) {
 		switch method {
 		case "DESCRIBE":
 			body = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Test\r\nt=0 0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:trackID=1\r\n"
+			if payload == 8 {
+				body = strings.NewReplacer("RTP/AVP 0", "RTP/AVP 8", "rtpmap:0 PCMU", "rtpmap:8 PCMA").Replace(body)
+			}
 			response += "Content-Type: application/sdp\r\n"
 		case "SETUP":
 			response += "Session: 1234\r\nTransport: " + headers.Get("Transport") + "\r\n"

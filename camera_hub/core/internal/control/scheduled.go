@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 )
@@ -115,6 +116,7 @@ func (c *TalkController) StartScheduled(ctx context.Context, deviceID, owner str
 		return nil, model.ErrDisabled
 	}
 	c.armIdleTimer(deviceID, state)
+	diagnostics.RecordAction(diagnostics.ActionBroadcastStart)
 	c.mu.Unlock()
 	return &ScheduledTalk{controller: c, deviceID: deviceID, owner: owner, state: state}, nil
 }

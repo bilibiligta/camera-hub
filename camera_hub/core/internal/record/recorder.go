@@ -36,32 +36,36 @@ var (
 )
 
 type RecordOptions struct {
-	Profile string `json:"profile,omitempty"`
+	Profile  string        `json:"profile,omitempty"`
 	Audio    bool          `json:"audio"`
 	Duration time.Duration `json:"duration_ms,omitempty"`
 }
 
 type recording struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	kind   string
-	prefix string
-	ready  bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	kind     string
+	prefix   string
+	ready    bool
+	deadline time.Time // 由 Recorder.mu 保护，首帧后才开始计时。
 }
 
 type Recorder struct {
-	subSource func(string) string
-	safety      *control.SafetyState
-	mu          sync.Mutex
-	lookup      func(string) protocol.Adapter
-	relay       *protocol.Go2RTCClient
-	config      model.RecordConfig
-	active      map[string]*recording
-	failures    map[string]string
-	plans       map[string]model.RecordingPlan
-	schedules   map[string]Schedule
-	pausedUntil map[string]time.Time
-	plansFile   string
+	subSource     func(string) string
+	safety        *control.SafetyState
+	mu            sync.Mutex
+	lookup        func(string) protocol.Adapter
+	relay         *protocol.Go2RTCClient
+	config        model.RecordConfig
+	active        map[string]*recording
+	buffers       map[string]*eventBuffer
+	bufferParent  context.Context
+	failures      map[string]string
+	audioWarnings map[string]string
+	plans         map[string]model.RecordingPlan
+	schedules     map[string]Schedule
+	pausedUntil   map[string]time.Time
+	plansFile     string
 }
 
 func validProfile(profile string) bool {
@@ -76,14 +80,16 @@ func (r *Recorder) SetSubSource(resolve func(string) string) {
 
 func NewRecorder(adapters map[string]protocol.Adapter, safety *control.SafetyState, config model.RecordConfig) *Recorder {
 	return &Recorder{
-		lookup:      func(id string) protocol.Adapter { return adapters[id] },
-		safety:      safety,
-		config:      config,
-		active:      make(map[string]*recording),
-		failures:    make(map[string]string),
-		plans:       make(map[string]model.RecordingPlan),
-		schedules:   make(map[string]Schedule),
-		pausedUntil: make(map[string]time.Time),
+		lookup:        func(id string) protocol.Adapter { return adapters[id] },
+		safety:        safety,
+		config:        config,
+		active:        make(map[string]*recording),
+		buffers:       make(map[string]*eventBuffer),
+		failures:      make(map[string]string),
+		audioWarnings: make(map[string]string),
+		plans:         make(map[string]model.RecordingPlan),
+		schedules:     make(map[string]Schedule),
+		pausedUntil:   make(map[string]time.Time),
 	}
 }
 
@@ -103,7 +109,6 @@ func (r *Recorder) SetRelay(relay *protocol.Go2RTCClient) {
 
 func (r *Recorder) UpdateSettings(dir string, days, maxGB int) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if strings.TrimSpace(dir) != "" {
 		r.config.Dir = dir
 	}
@@ -113,6 +118,8 @@ func (r *Recorder) UpdateSettings(dir string, days, maxGB int) {
 	if maxGB > 0 {
 		r.config.MaxGB = maxGB
 	}
+	r.mu.Unlock()
+	r.RefreshBuffers()
 }
 
 func (r *Recorder) SetDir(dir string) { r.UpdateSettings(dir, 0, 0) }
@@ -212,8 +219,14 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	item := &recording{cancel: cancel, done: make(chan struct{}), kind: kind,
 		prefix: time.Now().Format("20060102_150405") + "_" + rand.Text()[:12] + "_"}
 	r.active[id] = item
+	previous := r.buffers[id]
 	delete(r.failures, id)
+	delete(r.audioWarnings, id)
 	r.mu.Unlock()
+	if previous != nil {
+		previous.cancel()
+		<-previous.done
+	}
 
 	// 有首帧后录像生命周期独立于 HTTP 请求。启动失败或等待中断时始终收回子进程。
 	release := context.AfterFunc(ctx, cancel)
@@ -229,34 +242,18 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if lookup(id) != adapter {
 		return model.ErrNotFound
 	}
-	var source string
-	var err error
-	relayID := id
-	if profile == "sub" {
-		if subSource == nil || subSource(id) == "" {
-			return fmt.Errorf("%w: 未配置有效的 RTSP 子码流", model.ErrUnsupported)
-		}
-		source = subSource(id)
-		relayID = ".camera-hub-sub-" + id
-	} else if selectable, ok := provider.(protocol.RecordingSourceProvider); ok {
-		source, err = selectable.RecordingSource(startup, audio)
-	} else {
-		source, err = provider.SourceURL(startup)
-	}
-	if startup.Err() != nil {
-		return startupFailure(startup)
-	}
-	if err != nil {
-		return errors.New("无法获取录像源，请检查设备和媒体服务")
-	}
-	source, err = recordSource(startup, relay, relayID, source)
+	source, err := recordingInput(startup, provider, relay, subSource, id, profile, audio)
 	if startup.Err() != nil {
 		return startupFailure(startup)
 	}
 	if err != nil {
 		return err
 	}
-	args, err := recordArgs(source, item.prefix, cfg.SegmentSeconds, audio)
+	segment := cfg.SegmentSeconds
+	if plan.SegmentMinutes > 0 {
+		segment = plan.SegmentMinutes * 60
+	}
+	args, err := recordArgs(source, item.prefix, segment, audio)
 	if err != nil {
 		return err
 	}
@@ -290,12 +287,25 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	}
 	started = true
 	firstFrame := make(chan struct{})
+	inspectAudio := func() string {
+		warning := recordingAudioWarning(dir, item.prefix+"000000.mp4")
+		r.mu.Lock()
+		if r.active[id] == item && (opts.Audio || r.plans[id].Audio) {
+			r.audioWarnings[id] = warning
+		}
+		r.mu.Unlock()
+		return warning
+	}
 	go func() {
+		var retryAudio bool
 		watchVideoProgress(progress, func() {
 			r.mu.Lock()
 			item.ready = true
 			r.mu.Unlock()
 			close(firstFrame)
+			if audio {
+				retryAudio = inspectAudio() == audioUnknown
+			}
 		}, func() { stop(errVideoStalled) })
 		_ = cmd.Wait()
 		err := context.Cause(runCtx)
@@ -310,6 +320,10 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		} else if errors.Is(err, context.Canceled) {
 			err = nil
 		}
+		// 首帧进度可能先于文件头刷盘。此时封口后再确认一次。
+		if retryAudio {
+			inspectAudio()
+		}
 		InvalidateStorageUsage(cfg.Dir, dir)
 		r.finish(id, item, err)
 	}()
@@ -321,15 +335,7 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 			return startupFailure(runCtx)
 		}
 		if opts.Duration > 0 {
-			go func() {
-				timer := time.NewTimer(opts.Duration)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					cancel()
-				case <-item.done:
-				}
-			}()
+			r.stopAfter(item, opts.Duration)
 		}
 		return nil
 	case <-item.done:
@@ -340,6 +346,48 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		<-item.done
 		return err
 	}
+}
+
+// 只延长已有的限时事件录像。启动中收到的告警由首帧后的完整时长覆盖。
+func (r *Recorder) extendMotion(id string, duration time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	item := r.active[id]
+	now := time.Now()
+	if item == nil || item.kind != "motion" || item.deadline.IsZero() || !r.allowedLocked(id, "motion", now) {
+		return false
+	}
+	if until := now.Add(duration); until.After(item.deadline) {
+		item.deadline = until
+	}
+	return true
+}
+
+func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
+	r.mu.Lock()
+	item.deadline = time.Now().Add(duration)
+	timer := time.NewTimer(duration)
+	r.mu.Unlock()
+	go func() {
+		defer timer.Stop()
+		for {
+			select {
+			case <-timer.C:
+				r.mu.Lock()
+				left := time.Until(item.deadline)
+				if left <= 0 {
+					item.deadline = time.Time{}
+					r.mu.Unlock()
+					item.cancel()
+					return
+				}
+				r.mu.Unlock()
+				timer.Reset(left)
+			case <-item.done:
+				return
+			}
+		}
+	}()
 }
 
 func recordEnv() []string {
@@ -391,6 +439,36 @@ func watchVideoProgress(progress io.Reader, ready, stalled func()) {
 	}
 }
 
+func recordingInput(ctx context.Context, provider protocol.SourceProvider, relay *protocol.Go2RTCClient, subSource func(string) string, id, profile string, audio bool) (string, error) {
+	if native, ok := provider.(protocol.NativeProvider); ok {
+		src, err := native.MediaInput(ctx, profile)
+		if err != nil {
+			return "", errors.New("无法打开设备原生录像源，请检查网络、通道和设备权限")
+		}
+		return src, nil
+	}
+	var source string
+	var err error
+	relayID := id
+	if profile == "sub" {
+		if subSource != nil {
+			source = subSource(id)
+		}
+		if source == "" {
+			return "", fmt.Errorf("%w: 未配置有效的 RTSP 子码流", model.ErrUnsupported)
+		}
+		relayID = ".camera-hub-sub-" + id
+	} else if selectable, ok := provider.(protocol.RecordingSourceProvider); ok {
+		source, err = selectable.RecordingSource(ctx, audio)
+	} else {
+		source, err = provider.SourceURL(ctx)
+	}
+	if err != nil || ctx.Err() != nil {
+		return "", errors.New("无法获取录像源，请检查设备和媒体服务")
+	}
+	return recordSource(ctx, relay, relayID, source)
+}
+
 func recordSource(ctx context.Context, relay *protocol.Go2RTCClient, id, source string) (string, error) {
 	u, err := url.Parse(source)
 	if err != nil || u.Hostname() == "" {
@@ -411,11 +489,20 @@ func recordSource(ctx context.Context, relay *protocol.Go2RTCClient, id, source 
 }
 
 func recordArgs(source, prefix string, segment int, audio bool) ([]string, error) {
+	return segmentArgs(source, prefix, segment, audio, false)
+}
+
+func segmentArgs(source, prefix string, segment int, audio, rolling bool) ([]string, error) {
 	u, err := url.Parse(source)
 	if err != nil || u.Hostname() == "" {
 		return nil, errors.New("录像源地址无效")
 	}
-	args := []string{"-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"}
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostats"}
+	if rolling {
+		args = append(args, "-nostdin", "-analyzeduration", "1500000", "-probesize", "2097152")
+	} else {
+		args = append(args, "-progress", "pipe:1")
+	}
 	switch u.Scheme {
 	case "rtsp", "rtsps":
 		tracks := "video"
@@ -440,8 +527,11 @@ func recordArgs(source, prefix string, segment int, audio bool) ([]string, error
 	}
 	args = append(args, "-f", "segment", "-segment_format", "mp4",
 		"-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
-		"-segment_time", strconv.Itoa(segment), "-reset_timestamps", "1", prefix+"%06d.mp4")
-	return args, nil
+		"-segment_time", strconv.Itoa(segment), "-reset_timestamps", "1")
+	if rolling {
+		return append(args, "-segment_list", "pipe:1", "-segment_list_type", "csv", "part%09d.mp4"), nil
+	}
+	return append(args, prefix+"%06d.mp4"), nil
 }
 
 func (r *Recorder) finish(id string, item *recording, err error) {
@@ -478,7 +568,12 @@ func (r *Recorder) Stop(ctx context.Context, id string) error {
 func (r *Recorder) StopInternal(id string) {
 	r.mu.Lock()
 	item := r.active[id]
+	buf := r.buffers[id]
 	r.mu.Unlock()
+	if buf != nil {
+		buf.cancel()
+		<-buf.done
+	}
 	if item != nil {
 		item.cancel()
 		<-item.done
@@ -487,31 +582,47 @@ func (r *Recorder) StopInternal(id string) {
 
 func (r *Recorder) ForceStopAll() {
 	r.mu.Lock()
+	var buffers []*eventBuffer
+	for _, buf := range r.buffers {
+		buf.cancel()
+		buffers = append(buffers, buf)
+	}
 	items := make([]*recording, 0, len(r.active))
 	for _, item := range r.active {
 		items = append(items, item)
 		item.cancel()
 	}
 	r.mu.Unlock()
+	for _, buf := range buffers {
+		<-buf.done
+	}
 	for _, item := range items {
 		<-item.done
 	}
 }
 
 type Status struct {
-	Active   bool   `json:"recording"`
-	Starting bool   `json:"starting"`
-	Kind     string `json:"kind,omitempty"`
-	Failure  string `json:"error,omitempty"`
+	AudioWarning    string `json:"audio_warning,omitempty"`
+	Buffering       bool   `json:"buffering,omitempty"`
+	BufferedSeconds int    `json:"buffered_seconds,omitempty"`
+	EventPending    bool   `json:"event_pending,omitempty"`
+	Partial         bool   `json:"partial_window,omitempty"`
+	Active          bool   `json:"recording"`
+	Starting        bool   `json:"starting"`
+	Kind            string `json:"kind,omitempty"`
+	Failure         string `json:"error,omitempty"`
 }
 
 func (r *Recorder) Status(id string) Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if item := r.active[id]; item != nil {
-		return Status{Active: item.ready, Starting: !item.ready, Kind: item.kind}
+		return Status{Active: item.ready, Starting: !item.ready, Kind: item.kind, AudioWarning: r.audioWarnings[id]}
 	}
-	return Status{Failure: r.failures[id]}
+	if b := r.buffers[id]; b != nil {
+		return Status{Buffering: true, BufferedSeconds: b.seconds, EventPending: !b.trigger.IsZero(), Partial: b.partial, Failure: r.failures[id], AudioWarning: r.audioWarnings[id]}
+	}
+	return Status{Failure: r.failures[id], AudioWarning: r.audioWarnings[id]}
 }
 
 func (r *Recorder) IsRecording(id string) bool { return r.Status(id).Active }

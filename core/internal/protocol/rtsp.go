@@ -9,38 +9,39 @@ import (
 	"camera-hub/internal/model"
 )
 
-// RTSPAdapter 把 RTSP 源注册进 go2rtc，平台侧只持有 go2rtc 播放地址。
+// RTSPAdapter 在平台内解析设备源。预览、录像、分析按需共用媒体连接。
 // 云台与设备事件需要独立协议。对讲可使用标准回传轨或显式选择 MULTITRANS。
 type RTSPAdapter struct {
-	relayTalk *RelayTalk
-	device    *model.Device
-	source    string
-	go2rtc    *Go2RTCClient
+	*nativeMedia
+	device *model.Device
+	source string
 }
 
-// NewRTSPAdapter 构造 RTSP 适配器。
-func NewRTSPAdapter(cfg model.DeviceConfig, go2rtc *Go2RTCClient) *RTSPAdapter {
+// NewRTSPAdapter 保留旧工厂签名，只从共享 HTTP 客户端提取出站拨号器。
+// 未注入拨号器时可以生成平台入口，实际取流或对讲会返回错误。
+func NewRTSPAdapter(cfg model.DeviceConfig, legacy *Go2RTCClient) *RTSPAdapter {
+	var opts nativeOptions
+	if legacy != nil {
+		opts.client = legacy.HTTP
+	}
+	return newRTSPAdapter(cfg, opts)
+}
+
+func newRTSPAdapter(cfg model.DeviceConfig, opts nativeOptions) *RTSPAdapter {
 	source := cfg.RTSPURL
 	if strings.TrimSpace(source) == "" {
 		source = cfg.StreamURL
 	}
 	source = RTSPWithCredentials(source, cfg.Username, cfg.Password)
-	a := &RTSPAdapter{
-		relayTalk: NewRelayTalk(go2rtc, cfg.ID),
-		device:    newDevice(cfg),
-		source:    source,
-		go2rtc:    go2rtc,
-	}
-	if cfg.TalkProtocol == model.TalkProtocolMultitrans {
-		a.relayTalk.multitransSource = a.SourceURL
-	}
+	a := &RTSPAdapter{device: newDevice(cfg), source: source}
+	a.nativeMedia = newNativeMedia(cfg, opts, a.SourceURL)
 	return a
 }
 
 // Device 返回统一设备模型。
 func (a *RTSPAdapter) Device() *model.Device { return a.device }
 
-// SourceURL 返回原始 RTSP 源地址，供本地录像使用。
+// SourceURL 仅供进程内取流，录像和分析通过 MediaInput 读取本机流。
 func (a *RTSPAdapter) SourceURL(ctx context.Context) (string, error) {
 	if a.source == "" {
 		return "", fmt.Errorf("RTSP 源地址未配置")
@@ -48,15 +49,12 @@ func (a *RTSPAdapter) SourceURL(ctx context.Context) (string, error) {
 	return a.source, nil
 }
 
-// StreamURL 注册流到 go2rtc 并返回播放地址。
+// StreamURL 返回播放入口，传输握手在实际消费时进行。
 func (a *RTSPAdapter) StreamURL(ctx context.Context) (string, error) {
 	if _, err := a.SourceURL(ctx); err != nil {
 		return "", err
 	}
-	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, a.source); err != nil {
-		return "", err
-	}
-	return a.go2rtc.StreamURL(a.device.ID), nil
+	return a.PreviewURL("main")
 }
 
 // PTZ 不支持：RTSP 无标准云台控制协议，需改用 ONVIF 接入。
@@ -67,13 +65,6 @@ func (a *RTSPAdapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
 // Audio 不支持：RTSP 无统一音频开关，需改用 ONVIF 接入。
 func (a *RTSPAdapter) Audio(ctx context.Context, on bool) error {
 	return model.ErrUnsupported
-}
-
-func (a *RTSPAdapter) Talk(ctx context.Context, on bool) error {
-	return a.relayTalk.Talk(ctx, on)
-}
-func (a *RTSPAdapter) WriteTalkAudio(ctx context.Context, audio []byte) error {
-	return a.relayTalk.WriteTalkAudio(ctx, audio)
 }
 
 // Events 不支持：RTSP 无标准事件订阅，需改用 ONVIF。
@@ -91,8 +82,4 @@ func RTSPWithCredentials(raw, username, password string) string {
 		u.User = url.UserPassword(username, password)
 	}
 	return u.String()
-}
-
-func (a *RTSPAdapter) Close() error {
-	return a.relayTalk.Talk(context.Background(), false)
 }

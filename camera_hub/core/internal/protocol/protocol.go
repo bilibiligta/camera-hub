@@ -1,5 +1,5 @@
 // Package protocol 定义五类摄像头协议适配器的统一接口与实现。
-// 平台不自己实现 RTSP/RTP 协议栈：所有流统一由本地 go2rtc 通过 REST API 动态管理。
+// 内置 RTSP、ONVIF、XM 与国标使用独立媒体链。小米保留专用 go2rtc 接入。
 package protocol
 
 import (
@@ -17,7 +17,7 @@ import (
 type Adapter interface {
 	// Device 返回该适配器对应的统一设备模型。
 	Device() *model.Device
-	// StreamURL 确保流已在 go2rtc 注册并返回平台侧播放地址。
+	// StreamURL 返回平台侧播放入口，不返回摄像头地址、账号或密码。
 	StreamURL(ctx context.Context) (string, error)
 	// PTZ 执行一次云台动作；Direction == stop 表示立即停止。
 	PTZ(ctx context.Context, cmd model.PTZCommand) error
@@ -35,9 +35,7 @@ type PreviewSignaler interface {
 	AnswerPreview(ctx context.Context, profile string, offer []byte) ([]byte, error)
 }
 
-// MediaBackend 描述协议适配器所需的最小媒体能力。
-// Go2RTCClient 是当前内置实现，但接口允许后续为原生 RTSP、GB28181
-// 或厂商私有媒体服务提供独立后端，避免新协议绑定到 go2rtc。
+// MediaBackend 描述小米和自定义适配器可选的中继能力。
 type MediaBackend interface {
 	EnsureStream(context.Context, string, string) error
 	DeleteStream(context.Context, string) error
@@ -95,8 +93,8 @@ type Closer interface {
 	Close() error
 }
 
-// SourceProvider 是可选扩展：返回原始媒体源地址，供本地录像 ffmpeg 直接消费。
-// 不支持直接源（如小米 xiaomi:// 源）的适配器返回 ErrUnsupported，录制应由 go2rtc 侧承担。
+// SourceProvider 提供进程内部使用的媒体源，可能包含设备凭据。
+// 原生适配器的外部消费进程须使用 NativeProvider.MediaInput 提供的本机入口。
 type SourceProvider interface {
 	SourceURL(ctx context.Context) (string, error)
 }
@@ -157,22 +155,19 @@ func NewAdapter(cfg model.DeviceConfig, httpClient *http.Client, go2rtc *Go2RTCC
 		}
 		return a, nil
 	}
+	opts := nativeOptions{client: httpClient, transcode: transcode, limiter: limiter}
 	switch cfg.Protocol {
 	case model.ProtocolXM:
 		if cfg.XMChannel < 0 || cfg.XMChannel > 255 {
 			return nil, fmt.Errorf("%w: XM 通道范围为 0–255", model.ErrUnsupported)
 		}
-		return NewXMAdapter(cfg, httpClient, go2rtc), nil
+		return newXMAdapter(cfg, opts), nil
 	case model.ProtocolRTSP:
-		return NewRTSPAdapter(cfg, go2rtc), nil
+		return newRTSPAdapter(cfg, opts), nil
 	case model.ProtocolONVIF:
-		a := NewONVIFAdapter(cfg, httpClient, go2rtc)
-		if transcode.Enabled && cfg.TranscodeH264 {
-			a.limiter = limiter
-		}
-		return a, nil
+		return newONVIFAdapter(cfg, opts), nil
 	case model.ProtocolGB28181:
-		return NewGB28181Adapter(cfg, httpClient, go2rtc), nil
+		return newGB28181Adapter(cfg, opts), nil
 	case model.ProtocolXiaomi:
 		return NewXiaomiAdapter(cfg, go2rtc, transcode.Enabled, transcode.TargetCodec, limiter), nil
 	default:

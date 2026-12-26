@@ -42,11 +42,13 @@ type Receiver struct {
 	portManager *PortManager
 	tcpMode     TCPMode
 
-	// Network connection
-	conn    net.Conn // UDP: *net.UDPConn, TCP: *net.TCPConn
-	isTCP   atomic.Bool
-	done    chan struct{}
-	running atomic.Bool
+	// A receiver belongs to one dialog. Serialize attachment with Stop,
+	// including teardown before the TCP peer has connected.
+	lifecycle sync.Mutex
+	conn      net.Conn // UDP: *net.UDPConn, TCP: *net.TCPConn
+	isTCP     atomic.Bool
+	done      chan struct{}
+	running   atomic.Bool
 
 	// Stage 1: RTP reassembly
 	jitterBuffer     map[uint16]*rtp.Packet // keyed by RTP sequence number
@@ -54,8 +56,8 @@ type Receiver struct {
 	lastSeq          uint16
 	baseSeq          uint16
 	baseSeqSet       bool
-	maxJitterPackets int    // default: 32
-	packetsDroppedU  uint64 // count of gap-skipped packets (diagnostics)
+	maxJitterPackets int           // default: 32
+	packetsDroppedU  atomic.Uint64 // count of gap-skipped packets (diagnostics)
 
 	// GB35114 B/C media security (nil = plaintext session). payloadDecryptor
 	// un-XORs each incoming payload (level C); auVerifier
@@ -164,13 +166,25 @@ func (r *Receiver) SetTCPMode(mode TCPMode) {
 // codec declared in the device's INVITE answer SDP. No-op once the stream's
 // PSM declares the audio codec itself.
 func (r *Receiver) SetAudioCodecHint(codec string) {
+	r.jitterBufferMu.Lock()
 	r.demuxer.SetAudioCodecHint(codec)
+	r.jitterBufferMu.Unlock()
 }
 
 // Start begins receiving RTP packets.
 // UDP mode: Binds to an available UDP port from PortManager.
 // TCP mode: Accepts an incoming TCP connection (conn must be non-nil).
 func (r *Receiver) Start(ctx context.Context, conn net.Conn) error {
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-r.done:
+		return net.ErrClosed
+	default:
+	}
 	if r.running.Load() {
 		return fmt.Errorf("gb28181: receiver for camera %q already running", r.cameraID)
 	}
@@ -197,16 +211,25 @@ func (r *Receiver) Start(ctx context.Context, conn net.Conn) error {
 	return nil
 }
 
+// Done closes when this receiver is retired, even if no peer connected.
+func (r *Receiver) Done() <-chan struct{} { return r.done }
+
 // Stop terminates the receiver and closes the connection. Port recycling is
 // the SessionManager's job (it owns the port allocation).
 func (r *Receiver) Stop() error {
-	if !r.running.Swap(false) {
+	r.lifecycle.Lock()
+	select {
+	case <-r.done:
+		r.lifecycle.Unlock()
 		return nil
+	default:
 	}
-
+	r.running.Store(false)
 	if r.conn != nil {
 		_ = r.conn.Close()
 	}
+	close(r.done)
+	r.lifecycle.Unlock()
 
 	if p := r.payloadDecryptor.Load(); p != nil {
 		(*p).Zero()
@@ -214,29 +237,16 @@ func (r *Receiver) Stop() error {
 	}
 	r.auVerifier.Store(nil)
 
-	if r.done != nil {
-		close(r.done)
-	}
-
 	logger().Info("gb28181: receiver stopped",
 		"camera_id", r.cameraID,
 		"packets_received", r.rtpPacketsReceived.Load(),
 		"packets_dropped", r.rtpPacketsDropped.Load(),
-		"gap_skipped_packets", r.gapSkippedPackets(),
+		"gap_skipped_packets", r.packetsDroppedU.Load(),
 		"foreign_ssrc_dropped", r.foreignDrops.Load(),
 		"au_emitted", r.auEmitted.Load(),
 		"audio_frames_emitted", r.audioEmitted.Load(),
 		"classification", r.Classification())
 	return nil
-}
-
-// gapSkippedPackets returns the count of packets lost in transit (sequence
-// gaps the jitter drain had to skip). Guarded by jitterBufferMu — the only
-// writer increments under the same lock.
-func (r *Receiver) gapSkippedPackets() uint64 {
-	r.jitterBufferMu.Lock()
-	defer r.jitterBufferMu.Unlock()
-	return r.packetsDroppedU
 }
 
 // Running returns whether the receiver is active.
@@ -448,14 +458,17 @@ func (r *Receiver) Stalled(stallFor time.Duration) bool {
 // readLoop reads RTP packets from the network, reassembles access units,
 // and feeds them to the PS demuxer.
 func (r *Receiver) readLoop(ctx context.Context) {
+	// Closing the connection also wakes a blocked Read or ReadFull.
+	stop := context.AfterFunc(ctx, func() { _ = r.Stop() })
 	defer func() {
-		r.running.Store(false)
+		stop()
+		_ = r.Stop()
 		logger().Info("gb28181: read loop exited", "camera_id", r.cameraID)
 	}()
 
 	buf := make([]byte, rtpReadBufSize)
 
-	for r.running.Load() {
+	for r.running.Load() && ctx.Err() == nil {
 		var n int
 		var err error
 
@@ -470,6 +483,9 @@ func (r *Receiver) readLoop(ctx context.Context) {
 				return
 			}
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				if errors.Is(err, io.EOF) && ctx.Err() == nil {
+					r.flushJitterBuffer()
+				}
 				logger().Info("gb28181: connection closed", "camera_id", r.cameraID)
 				return
 			}
@@ -477,6 +493,9 @@ func (r *Receiver) readLoop(ctx context.Context) {
 			return
 		}
 
+		if ctx.Err() != nil || !r.running.Load() {
+			return
+		}
 		if n == 0 {
 			continue
 		}
@@ -519,9 +538,6 @@ func (r *Receiver) readLoop(ctx context.Context) {
 			continue
 		}
 	}
-
-	// Flush any remaining buffered packets
-	r.flushJitterBuffer()
 }
 
 // readTCP reads an RTP packet from TCP with framing detection.
@@ -713,7 +729,7 @@ func (r *Receiver) drainContiguousRunLocked() []*rtp.Packet {
 		if !ok {
 			return nil
 		}
-		r.packetsDroppedU++
+		r.packetsDroppedU.Add(1)
 		logger().Debug("gb28181: RTP packet loss — skipping gap",
 			"camera_id", r.cameraID, "from_seq", r.baseSeq, "to_seq", next)
 		// The AU in flight lost bytes on the wire — its pending PES/ES
@@ -1032,7 +1048,7 @@ func (r *Receiver) Metrics() map[string]int64 {
 	return map[string]int64{
 		"packets_received":     r.rtpPacketsReceived.Load(),
 		"packets_dropped":      r.rtpPacketsDropped.Load(),
-		"gap_skipped_packets":  int64(r.gapSkippedPackets()),
+		"gap_skipped_packets":  int64(r.packetsDroppedU.Load()),
 		"au_emitted":           r.auEmitted.Load(),
 		"audio_frames_emitted": r.audioEmitted.Load(),
 	}

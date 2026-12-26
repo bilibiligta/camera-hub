@@ -132,6 +132,11 @@ func (c *TalkController) start(ctx context.Context, deviceID string, continuous 
 	} else {
 		c.armIdleTimer(deviceID, state)
 	}
+	if continuous {
+		diagnostics.RecordAction(diagnostics.ActionBroadcastStart)
+	} else {
+		diagnostics.RecordAction(diagnostics.ActionTalkStart)
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -251,6 +256,11 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 	st.writeMu.Lock()
 	defer st.writeMu.Unlock()
 	endTalk(st.adapter)
+	if st.continuous {
+		diagnostics.RecordAction(diagnostics.ActionBroadcastStop)
+	} else {
+		diagnostics.RecordAction(diagnostics.ActionTalkStop)
+	}
 	c.control.releaseTalk(id, st.continuous)
 }
 

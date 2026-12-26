@@ -170,7 +170,30 @@
     function enc(id) { return encodeURIComponent(String(id || '')); }
     return {
       devices: function () { return request('GET', '/devices'); },
-      stream: function (id) { return request('GET', '/devices/' + enc(id) + '/stream'); },
+      // 只向当前设备的嵌入信令接口发送 SDP，不使用设备或录像列表里的播放地址。
+      signal: async function (id, offer, recording, profile, signal) {
+        var path = '/devices/' + enc(id);
+        if (recording) path += '/recordings/' + enc(recording);
+        path += '/webrtc';
+        if (!recording && profile === 'sub') path += '?profile=sub';
+        var headers = { 'Content-Type': 'application/sdp', Accept: 'application/sdp' };
+        if (cfg.token) headers.Authorization = 'Bearer ' + cfg.token;
+        var controller = new AbortController();
+        function cancel() { controller.abort(); }
+        if (signal) signal.addEventListener('abort', cancel, { once: true });
+        var timer = setTimeout(cancel, 25000);
+        try {
+          var response = await fetch(prefix + path, {
+            method: 'POST', body: offer, headers: headers, credentials: 'same-origin',
+            signal: controller.signal, redirect: 'error', referrerPolicy: 'no-referrer'
+          });
+          if (!response.ok) throw apiError('媒体协商失败', response.status);
+          return await response.text();
+        } finally {
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', cancel);
+        }
+      },
       ptz: function (id, direction, durationMs) {
         return request('POST', '/devices/' + enc(id) + '/ptz', { direction: direction, duration_ms: durationMs });
       },
@@ -180,16 +203,6 @@
       },
       talk: function (id, on) { return request('POST', '/devices/' + enc(id) + '/talk', { on: !!on }); },
       recordings: function (id) { return request('GET', '/devices/' + enc(id) + '/recordings'); },
-      // 录像回放地址：GET /devices/{id}/recordings/{name}/play → {url}（name 逐段编码保留路径分隔符）
-      play: function (id, name) {
-        var seg = String(name || '').split('/').map(encodeURIComponent).join('/');
-        return request('GET', '/devices/' + enc(id) + '/recordings/' + seg + '/play');
-      },
-      // 列表项自带 play_url（相对路径）时直接请求它：拼 base，带同一个 Bearer token
-      playAt: function (url) {
-        var full = /^https?:\/\//i.test(url) ? url : cfg.base + url;
-        return doRequest(full, 'GET');
-      },
       events: function () { return request('GET', '/events'); }
     };
   }
@@ -226,20 +239,147 @@
     return noteBox(text, status === 403 ? 'warn' : 'danger', status === 403 ? 'info' : 'alert');
   }
 
-  function renderLive(state) {
-    var url = state.streamUrl || '（未获取到播放地址）';
-    var profile = String(state.streamProfile || 'main').toLowerCase();
-    var profileLabel = profile === 'sub' ? '子码流' : '主码流';
-    return '<div class="player-shell">' +
-      '<div class="player-placeholder">' + icon('camera') +
-        '<strong>WebRTC 播放器占位</strong>' +
-        '<p>对接 go2rtc 的 WebRTC 播放组件在此挂载。嵌入页只展示后端返回的播放地址，不会主动连接外部媒体服务器。</p>' +
-        '<code class="mono">' + esc(url) + '</code>' +
-      '</div>' +
-      '<div class="player-hud"><span class="badge">' + esc(state.deviceName || '占位设备') + '</span>' +
-        '<span class="badge">' + profileLabel + '</span></div>' +
-    '</div>';
+  // 独立嵌入页复用站点的单实例播放器。直到用户点播才加载，不替换宿主页已有的 API。
+  var source = global.document.currentScript && global.document.currentScript.src;
+  var playerReady, activeViewer;
+  function loadPlayer() {
+    if (CH.WebRTCPlayer) return Promise.resolve(CH.WebRTCPlayer);
+    if (!playerReady) {
+      playerReady = new Promise(function (resolve, reject) {
+        var script = global.document.createElement('script');
+        script.src = source ? new URL('webrtc-player.js', source).href : './js/webrtc-player.js';
+        script.onload = function () { if (CH.WebRTCPlayer) resolve(CH.WebRTCPlayer); else reject(); };
+        script.onerror = reject;
+        global.document.head.appendChild(script);
+      }).catch(function () { playerReady = null; throw new Error('无法加载播放器'); });
+    }
+    return playerReady;
   }
+
+  function renderLive() {
+    return '<div class="row">' +
+      '<button type="button" class="button" data-embed-preview>开始预览</button>' +
+      '<select aria-label="选择码流" data-embed-profile><option value="main">主码流</option><option value="sub">子码流</option></select>' +
+      '<button type="button" class="button" data-embed-audio hidden>开启声音</button></div>' +
+      '<div data-embed-player hidden></div>';
+  }
+
+  function bindViewer(shell, api, state, setBadge, hideBlock, disposers) {
+    var toggle = shell.querySelector('[data-embed-preview]');
+    var audio = shell.querySelector('[data-embed-audio]');
+    var profile = shell.querySelector('[data-embed-profile]');
+    var replay, close;
+    var current, disposed = false, outside = false;
+    function stop() {
+      var view = current;
+      if (!view) return;
+      current = null;
+      if (activeViewer === view) activeViewer = null;
+      view.player?.dispose();
+      if (view.bridge && CH.api === view.bridge) delete CH.api;
+      view.box.replaceChildren();
+      view.box.hidden = true;
+      if (view.recording) close.hidden = true;
+      else {
+        toggle.textContent = '开始预览';
+        audio.hidden = true;
+        audio.onclick = null;
+        setBadge('live', '待机', 'info');
+      }
+    }
+    async function play(recording) {
+      if (disposed || outside || global.document.hidden || !state.deviceId) return;
+      if (activeViewer) activeViewer.stop();
+      var feature = recording ? 'record' : 'live';
+      var box = recording ? replay : shell.querySelector('[data-embed-player]');
+      var view = current = activeViewer = {stop:stop, box:box, recording:recording};
+      if (recording) close.hidden = false;
+      else toggle.textContent = '停止预览';
+      box.hidden = false;
+      box.textContent = '正在准备播放器…';
+      try {
+        if (CH.api) throw new Error('宿主页正在使用播放器');
+        var player = await loadPlayer();
+        if (current !== view) return;
+        if (CH.api || global.document.hidden || shell.isConnected === false) { stop(); return; }
+        view.bridge = {
+          webrtcSignal: async function (id, offer, channel, quality, signal) {
+            if (current !== view || id !== state.deviceId) throw new Error('播放已结束');
+            try { return await api.signal(id, offer, recording, quality, signal); }
+            catch (err) {
+              if (current === view && err.status === 403) { stop(); hideBlock(feature); }
+              throw err;
+            }
+          }
+        };
+        CH.api = view.bridge;
+        player.setAudioEnabled(state.deviceId, false);
+        view.player = player.attach({
+          container:box, deviceId:state.deviceId, profile:recording ? undefined : profile.value,
+          onStatus:function (phase) {
+            if (current !== view || recording) return;
+            setBadge('live', phase === 'live' ? '实时' : phase === 'error' ? '连接失败' : '连接中',
+              phase === 'error' ? 'danger' : 'info');
+          }
+        });
+        var video = box.querySelector('video');
+        if (recording && video) video.controls = true;
+        if (!recording && video) {
+          audio.hidden = false;
+          audio.textContent = '开启声音';
+          audio.onclick = function () {
+            if (current !== view) return;
+            audio.textContent = view.player.setAudioEnabled(video.muted) ? '关闭声音' : '开启声音';
+          };
+        }
+      } catch (_) {
+        if (current !== view) return;
+        stop();
+        setBadge(feature, '播放器不可用', 'danger');
+      }
+    }
+    if (toggle) {
+      toggle.onclick = function () { if (current && !current.recording) stop(); else play(''); };
+      profile.onchange = function () { if (current && !current.recording) play(''); };
+      setBadge('live', '待机', 'info');
+    }
+    function bindRecordings() {
+      replay = shell.querySelector('[data-embed-replay]');
+      close = shell.querySelector('[data-embed-close]');
+      if (close) close.onclick = stop;
+      shell.querySelectorAll('[data-rec-index]').forEach(function (row) {
+        function openPlayback() {
+          var item = state.recordings[Number(row.getAttribute('data-rec-index'))];
+          var name = pick(item, ['name', 'Name', 'id', 'ID', 'file', 'File']);
+          if (name) play(String(name));
+        }
+        row.addEventListener('click', openPlayback);
+        row.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPlayback(); }
+        });
+      });
+    }
+    function visibility() { if (global.document.hidden) stop(); }
+    global.document.addEventListener('visibilitychange', visibility);
+    global.addEventListener('pagehide', stop);
+    var observer;
+    if (typeof global.IntersectionObserver === 'function') {
+      observer = new global.IntersectionObserver(function (entries) {
+        outside = !entries[entries.length - 1].isIntersecting;
+        if (outside) stop();
+      });
+      observer.observe(shell);
+    }
+    disposers.push(function () {
+      disposed = true;
+      stop();
+      observer?.disconnect();
+      global.document.removeEventListener('visibilitychange', visibility);
+      global.removeEventListener('pagehide', stop);
+    });
+    return bindRecordings;
+  }
+
   function padBtn(direction, cls, iconName, label) {
     return '<button class="pad-button ' + cls + '" type="button" data-dir="' + direction + '" ' +
       'aria-label="按住' + esc(label) + '" title="按住' + esc(label) + '，松开即停">' + icon(iconName) + '</button>';
@@ -277,21 +417,15 @@
       var sizeText = size ? (Number(size) >= 1024 ? (Number(size) / 1024).toFixed(2) + ' GB' : Math.round(Number(size)) + ' MB') : '--';
       var name = pick(r, ['name', 'Name', 'id', 'ID', 'file', 'File']);
       return '<tr class="rec-row" data-rec-index="' + i + '" tabindex="0" role="button" ' +
-        'aria-label="回放 ' + esc(source) + '" data-rec-name="' + esc(name) + '" title="点击获取回放地址">' +
+        'aria-label="回放 ' + esc(source) + '" data-rec-name="' + esc(name) + '" title="点击回放">' +
         '<td class="nowrap mono">' + esc(fmtDateTime(start)) + '</td>' +
         '<td class="mono">' + esc(end ? fmtDateTime(end) : '—') + '</td>' +
         '<td>' + esc(source) + '</td><td class="nowrap mono">' + sizeText + '</td></tr>';
     }).join('');
     var table = '<div class="table-wrap"><table class="data-table"><thead><tr>' +
       '<th>时间</th><th>结束</th><th>来源</th><th>大小</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-    var playback = state.playback ? '<div class="embed-playback mt-3">' + icon('play') +
-      '<div class="player-shell"><div class="player-placeholder">' + icon('play') +
-        '<strong>录像回放</strong><p>已取得回放地址，可跳转播放。播放器组件可在此挂载。</p>' +
-        '<code class="mono">' + esc(state.playback.url || '（回放地址为空）') + '</code>' +
-        (state.playback.url && /^https?:\/\//i.test(state.playback.url)
-          ? '<a class="button button-sm" href="' + esc(state.playback.url) + '" target="_blank" rel="noopener noreferrer">在新窗口打开</a>' : '') +
-      '</div></div></div>' : '';
-    return table + playback;
+    return table + '<button type="button" class="button" data-embed-close hidden>结束回放</button>' +
+      '<div data-embed-replay hidden></div>';
   }
   function eventItems(list) {
     return '<div class="event-feed">' + list.slice(0, 30).map(function (e) {
@@ -324,7 +458,7 @@
 
   function bindPtz(shell, cfg, api, state, hideBlock, disposers) {
     var statusEl = shell.querySelector('[data-embed-ptz-status]');
-    var stopSent = false;
+    var activeButton = null;
     function setStatus(text, isAlert) {
       if (!statusEl) return;
       statusEl.textContent = '状态：' + text;
@@ -332,38 +466,34 @@
     }
     /* 松开即停：向同一 ptz 端点发 {direction:'stop'}。
      * 失败静默处理（不影响 UI 复位）；即使 stop 失败，按压时的 1000ms 有界指令仍是兜底。 */
-    function sendStop() {
-      if (stopSent) return; // 同一按压周期只发一次，避免多个 pointerup 事件重复下发
-      stopSent = true;
-      api.ptzStop(state.deviceId).catch(function () { /* 静默*/ });
-    }
     function releaseAll(reason, force) {
-      var pressed = shell.querySelectorAll('.pad-button.is-pressed');
-      var hadPressed = pressed.length > 0;
-      pressed.forEach(function (b) { b.classList.remove('is-pressed'); });
-      if (hadPressed || force) sendStop();
-      if (reason) setStatus('已停止 · ' + reason + ' · 未执行任何自动动作');
+      if (!activeButton && !force) return;
+      if (activeButton) activeButton.classList.remove('is-pressed');
+      activeButton = null;
+      api.ptzStop(state.deviceId).catch(function () {});
+      setStatus('已停止 · ' + reason);
     }
 
     shell.querySelectorAll('.pad-button[data-dir]').forEach(function (btn) {
       var direction = btn.getAttribute('data-dir');
-      var active = false;
       function press(e) {
         if (e && e.preventDefault) e.preventDefault();
-        if (active) return;
-        active = true;
-        stopSent = false; // 新的按压周期
+        if (activeButton || !state.deviceId || global.document.hidden || shell.isConnected === false) return;
+        if (e && (e.button > 0 || e.isPrimary === false)) return;
+        activeButton = btn;
         btn.classList.add('is-pressed');
         // 只发一条有上限时长的指令，不循环、不自动持续转动
         var maxMs = 1000;
         api.ptz(state.deviceId, direction, maxMs).then(function () {
+          if (activeButton !== btn) return;
           setStatus('正在' + ptzLabel(direction) + ' · 最长 ' + maxMs + ' ms · 松开即停');
         }).catch(function (err) {
-          if (err && err.status === 403) { hideBlock('ptz'); return; }
+          if (err && err.status === 403) { activeButton = null; hideBlock('ptz'); return; }
+          if (activeButton !== btn) return;
           setStatus('指令失败：' + (err && err.message ? err.message : '未知错误'), true);
         });
       }
-      function release() { if (active) { active = false; releaseAll('松开'); } }
+      function release() { if (activeButton === btn) releaseAll('松开'); }
       btn.addEventListener('pointerdown', press);
       ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture'].forEach(function (evt) {
         btn.addEventListener(evt, release);
@@ -374,9 +504,17 @@
     });
     var stop = shell.querySelector('[data-embed-stop]');
     if (stop) stop.addEventListener('click', function () { releaseAll('已发送停止指令', true); });
-    function onBlur() { releaseAll('页面失焦', true); }
+    function onBlur() { releaseAll('页面失焦'); }
+    function onHide() { if (global.document.hidden) releaseAll('页面隐藏'); }
     global.addEventListener('blur', onBlur);
-    disposers.push(function () { global.removeEventListener('blur', onBlur); });
+    global.addEventListener('pagehide', onBlur);
+    global.document.addEventListener('visibilitychange', onHide);
+    disposers.push(function () {
+      releaseAll('卸载');
+      global.removeEventListener('blur', onBlur);
+      global.removeEventListener('pagehide', onBlur);
+      global.document.removeEventListener('visibilitychange', onHide);
+    });
   }
 
   function bindTalk(shell, api, state, hideBlock, disposers) {
@@ -397,7 +535,8 @@
     }
     function start(e) {
       if (e && e.preventDefault) e.preventDefault();
-      if (talking) return;
+      if (talking || !state.deviceId || global.document.hidden || shell.isConnected === false) return;
+      if (e && (e.button > 0 || e.isPrimary === false)) return;
       setTalking(true);
       api.talk(state.deviceId, true).catch(function (err) {
         if (err && err.status === 403) { hideBlock('talk'); return; }
@@ -424,49 +563,17 @@
     function onBlur() { stop('页面失焦'); }
     function onHide() { if (global.document && global.document.hidden) stop('页面隐藏'); }
     global.addEventListener('blur', onBlur);
+    global.addEventListener('pagehide', onBlur);
     if (global.document) global.document.addEventListener('visibilitychange', onHide);
     disposers.push(function () {
-      if (timer) clearTimeout(timer);
+      stop('卸载');
+      global.removeEventListener('pagehide', onBlur);
       global.removeEventListener('blur', onBlur);
       if (global.document) global.document.removeEventListener('visibilitychange', onHide);
     });
   }
 
   /* 录像行点击：优先用列表项自带的 play_url/url；否则调用 play 端点换取回放地址 */
-  function bindRecord(shell, api, state, hideBlock, renderAndSetBody) {
-    shell.querySelectorAll('.rec-row[data-rec-index]').forEach(function (row) {
-      function openPlayback() {
-        var index = Number(row.getAttribute('data-rec-index'));
-        var item = state.recordings[index] || {};
-        var name = pick(item, ['name', 'Name', 'id', 'ID', 'file', 'File']);
-        function show(url) {
-          state.playback = { name: name, url: url || '' };
-          renderAndSetBody();
-        }
-        function fetchAndShow(promise) {
-          promise.then(function (data) {
-            // 响应契约 {url, profile:'record', stream_name, container, device_id, name}
-            show(typeof data === 'string' ? data : pick(data, ['url', 'URL', 'play_url', 'playUrl']));
-          }).catch(function (err) {
-            if (err && err.status === 403) { hideBlock('record'); return; }
-            state.playback = { name: name, url: '' };
-            renderAndSetBody();
-          });
-        }
-        // 优先级：列表项 play_url（相对路径，拼 base + Bearer）> 直接 url > 按 name 构造 play 端点
-        var playUrl = pick(item, ['play_url', 'playUrl', 'playURL']);
-        var direct = pick(item, ['url', 'URL']);
-        if (playUrl) { fetchAndShow(api.playAt(playUrl)); return; }
-        if (direct) { show(direct); return; }
-        fetchAndShow(api.play(state.deviceId, name));
-      }
-      row.addEventListener('click', openPlayback);
-      row.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPlayback(); }
-      });
-    });
-  }
-
   /* 渲染骨架 + 异步填充；返回 dispose 供 Web Component 卸载/重挂时清理 */
   function mount(root, rawConfig) {
     var cfg = parseConfig(rawConfig);
@@ -475,8 +582,7 @@
     var state = {
       deviceId: cfg.device,
       deviceName: cfg.device || '占位设备',
-      streamUrl: '', streamProfile: 'main',
-      recordings: [], events: [], playback: null
+      recordings: [], events: []
     };
 
     root.innerHTML = '';
@@ -489,7 +595,7 @@
       '<div class="embed-device-name">' + esc(state.deviceName) + '</div>' +
       '<div class="embed-device-id mono">' + esc(state.deviceId || '自动选择第一个设备') + '</div></div>';
     var blocksHtml = cfg.features.map(function (f) {
-      var initial = f === 'live' ? loadingBody('正在获取播放地址…')
+      var initial = f === 'live' ? renderLive()
         : f === 'record' ? loadingBody('正在加载录像列表…')
         : (f === 'algo' || f === 'alarm') ? loadingBody('正在加载事件…')
         : f === 'ptz' ? renderPtz() : f === 'talk' ? renderTalk() : '';
@@ -541,6 +647,10 @@
     devicesReady.then(function () {
       if (disposed) return;
 
+      var bindRecordings;
+      if (cfg.features.includes('live') || cfg.features.includes('record')) {
+        bindRecordings = bindViewer(shell, api, state, setBadge, hideBlock, disposers);
+      }
       var eventsReady = null;
       function getEvents() {
         if (!eventsReady) {
@@ -548,7 +658,7 @@
             var list = asList(data).filter(function (e) {
               return String(pick(e, ['device_id', 'DeviceID', 'deviceId'])) === String(state.deviceId);
             });
-            state.events = list.length ? list : asList(data);
+            state.events = list;
           });
         }
         return eventsReady;
@@ -557,29 +667,15 @@
       cfg.features.forEach(function (feature) {
         if (feature === 'ptz') { bindPtz(shell, cfg, api, state, hideBlock, disposers); return; }
         if (feature === 'talk') { bindTalk(shell, api, state, hideBlock, disposers); return; }
-        if (feature === 'live') {
-          api.stream(state.deviceId).then(function (data) {
-            // 契约允许直接返回播放地址字符串，也兼容 {url, profile} 对象
-            state.streamUrl = typeof data === 'string' ? data
-              : pick(data, ['url', 'URL', 'stream_url', 'StreamURL', 'webrtc_url']);
-            state.streamProfile = pick(data, ['profile', 'Profile', 'stream_profile']) || 'main';
-            setBody('live', renderLive(state));
-            setBadge('live', '占位', 'info');
-          }).catch(function (err) {
-            if (err && err.status === 403) hideBlock('live');
-            else setBody('live', errorBody(err));
-          });
-          return;
-        }
         if (feature === 'record') {
-          function renderAndBindRecord() {
-            setBody('record', renderRecord(state));
-            // 每次重绘后重新绑定行点击（含回放面板展开后的新 DOM）
-            bindRecord(shell, api, state, hideBlock, renderAndBindRecord);
-          }
           api.recordings(state.deviceId).then(function (data) {
-            state.recordings = asList(data);
-            renderAndBindRecord();
+            if (disposed) return;
+            state.recordings = asList(data).filter(function (rec) {
+              var id = pick(rec, ['device_id', 'DeviceID', 'deviceId']);
+              return !id || String(id) === String(state.deviceId);
+            });
+            setBody('record', renderRecord(state));
+            bindRecordings();
             setBadge('record', state.recordings.length + ' 条', 'info');
           }).catch(function (err) {
             if (err && err.status === 403) hideBlock('record');
@@ -682,14 +778,10 @@
 .embed-loading { display:flex; align-items:center; justify-content:center; gap:8px; padding:28px; color:var(--text-muted); font-size:12.5px; }
 .embed-loading svg { animation: embed-spin 1.2s linear infinite; }
 @keyframes embed-spin { to { transform:rotate(360deg); } }
-.player-shell { position:relative; aspect-ratio:16/9; border-radius:var(--r-md); overflow:hidden; background:var(--surface-3); border:1px solid var(--border); display:grid; place-items:center; }
-.player-placeholder { display:grid; place-items:center; gap:10px; text-align:center; padding:20px; color:var(--text-muted); }
-.player-placeholder svg { width:44px; height:44px; stroke-width:1.3; }
-.player-placeholder strong { color:var(--text); font-size:14px; }
-.player-placeholder p { margin:0; max-width:360px; font-size:12px; line-height:1.6; }
-.player-placeholder code { max-width:100%; overflow-wrap:anywhere; }
-.player-hud { position:absolute; top:10px; left:10px; right:10px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.player-hud .badge { background:var(--surface-glass, var(--surface)); color:var(--text); }
+[data-embed-player] video,[data-embed-replay] video{width:100%;display:block;background:#000;aspect-ratio:16/9;object-fit:contain;border-radius:var(--r-md);margin-top:8px}
+.embed-root [hidden]{display:none!important}
+.embed-root .player-status{font-size:12px;color:var(--text-muted)}
+
 .ptz-stage { display:grid; place-items:center; padding:12px; }
 .ptz-controls { display:flex; align-items:center; justify-content:center; gap:16px; flex-wrap:wrap; }
 .pad { display:grid; grid-template-columns:repeat(3,56px); grid-template-rows:repeat(3,56px); gap:6px; }

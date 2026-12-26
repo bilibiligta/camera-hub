@@ -14,7 +14,7 @@ import (
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/model"
-	"camera-hub/internal/protocol"
+	"camera-hub/internal/record"
 )
 
 // newTestEmbedServer 构造带最小 Hub 的 Server，用于接口层测试。
@@ -184,25 +184,10 @@ func TestEmbedAPITokenAdmin(t *testing.T) {
 	}
 }
 
-// newTestEmbedPlaybackServer 构造带假 go2rtc 与临时录像文件的 Server。
+// 不提供任何中继，回放必须使用本机录像和现有权限边界。
 func newTestEmbedPlaybackServer(t *testing.T) (*Server, *EmbedTokenManager) {
 	t.Helper()
 	srv, mgr := newTestEmbedServer(t)
-
-	// 假 go2rtc：接受任意 POST /api/streams 注册请求。
-	fakeGo2RTC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/streams" && r.Method == http.MethodPost {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(fakeGo2RTC.Close)
-	client, err := control.NewEgressHTTPClient(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: fakeGo2RTC.URL, HTTP: client}
 
 	// 构造录像目录与文件。
 	dir := t.TempDir()
@@ -214,12 +199,14 @@ func newTestEmbedPlaybackServer(t *testing.T) (*Server, *EmbedTokenManager) {
 		t.Fatal(err)
 	}
 	srv.hub.config.Record.Dir = dir
+	srv.hub.recorder = record.NewRecorder(nil, control.NewSafetyState(), srv.hub.config.Record)
 	return srv, mgr
 }
 
 // TestEmbedRecordingPlay 验证回放端点：返回 WebRTC URL 且带 record 功能门控。
 func TestEmbedRecordingPlay(t *testing.T) {
 	srv, mgr := newTestEmbedPlaybackServer(t)
+	srv.hub.go2rtc = nil
 	_, plain := createTestToken(t, mgr,
 		[]string{EmbedFeatureRecord}, []string{"127.0.0.1"}, []string{"cam-1"}, 0)
 
@@ -237,7 +224,7 @@ func TestEmbedRecordingPlay(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(payload.URL, "/webrtc/rec-") || payload.Profile != "record" || payload.Container != "mp4" {
+	if payload.URL != "/api/v1/embed/devices/cam-1/recordings/20260101_120000.mp4/webrtc" || payload.Profile != "record" || payload.Container != "mp4" {
 		t.Fatalf("回放响应异常: %+v", payload)
 	}
 

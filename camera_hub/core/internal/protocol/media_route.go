@@ -2,8 +2,7 @@ package protocol
 
 import "camera-hub/internal/model"
 
-// MediaRoute 是适配器声明的首选媒体方向。它描述架构选择，不改变当前
-// 浏览器 WebRTC 兼容链路。后续原生 RTSP/RTP 后端可以按此字段替换中继。
+// MediaRoute 描述实际媒体路径。NewAdapter 为内置的非小米协议创建原生媒体会话。
 type MediaRoute string
 
 const (

@@ -6,6 +6,7 @@
 
   CH.toggleDeviceAudio = toggleDeviceAudio;
   CH.normalizeDevice = normalizeDevice;
+  CH.normalizeEvent = normalizeEvent;
   CH.normalizeRecording = normalizeRecording;
   CH.normalizeRecordPolicy = normalizeRecordPolicy;
   CH.normalizeStorage = normalizeStorage;
@@ -16,7 +17,8 @@
     var protocol = d.Protocol || d.protocol || 'rtsp';
     var talkProtocol = (d.TalkProtocol || d.talk_protocol) === 'multitrans' ? 'multitrans' : 'rtsp';
     var ready = d.StreamReady !== undefined ? d.StreamReady :
-      (d.stream_ready !== undefined ? d.stream_ready : !!(d.StreamURL || d.stream_url));
+      (d.stream_ready !== undefined ? d.stream_ready : false);
+    function count(n) { return Number.isSafeInteger(n) && n > 0 ? n : 0; }
     return {
       ID: d.ID || d.id || 'device-PLACEHOLDER',
       Name: d.Name || d.name || '未命名设备',
@@ -32,6 +34,8 @@
       SubStreamURL: d.SubStreamURL || d.sub_stream_url || '',
       Enabled: d.Enabled !== false && d.enabled !== false,
       StreamReady: !!ready,
+      MediaInputs: count(d.MediaInputs !== undefined ? d.MediaInputs : d.media_inputs),
+      MediaReaders: count(d.MediaReaders !== undefined ? d.MediaReaders : d.media_readers),
       StreamError: d.StreamError || d.stream_error || '',
       Online: false,
       Capabilities: Object.assign({ PTZ: false, Audio: false, Talk: false, Record: false, Events: false },
@@ -80,7 +84,13 @@
     return {
       deviceId: p.device_id || p.deviceId || p.DeviceID,
       enabled: !!p.enabled, profile: p.profile === 'sub' ? 'sub' : 'main', schedule: p.schedule, recording: !!p.recording, starting: !!p.starting,
-      kind: p.kind, error: p.error, audio: !!p.audio, eventRecording: p.event_recording !== false,
+      kind: p.kind, error: p.error, audio: !!p.audio, audioWarning: p.audio_warning || '',
+      eventRecording: p.event_recording !== false,
+      eventWindowEnabled: !!p.event_window_enabled, eventPreSeconds: p.event_pre_seconds ?? 150,
+      recordReminders: p.record_reminders === true,
+      eventPostSeconds: p.event_post_seconds ?? 150, segmentMinutes: p.segment_minutes || 5,
+      buffering: !!p.buffering, bufferedSeconds: p.buffered_seconds || 0, eventPending: !!p.event_pending,
+      partialWindow: !!p.partial_window,
       retentionDays: Number(p.retention_days || p.retentionDays) || CH.store.state.settings.retentionDays,
       quotaMB: p.max_bytes !== undefined ? Number(p.max_bytes) / 1048576 : Number(p.quotaMB || 0),
       usedMB: p.used_bytes !== undefined ? Number(p.used_bytes) / 1048576 : Number(p.usedMB || 0)
@@ -127,9 +137,14 @@
     if (!config) { CH.store.updateSettings({algorithmUnavailable: true}); return; }
     var patch = {algorithmUnavailable: false, algorithmAction: 'notify'};
     if (typeof config.enabled === 'boolean') patch.algorithmEnabled = config.enabled;
-    if (typeof config.model === 'string' && config.model) patch.algorithmModel = config.model;
+    if (typeof config.model === 'string') patch.algorithmModel = config.model;
     if (Number.isFinite(config.confidence)) patch.algorithmConfidence = config.confidence;
     patch.algorithmDevices = config.devices || "";
+    patch.algorithmTargets = config.targets || null;
+    patch.algorithmPaused = config.paused || '';
+    patch.nativeObserved = config.native_observed || {};
+    patch.localScheduled = config.local_scheduled || {};
+    patch.visionAvailable = config.vision_available || {};
     patch.cryAvailable = !!config.cry_available;
     patch.eventSubscriptions = config.subscriptions || {};
     patch.eventTopics = config.event_topics || {};
@@ -331,6 +346,32 @@
         CH.store.set({events: next}, 'events');
       }
     })];
+    // 读取现有连接计数，不调用预览入口，也不替换用户正在编辑的表单。
+    if (CH.auth.state.role !== 'event' && (page === 'overview' || page === 'devices') && !editing()) {
+      tasks.push(api.loadDevices().then(function (rows) {
+        if (!current() || !Array.isArray(rows) || CH.router.currentView() !== page || editing()) return;
+        var devices = new Map(CH.store.state.devices.map(function (d) { return [d.ID, d]; }));
+        var changed = false;
+        rows.forEach(function (row) {
+          var next = normalizeDevice(row), d = devices.get(next.ID);
+          if (!d || d.Protocol !== next.Protocol) return;
+          ['StreamReady', 'StreamError', 'MediaInputs', 'MediaReaders'].forEach(function (key) {
+            if (d[key] !== next[key]) { d[key] = next[key]; changed = true; }
+          });
+        });
+        if (!changed) return;
+        CH.store.set({devices: CH.store.state.devices}, 'media');
+        document.querySelectorAll('[data-device-card]').forEach(function (card) {
+          var d = devices.get(card.getAttribute('data-device-card'));
+          if (!d) return;
+          var badge = card.querySelector('[data-stream-status]');
+          var counts = card.querySelector('[data-stream-counts]');
+          if (badge) badge.innerHTML = CH.ui.statusBadge(d);
+          if (counts) counts.textContent = CH.ui.mediaSummary(d);
+          card.classList.toggle('is-offline', !d.Enabled || !!d.StreamError);
+        });
+      }));
+    }
     if (CH.auth.state.role !== 'event' && page === 'devices' && CH.store.state.gb28181.enabled && !editing()) {
       tasks.push(api.loadGbStatus().then(function (gb) {
         if (!current() || !gb || CH.router.currentView() !== page || editing()) return;
@@ -362,6 +403,13 @@
         if (safety.safety_stopped !== settings.safetyStopped) patch.safetyStopped = !!safety.safety_stopped;
         if (safety.automation_enabled !== settings.automationEnabled) patch.automationEnabled = !!safety.automation_enabled;
         if (algorithm.scheduled !== settings.algorithmScheduled) patch.algorithmScheduled = algorithm.scheduled;
+        var coverage = {eventSubscriptions: algorithm.subscriptions || {}, eventTopics: algorithm.event_topics || {},
+          nativeObserved: algorithm.native_observed || {}, localScheduled: algorithm.local_scheduled || {},
+          algorithmPaused: algorithm.paused || '', cryAvailable: !!algorithm.cry_available,
+          visionAvailable: algorithm.vision_available || {}};
+        Object.keys(coverage).forEach(function (key) {
+          if (JSON.stringify(settings[key]) !== JSON.stringify(coverage[key])) patch[key] = coverage[key];
+        });
         if (Object.keys(patch).length) CH.store.updateSettings(patch);
       }));
     }

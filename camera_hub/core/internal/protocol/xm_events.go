@@ -103,6 +103,8 @@ func (a *XMAdapter) alarmEvent(reply xmReply) (model.Event, bool) {
 	switch strings.ToLower(info.Event) {
 	case "videomotion", "motiondetect", "motion":
 		kind = model.EventMotion
+	case "videoblind", "videoblinddetect", "blinddetect":
+		kind = model.EventVideoTamper
 	case "humandetect", "human", "humanalarm", "persondetect", "pedestriandetect":
 		kind = model.EventHuman
 	case "audiomutation", "audioloud", "sounddetect", "audiodetect":

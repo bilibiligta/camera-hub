@@ -1,0 +1,7 @@
+# 仅使用平台内置媒体链。用此叠加文件部署时无需准备小米中继配置。
+services:
+  go2rtc:
+    profiles: ["xiaomi"]
+  camera-hub:
+    environment:
+      CAMERA_HUB_GO2RTC_ENABLED: "false"

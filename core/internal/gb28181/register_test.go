@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -415,7 +416,9 @@ func TestLoopbackManualPTZAndTalk(t *testing.T) {
 
 func TestBroadcastTalkLoopback(t *testing.T) {
 	for _, mode := range []string{model.TalkBroadcast, model.TalkAuto} {
-		t.Run(mode, func(t *testing.T) { broadcastLoopback(t, mode) })
+		for _, transport := range []string{"udp4", "tcp4"} {
+			t.Run(mode+"/"+transport, func(t *testing.T) { broadcastLoopback(t, mode, transport, false) })
+		}
 	}
 }
 
@@ -555,8 +558,14 @@ func TestBroadcastInviteCanProceedWithoutMessageResponse(t *testing.T) {
 	}
 }
 
-func broadcastLoopback(t *testing.T, mode string) {
-	cam := loopback(t, "udp4")
+func TestBroadcastDeviceHangup(t *testing.T) {
+	for _, transport := range []string{"udp4", "tcp4"} {
+		t.Run(transport, func(t *testing.T) { broadcastLoopback(t, model.TalkBroadcast, transport, true) })
+	}
+}
+
+func broadcastLoopback(t *testing.T, mode, transport string, remoteHangup bool) {
+	cam := loopback(t, transport)
 	cam.register()
 	cam.catalog()
 	diagnostics.Clear()
@@ -579,6 +588,32 @@ func broadcastLoopback(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	checkBroadcastDiagnostic(t, 200, "info")
+	answer := cam.wait("", "m=audio")
+	if answer.StatusCode != 200 || answer.CallID != invite.CallID || !strings.Contains(answer.To, ";tag=") || answer.Contact == "" {
+		t.Error("broadcast answer lacks dialog identifiers or contact")
+	}
+	ack := cam.request("ACK")
+	ack.CallID, ack.To, ack.RequestURI = invite.CallID, answer.To, invite.RequestURI
+	ack.CSeq = strings.Replace(invite.CSeq, "INVITE", "ACK", 1)
+	cam.send(ack)
+	hangup := func(callID string) {
+		t.Helper()
+		bye := cam.request("BYE")
+		bye.CallID, bye.To, bye.RequestURI = callID, answer.To, invite.RequestURI
+		cam.send(bye)
+		for {
+			res := cam.wait("", "")
+			if res.CallID == callID && res.CSeq == bye.CSeq {
+				if res.StatusCode != 200 {
+					t.Fatal("broadcast BYE not acknowledged")
+				}
+				return
+			}
+		}
+	}
+	if remoteHangup {
+		hangup("stale@localhost")
+	}
 	voice := bytes.Repeat([]byte{0xd5}, 320)
 	if err := cam.svc.WriteTalkAudio(ctx, testChannel, voice); err != nil {
 		t.Fatal(err)
@@ -590,12 +625,34 @@ func broadcastLoopback(t *testing.T, mode string) {
 		if err != nil || n != 172 || !bytes.Equal(pkt[12:n], voice[:160]) {
 			t.Fatal("missing broadcast frame", n, err)
 		}
+		if !strings.Contains(answer.Body, fmt.Sprintf("\r\ny=%010d\r\n", binary.BigEndian.Uint32(pkt[8:12]))) {
+			t.Error("RTP sender does not match the SSRC in the broadcast answer")
+		}
+	}
+	if remoteHangup {
+		hangup(invite.CallID)
+		if !errors.Is(cam.svc.WriteTalkAudio(ctx, testChannel, voice), model.ErrConflict) {
+			t.Fatal("accepted audio after device hung up")
+		}
+		go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+		cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
+		if err := cam.svc.Talk(ctx, testChannel, false); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(<-started, context.Canceled) {
+			t.Fatal("could not cancel replacement broadcast")
+		}
+		return
 	}
 	if err := cam.svc.Talk(ctx, testChannel, false); err != nil {
 		t.Fatal(err)
 	}
 	if cam.svc.WriteTalkAudio(ctx, testChannel, voice) == nil {
 		t.Fatal("accepted audio after stop")
+	}
+	bye := cam.wait("BYE", "")
+	if bye.CallID != invite.CallID || bye.From != answer.To || bye.To != invite.From || bye.RequestURI != strings.Trim(invite.Contact, "<>") {
+		t.Error("broadcast BYE did not reverse the device-initiated dialog")
 	}
 }
 

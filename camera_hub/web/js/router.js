@@ -42,11 +42,27 @@
   }
 
   function render() {
-    var name = parse();
+    var auth = CH.auth && CH.auth.state;
+    var locked = !auth || !auth.unlocked;
+    var eventOnly = !locked && auth.role === 'event';
+    var name = eventOnly ? 'events' : parse();
     var main = document.getElementById('main-content');
     var view = views[name];
-    if (!main || !view) return;
+    if (!main) return;
+    document.documentElement.setAttribute('data-access', locked ? 'locked' : eventOnly ? 'event' : 'full');
     if (views[current] && typeof views[current].unmount === 'function') views[current].unmount();
+    if (locked) {
+      current = '';
+      var setup = !!(auth && auth.firstRun);
+      document.title = (setup ? '首次设置' : '请登录') + ' · 摄像头中心';
+      main.innerHTML = '<section class="card card-pad session-gate"><h1>摄像头中心</h1>' +
+        '<button type="button" class="button button-primary" id="open-session">' +
+        (setup ? '首次设置管理员账号' : '登录') + '</button></section>';
+      var open = document.getElementById('open-session');
+      if (open) open.addEventListener('click', function () { CH.auth.openModal(setup ? 'setup' : 'login'); });
+      return;
+    }
+    if (!view) { current = ''; main.innerHTML = ''; return; }
     const same = current === name;
     const top = same ? global.scrollY : 0;
     const panelOpen = same && main.querySelector?.('#gb-toggle')?.getAttribute('aria-expanded') === 'true';
@@ -70,7 +86,10 @@
   }
 
   function register(name, view) { views[name] = view; }
-  function go(name) { global.location.hash = '#/' + name; }
+  function go(name) {
+    if (global.location.hash === '#/' + name) render();
+    else global.location.hash = '#/' + name;
+  }
   function currentView() { return current; }
 
   function bind() {

@@ -3,7 +3,7 @@
 安全边界（SEC）：
 - 嵌入令牌（embed token）只在本集成 Python 侧持有，最终存入 HA 的 config entry，
   绝不写入实体属性、状态、日志或事件总线。
-- 前端 Lovelace 卡片仅通过 hass.callService / hass.states 与 HA 交互，不接触令牌。
+- 前端 Lovelace 卡片通过 HA 的服务、实体和 WebSocket 交互，不接触嵌入令牌。
 - 云台 / 对讲为按压式执行器，方向走白名单、时长有硬上限，禁止自动化与算法事件驱动。
 """
 from __future__ import annotations
@@ -24,6 +24,9 @@ CONF_SCAN_INTERVAL = "scan_interval"  # 轮询间隔（分钟），存 options
 # ---------- 默认值与限制 ----------
 DEFAULT_SCAN_INTERVAL_MINUTES = 10
 DEFAULT_TIMEOUT = 10                  # 单次 HTTP 超时（秒）
+STREAM_PROFILES = ("main", "sub")
+MAX_SDP_BYTES = 512 * 1024
+MAX_SNAPSHOT_BYTES = 1 << 20
 DEFAULT_PTZ_DURATION_MS = 300         # 云台按压默认时长
 MIN_PTZ_DURATION_MS = 50
 MAX_PTZ_DURATION_MS = 2000            # 云台按压硬上限（服务端亦会二次校验）
@@ -37,6 +40,19 @@ ENDPOINT_EVENTS = f"{API_PREFIX}/events"     # GET 事件列表
 def _dev(device_id: str) -> str:
     """把设备 ID 逐段编码，避免路径注入。"""
     return quote(str(device_id), safe="")
+
+
+def endpoint_snapshot(device_id: str) -> str:
+    """GET 设备静态图。"""
+    return f"{ENDPOINT_DEVICES}/{_dev(device_id)}/snapshot"
+
+
+def endpoint_webrtc(device_id: str, recording: str = "") -> str:
+    """POST 实时或录像的 SDP offer。"""
+    base = f"{ENDPOINT_DEVICES}/{_dev(device_id)}"
+    if recording:
+        base += "/recordings/" + quote(recording, safe="")
+    return base + "/webrtc"
 
 
 def endpoint_stream(device_id: str) -> str:
@@ -81,7 +97,7 @@ ATTR_ON = "on"
 ATTR_RECORDING_ID = "recording_id"
 
 # 云台方向白名单：杜绝任意指令透传
-PTZ_DIRECTIONS = ("up", "down", "left", "right", "zoom_in", "zoom_out")
+PTZ_DIRECTIONS = ("up", "down", "left", "right", "zoom_in", "zoom_out", "stop")
 
-# 事件总线：录像列表变化通知（payload 含设备/录像地址，绝不含令牌）
+# 录像通知只含设备和录像元数据。
 EVENT_RECORDINGS_UPDATED = f"{DOMAIN}_recordings_updated"

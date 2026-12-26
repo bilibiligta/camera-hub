@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -49,12 +50,12 @@ func TestONVIFPreviewProfileSelection(t *testing.T) {
 }
 
 func TestONVIFExplicitProfileIndependentOfPreviewDiscovery(t *testing.T) {
-	var discovery atomic.Int32
+	feed := nativeTestCamera(t)
+	var discovery, sources atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/streams" {
-			if r.URL.Query().Get("name") != "sample" || r.URL.Query().Get("src") != "rtsp://127.0.0.1/main" {
-				t.Error("unexpected stream registration")
-			}
+		if r.Method != http.MethodPost {
+			t.Error("relay registration attempted")
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		payload, _ := io.ReadAll(r.Body)
@@ -63,24 +64,34 @@ func TestONVIFExplicitProfileIndependentOfPreviewDiscovery(t *testing.T) {
 			discovery.Add(1)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		case strings.Contains(string(payload), "<trt:ProfileToken>chosen</trt:ProfileToken>"):
-			respondONVIF(w, `<GetStreamUriResponse><MediaUri><Uri>rtsp://127.0.0.1/main</Uri></MediaUri></GetStreamUriResponse>`)
+			sources.Add(1)
+			respondONVIF(w, "<GetStreamUriResponse><MediaUri><Uri>"+xmlEscape(feed.LocalURL())+"</Uri></MediaUri></GetStreamUriResponse>")
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
 	defer server.Close()
 	relay := &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client(), MemoryOnly: true}
-	a := NewONVIFAdapter(model.DeviceConfig{ID: "sample", ONVIFEndpoint: server.URL, ONVIFLowPreview: true, ONVIFProfile: "chosen"}, server.Client(), relay)
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "sample", ONVIFEndpoint: server.URL, ONVIFLowPreview: true, ONVIFProfile: "chosen"}, loopbackClient(t), relay)
 	defer a.Close()
 	if _, err := a.RawStreamURL(t.Context()); err != nil || discovery.Load() != 0 {
-		t.Fatal("raw registration must not require any profile enumeration")
+		t.Fatal("raw route should not discover preview profiles")
 	}
-	if url, err := a.StreamURL(t.Context()); err != nil || url != relay.StreamURL("sample") || a.PreviewStreamName() != "sample" || discovery.Load() != 1 {
-		t.Fatal("unsupported profile enumeration should keep the explicit source available")
+	main, err := a.MediaInput(t.Context(), "main")
+	if err != nil || main == "" || discovery.Load() != 0 || sources.Load() != 1 {
+		t.Fatal("recording must open the explicit profile without preview discovery")
+	}
+	route, err := a.StreamURL(t.Context())
+	if err != nil || route != "/api/v1/devices/sample/webrtc?profile=main" || a.PreviewStreamName() != "sample" || discovery.Load() != 0 {
+		t.Fatal("preview route should be local and lazy")
+	}
+	answer, err := a.AnswerPreview(t.Context(), "main", nativeVideoOffer(t))
+	if err != nil || len(answer) == 0 || discovery.Load() != 1 || sources.Load() != 1 || feed.Readers() != 1 {
+		t.Fatal("unsupported low profile must reuse the active main input")
 	}
 }
 
-func TestONVIFLowPreviewReclaim(t *testing.T) {
+func TestNativeClosePreservesRelayPreview(t *testing.T) {
 	const old = ".camera-hub-h264-first"
 	var deleted atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +101,7 @@ func TestONVIFLowPreviewReclaim(t *testing.T) {
 			_, _ = io.WriteString(w, `{"consumers":[]}`)
 		case r.Method == http.MethodDelete && src == old:
 			deleted.Add(1)
-		case r.Method == http.MethodPatch && name == old && src == "ffmpeg:.camera-hub-onvif-low-first#video=h264#audio=opus":
+		case r.Method == http.MethodPatch && name == old && src == "ffmpeg:first#video=h264#audio=opus":
 		case r.Method == http.MethodPatch && name == ".camera-hub-h264-second" && src == "ffmpeg:second#video=h264#audio=opus":
 		default:
 			t.Error("unexpected relay operation")
@@ -100,16 +111,66 @@ func TestONVIFLowPreviewReclaim(t *testing.T) {
 	defer server.Close()
 	relay := &Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL, MemoryOnly: true}
 	l := NewTranscodeLimiter(1)
-	if name, err := l.preview(t.Context(), relay, "first", true); err != nil || name != old {
+	if name, err := l.Preview(t.Context(), relay, "first"); err != nil || name != old {
 		t.Fatal("failed to reserve low preview")
 	}
 	l.previews[old] = time.Time{}
 	if name, err := l.Preview(t.Context(), relay, "second"); err != nil || name != ".camera-hub-h264-second" || deleted.Load() != 1 {
 		t.Fatal("idle low preview was not reclaimed")
 	}
-	a := NewONVIFAdapter(model.DeviceConfig{ID: "first"}, server.Client(), relay)
-	a.limiter = l
+	a := newONVIFAdapter(model.DeviceConfig{ID: "first"}, nativeOptions{client: loopbackClient(t), limiter: l})
 	if err := a.Close(); err != nil || l.Used() != 1 || deleted.Load() != 1 {
 		t.Error("closing a reclaimed device affected the next viewer")
+	}
+}
+
+func TestONVIFLowPreviewReclaim(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required for conversion")
+	}
+	hi, lo := nativeTestCamera(t), nativeTestCamera(t)
+	camera := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		body := string(b)
+		switch {
+		case strings.Contains(body, "GetProfiles"):
+			respondONVIF(w, "<GetProfilesResponse>"+
+				"<Profiles token=\"main\"><VideoEncoderConfiguration><Resolution><Width>1280</Width><Height>720</Height></Resolution></VideoEncoderConfiguration></Profiles>"+
+				"<Profiles token=\"low\"><VideoEncoderConfiguration><Resolution><Width>320</Width><Height>240</Height></Resolution></VideoEncoderConfiguration></Profiles></GetProfilesResponse>")
+		case strings.Contains(body, "GetStreamUri"):
+			feed := hi
+			if strings.Contains(body, ">low<") {
+				feed = lo
+			}
+			respondONVIF(w, "<GetStreamUriResponse><MediaUri><Uri>"+xmlEscape(feed.LocalURL())+"</Uri></MediaUri></GetStreamUriResponse>")
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer camera.Close()
+	limit := NewTranscodeLimiter(2)
+	if !limit.TryAcquire() {
+		t.Fatal("reserve other preview")
+	}
+	defer limit.Release()
+	cfg := model.DeviceConfig{ID: "sample", Protocol: model.ProtocolONVIF, ONVIFEndpoint: camera.URL, ONVIFLowPreview: true, TranscodeH264: true}
+	a, err := NewAdapter(cfg, loopbackClient(t), nil, model.TranscodeConfig{Enabled: true}, limit)
+	if err != nil {
+		t.Fatal("construct adapter")
+	}
+	defer a.(Closer).Close()
+	if _, err := a.(NativeProvider).MediaInput(t.Context(), "main"); err != nil || hi.Readers() != 1 || lo.Readers() != 0 || limit.Used() != 1 {
+		t.Fatal("recording should use only the original high profile")
+	}
+	offer := nativeVideoOffer(t)
+	for range 2 {
+		if _, err := a.(PreviewSignaler).AnswerPreview(t.Context(), "main", offer); err != nil || lo.Readers() != 1 || hi.Readers() != 1 || limit.Used() != 2 {
+			t.Fatal("low preview should share one original input and one conversion")
+		}
+	}
+	for range 2 {
+		if err := a.(Closer).Close(); err != nil || limit.Used() != 1 {
+			t.Fatal("closing low preview released the wrong quota")
+		}
 	}
 }

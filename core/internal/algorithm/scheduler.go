@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,10 @@ type Source interface {
 
 type Relay interface {
 	RelayURL(string) (string, error)
+}
+
+type localProvider interface {
+	MediaInput(context.Context, string) (string, error)
 }
 
 type Input struct {
@@ -50,12 +55,14 @@ type jobKey struct {
 
 // 只保存工作所需的不可变快照，避免运行期间再读取 Hub 的设备表。
 type jobSpec struct {
-	events   EventSource
-	adapter  Source
-	relay    Relay
-	cfg      model.AlgorithmConfig
-	detector Detector
-	device   model.Device
+	events    EventSource
+	adapter   Source
+	relay     Relay
+	modelName string
+	threshold float64
+	fallback  bool
+	detector  Detector
+	device    model.Device
 }
 
 type job struct {
@@ -65,6 +72,9 @@ type job struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+	// 仅当前订阅中经校验的设备事件，可用于暂停同类本地补充。由 Registry.mu 保护。
+	observed map[model.EventType]bool
+	epoch    uint64
 }
 
 // Sync 按设备差异调度。设备原生告警独立于本地检测开关，二者都受自动化总开关约束。
@@ -72,6 +82,7 @@ type job struct {
 func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.AlgorithmConfig, out chan<- model.Event) {
 	r.update.Lock()
 	defer r.update.Unlock()
+	r.RefreshCoverage()
 	cfg = model.NormalizeAlgorithm(cfg)
 	local := r.Enabled() && cfg.Enabled
 	wanted := make(map[jobKey]jobSpec)
@@ -85,20 +96,30 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 				events: in.Adapter, device: model.Device{Protocol: d.Protocol},
 			}
 		}
-		for _, modelName := range model.AlgorithmModels(cfg) {
-			selected := strings.Contains(","+cfg.Devices+",", ","+id+",")
-			if cfg.Devices == "" {
-				selected = modelName != "local-cry"
+		_, native := in.Adapter.(localProvider)
+		if !local || (in.Relay == nil && !native) || strings.Contains(","+cfg.Paused+",", ","+id+",") {
+			continue
+		}
+		var video []string
+		for _, modelName := range cfg.ModelsFor(*d) {
+			if !model.RequiresAudio(modelName) {
+				if modelName == "local-motion" || os.Getenv("CAMERA_HUB_VISION_SOCKET") != "" {
+					video = append(video, modelName)
+				}
+				continue
 			}
-			eligible := modelName == "local-motion" ||
-				((modelName == "local-sound" || modelName == "local-cry") && d.Capabilities.Audio)
 			if modelName == "local-cry" && os.Getenv("CAMERA_HUB_CRY_SOCKET") == "" {
-				eligible = false
+				continue
 			}
-			if local && selected && !strings.Contains(","+cfg.Paused+",", ","+id+",") && in.Relay != nil && eligible {
-				spec := cfg
-				spec.Model = modelName
-				wanted[jobKey{kind: localAnalysis, id: id, name: modelName}] = jobSpec{adapter: in.Adapter, relay: in.Relay, cfg: spec}
+			wanted[jobKey{kind: localAnalysis, id: id, name: modelName}] = jobSpec{
+				adapter: in.Adapter, relay: in.Relay, modelName: modelName, threshold: cfg.Confidence, fallback: cfg.Targets != nil,
+			}
+		}
+		if len(video) > 0 {
+			slices.Sort(video)
+			wanted[jobKey{kind: localAnalysis, id: id, name: "video"}] = jobSpec{
+				adapter: in.Adapter, relay: in.Relay, modelName: strings.Join(slices.Compact(video), ","),
+				threshold: cfg.Confidence, fallback: cfg.Targets != nil,
 			}
 		}
 	}
@@ -110,6 +131,24 @@ func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out
 		r.stopIf(func(jobKey, *job) bool { return true })
 		return
 	}
+	// 先排除已由同一订阅覆盖的检测项，再比较任务，避免一次配置保存重启所有解码器。
+	r.mu.Lock()
+	for k, spec := range wanted {
+		nativeKey := jobKey{kind: deviceEvents, id: k.id}
+		sub, ok := wanted[nativeKey]
+		old := r.jobs[nativeKey]
+		if !spec.fallback || !ok || old == nil || old.parent != ctx.Done() || old.out != out ||
+			!reflect.ValueOf(sub).Comparable() || sub != old.spec {
+			continue
+		}
+		spec.modelName = uncovered(spec.modelName, old)
+		if spec.modelName == "" {
+			delete(wanted, k)
+		} else {
+			wanted[k] = spec
+		}
+	}
+	r.mu.Unlock()
 	r.stopIf(func(k jobKey, old *job) bool {
 		if (k.kind == plugin) != plugins {
 			return false
@@ -129,11 +168,32 @@ func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, spec := range wanted {
+		if spec.fallback {
+			native := r.jobs[jobKey{kind: deviceEvents, id: k.id}]
+			spec.modelName = uncovered(spec.modelName, native)
+			if spec.modelName == "" {
+				continue
+			}
+		}
 		child, cancel := context.WithCancel(ctx)
 		j := &job{spec: spec, parent: ctx.Done(), out: out, ctx: child, cancel: cancel, done: make(chan struct{})}
 		r.jobs[k] = j
 		go r.run(k, j)
 	}
+}
+
+// 调用方持有 r.mu。
+func uncovered(names string, native *job) string {
+	if native == nil || native.ctx.Err() != nil || len(native.observed) == 0 {
+		return names
+	}
+	var remaining []string
+	for _, name := range strings.Split(names, ",") {
+		if !native.observed[model.AlgorithmEvent(name)] {
+			remaining = append(remaining, name)
+		}
+	}
+	return strings.Join(remaining, ",")
 }
 
 // 同时向全部陈旧任务发出停止信号，然后等待 ffmpeg、注册请求与转发协程退出。
@@ -176,7 +236,7 @@ func (r *Registry) run(key jobKey, j *job) {
 	for j.ctx.Err() == nil && r.safety.AutomationEnabled() {
 		// 断流时释放本轮产生的全部资源，避免重连期间保留上次会话。
 		attempt, cancel := context.WithCancel(j.ctx)
-		err := j.start(attempt, key)
+		err := r.start(attempt, key, j)
 		cancel()
 		if errors.Is(err, model.ErrUnsupported) {
 			return
@@ -189,7 +249,7 @@ func (r *Registry) run(key jobKey, j *job) {
 	}
 }
 
-func (j *job) start(ctx context.Context, key jobKey) error {
+func (r *Registry) start(ctx context.Context, key jobKey, j *job) error {
 	spec := j.spec
 	switch {
 	case spec.events != nil:
@@ -197,15 +257,103 @@ func (j *job) start(ctx context.Context, key jobKey) error {
 		if err != nil {
 			return err
 		}
-		forwardEvents(ctx, events, key.id, spec.device.Protocol, j.out)
+		var observe func(model.EventType)
+		if key.kind == deviceEvents {
+			observe = func(kind model.EventType) { r.confirmNative(key, j, kind) }
+		}
+		forwardEvents(ctx, events, key.id, spec.device.Protocol, j.out, observe)
+		r.mu.Lock()
+		r.invalidateLocked(j)
+		r.mu.Unlock()
 	case key.kind == localAnalysis:
-		runAnalysis(ctx, spec.adapter, spec.relay, key.id, spec.cfg, j.out)
+		runAnalysis(ctx, spec.adapter, spec.relay, key.id, model.AlgorithmConfig{Model: spec.modelName, Confidence: spec.threshold}, j.out)
 	case key.kind == plugin:
 		events := make(chan model.Event, 16)
 		if err := spec.detector.Start(ctx, &spec.device, events); err != nil {
 			return err
 		}
-		forwardEvents(ctx, events, key.id, spec.device.Protocol, j.out)
+		forwardEvents(ctx, events, key.id, spec.device.Protocol, j.out, nil)
 	}
 	return nil
+}
+
+func (r *Registry) confirmNative(key jobKey, src *job, kind model.EventType) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.checkEpochLocked(src)
+	if src.ctx.Err() != nil || r.jobs[key] != src || src.observed[kind] {
+		return
+	}
+	if src.observed == nil {
+		src.observed = make(map[model.EventType]bool)
+	}
+	src.observed[kind] = true
+	for k, j := range r.jobs {
+		if k.kind != localAnalysis || k.id != key.id || !j.spec.fallback {
+			continue
+		}
+		if remaining := uncovered(j.spec.modelName, src); remaining != j.spec.modelName {
+			j.cancel()
+			if remaining != "" {
+				r.coverageChanged = true
+			}
+		}
+	}
+}
+
+func (r *Registry) invalidateLocked(j *job) {
+	if len(j.observed) != 0 {
+		j.observed = nil
+		r.coverageChanged = true
+	}
+}
+
+func (r *Registry) checkEpochLocked(j *job) {
+	if provider, ok := j.spec.events.(interface{ EventEpoch() uint64 }); ok {
+		if epoch := provider.EventEpoch(); epoch != j.epoch {
+			r.invalidateLocked(j)
+			j.epoch = epoch
+		}
+	}
+}
+
+// RefreshCoverage 仅在实际断开或更换订阅时撤销证据。长时间没有人经过不算断线。
+func (r *Registry) RefreshCoverage() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, j := range r.jobs {
+		if k.kind == deviceEvents && len(j.observed) != 0 {
+			r.checkEpochLocked(j)
+		}
+	}
+	changed := r.coverageChanged
+	r.coverageChanged = false
+	return changed
+}
+
+// Coverage 分开报告本次订阅实际收到的类型、本地已调度的模型。
+// 已调度不说明取流、解码或推理一定成功。
+func (r *Registry) Coverage() (map[string][]model.EventType, map[string][]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	observed := make(map[string][]model.EventType)
+	local := make(map[string][]string)
+	for k, j := range r.jobs {
+		if j.ctx.Err() != nil {
+			continue
+		}
+		switch k.kind {
+		case deviceEvents:
+			for kind := range j.observed {
+				observed[k.id] = append(observed[k.id], kind)
+			}
+			slices.Sort(observed[k.id])
+		case localAnalysis:
+			local[k.id] = append(local[k.id], strings.Split(j.spec.modelName, ",")...)
+		}
+	}
+	for _, names := range local {
+		slices.Sort(names)
+	}
+	return observed, local
 }

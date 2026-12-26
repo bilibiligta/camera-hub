@@ -312,9 +312,6 @@ func (sm *SessionManager) Invite(channel *Channel, serverIP string, deviceAddr s
 			return nil, fmt.Errorf("gb28181: failed to listen TCP %s:%d: %w", serverIP, port, err)
 		}
 		sess.tcpLn = ln
-		// The receiver starts once the device connects (after it answers the
-		// INVITE). A device that never connects must not wedge the port.
-		go sm.acceptTCP(sess)
 	case MediaTCPActive:
 		// Nothing to dial yet — ConnectActive (after the 200 OK) does it.
 	default: // UDP
@@ -366,13 +363,15 @@ func (sm *SessionManager) Invite(channel *Channel, serverIP string, deviceAddr s
 		sess.cancel = cancel
 	}
 
-	// Store session
+	// Publish the session and inviting state together so a concurrent BYE
+	// cannot return it to idle before the transition.
 	sm.mu.Lock()
 	sm.sessions[channel.ID] = sess
-	sm.mu.Unlock()
-
-	// Transition channel state: idle -> inviting
 	channel.Status.CompareAndSwap(ChannelIdle, ChannelInviting)
+	sm.mu.Unlock()
+	if transport == MediaTCPPassive {
+		go sm.acceptTCP(sess)
+	}
 
 	slog.Info("gb28181: session created", "channel_id", channel.ID, "device_id", channel.DeviceID,
 		"port", port, "ssrc", ssrc, "transport", transport, "remote", deviceAddr)
@@ -420,7 +419,9 @@ func buildLiveSDP(serverIP string, port uint16, transport, ssrc string, audioOnl
 // connection — the listener closes after the first accept). Recycles the
 // session when the accept window expires.
 func (sm *SessionManager) acceptTCP(sess *session) {
+	sess.mu.Lock()
 	ln := sess.tcpLn
+	sess.mu.Unlock()
 	if ln == nil {
 		return
 	}
@@ -439,54 +440,54 @@ func (sm *SessionManager) acceptTCP(sess *session) {
 		if stillOurs {
 			delete(sm.sessions, sess.channelID)
 		}
-		sess.mu.Lock()
-		sess.closed = true
-		sess.tcpLn = nil
-		sess.mu.Unlock()
+		sender := sm.byeSender
 		sm.mu.Unlock()
 		if stillOurs {
-			sender := sm.byeSender
 			if sender != nil {
 				_ = sender(sess.channelID)
 			}
-			sm.portManager.Recycle(sess.port)
-			if sess.channel != nil {
-				sess.channel.Status.Store(ChannelIdle)
-			}
-			slog.Warn("gb28181: device never connected TCP media — session recycled",
-				"channel_id", sess.channelID)
+			sm.teardown(sess, true)
 		}
 		return
 	}
-	sess.mu.Lock()
-	if sess.closed {
-		// Teardown won the race — reject the late connection.
-		sess.mu.Unlock()
-		conn.Close()
+	if err := sess.attachTCP(conn, sm.tcpFraming()); err != nil {
 		return
 	}
-	sess.conn = conn
-	sess.mu.Unlock()
-	framing := sm.tcpFraming()
+}
+
+// Keep attachment and the cancel function in one critical section. A BYE
+// racing Accept or Dial must either see both, or reject the late connection.
+func (sess *session) attachTCP(conn net.Conn, framing TCPMode) error {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.closed || sess.conn != nil {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
 	sess.receiver.SetTCPMode(framing)
-	ctx, cancel := context.WithCancel(context.Background())
-	if err := sess.receiver.Start(ctx, conn); err != nil {
-		slog.Warn("gb28181: failed to start TCP receiver", "channel_id", sess.channelID, "error", err)
-		conn.Close()
+	life, cancel := context.WithCancel(context.Background())
+	if err := sess.receiver.Start(life, conn); err != nil {
 		cancel()
-		return
+		_ = conn.Close()
+		return err
 	}
-	sess.mu.Lock()
-	sess.cancel = cancel
-	sess.mu.Unlock()
-	slog.Info("gb28181: TCP media connection accepted", "channel_id", sess.channelID,
-		"remote", conn.RemoteAddr(), "framing", framing)
+	sess.conn, sess.cancel = conn, cancel
+	return nil
 }
 
 // ConnectActiveTCP dials the device's TCP media address from its INVITE
 // answer SDP (c= line + m= port) and starts the receiver — the final step
 // of a tcp-active INVITE, invoked by the SIP server after the 200 OK.
 func (sm *SessionManager) ConnectActiveTCP(channelID string, answerSDP []byte) error {
+	return sm.ConnectActiveTCPContext(context.Background(), channelID, answerSDP)
+}
+
+// ConnectActiveTCPContext bounds the dial by both the caller and the
+// transport timeout. The session owns the established connection.
+func (sm *SessionManager) ConnectActiveTCPContext(ctx context.Context, channelID string, answerSDP []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	sess, ok := sm.sessions[channelID]
 	sm.mu.Unlock()
@@ -498,30 +499,15 @@ func (sm *SessionManager) ConnectActiveTCP(channelID string, answerSDP []byte) e
 		return fmt.Errorf("gb28181: answer SDP carries no usable media address")
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp", addr)
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("gb28181: dial device media %s: %w", addr, err)
 	}
-	sess.mu.Lock()
-	if sess.closed {
-		sess.mu.Unlock()
-		conn.Close()
-		return fmt.Errorf("gb28181: session already torn down")
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return err
 	}
-	sess.conn = conn
-	sess.mu.Unlock()
-	sess.receiver.SetTCPMode(sm.tcpFraming())
-	ctx, cancel := context.WithCancel(context.Background())
-	if err := sess.receiver.Start(ctx, conn); err != nil {
-		conn.Close()
-		cancel()
-		return fmt.Errorf("gb28181: start TCP receiver: %w", err)
-	}
-	sess.mu.Lock()
-	sess.cancel = cancel
-	sess.mu.Unlock()
-	slog.Info("gb28181: TCP media dialed (active)", "channel_id", channelID, "remote", addr)
-	return nil
+	return sess.attachTCP(conn, sm.tcpFraming())
 }
 
 // sdpMediaAddress extracts the connection address (c=IN IP4) and media port

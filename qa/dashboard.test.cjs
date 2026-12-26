@@ -47,7 +47,8 @@ async function browser(page, opts = {}) {
     token: 'session-a', notices: [], calls: [], writes: [], errors: [], warnings: [], renders: 0,
     dom: {}, buttons: [], editing: false,
     events: opts.events || [],
-    algorithm: {enabled: true, model: 'local-motion', confidence: 0.7, scheduled: 3, action: 'notify'},
+    algorithm: {enabled: true, model: 'local-motion', confidence: 0.7, scheduled: 3, action: 'notify',
+      local_scheduled: {one: ['local-motion']}},
     safety: {safety_stopped: false, automation_enabled: true, talk_enabled: false, record_enabled: false},
     policies: [{deviceId: 'one', enabled: true, retention_days: 3, used_bytes: 256 * 1024,
       max_bytes: 4 * 1048576, recording: true, kind: 'schedule'}],
@@ -93,7 +94,7 @@ async function browser(page, opts = {}) {
   };
   for (const key of Object.keys(api).filter(x => x.startsWith('load'))) {
     const fn = api[key];
-    api[key] = () => { b.calls.push(key); return fn(); };
+    api[key] = (...args) => { b.calls.push(key); return fn(...args); };
   }
   CH.auth = {
     state: {role: opts.role || 'admin', unlocked: true}, roleLabel: String,
@@ -135,6 +136,77 @@ async function browser(page, opts = {}) {
   return b;
 }
 
+test('设备状态区分按需待机、等待首包、正在收包和小米中继，轮询不刷新整页', async () => {
+  const camera = {id:'one', enabled:true, protocol:'onvif', stream_url:'/local-preview', media_inputs:0, media_readers:0};
+  const relay = {id:'two', enabled:true, protocol:'xiaomi', stream_ready:true};
+  const b = await browser('overview', {api:{loadDevices:async () => [camera, relay]}});
+  const [d, x] = b.CH.store.state.devices;
+  assert.match(b.CH.ui.statusBadge(d), /按需待机/);
+  assert.match(b.CH.ui.statusBadge(x), /中继已注册/);
+  assert.match(b.view('overview'), /原生取流.*0 .*路.*0 .*读取/);
+  const renders = b.renders;
+  Object.assign(camera, {media_inputs:1, media_readers:3, stream_ready:false});
+  await b.poll();
+  assert.match(b.CH.ui.statusBadge(d), /等待视频/);
+  assert.match(b.el('overview-stats').innerHTML, /原生取流.*1 .*路.*3 .*读取/);
+  camera.stream_ready=true;
+  await b.poll();
+  assert.match(b.CH.ui.statusBadge(d), /正在收流/);
+  assert.equal(b.renders, renders);
+  Object.assign(camera, {media_inputs:0, media_readers:0, stream_ready:false});
+  await b.poll();
+  assert.match(b.CH.ui.statusBadge(d), /按需待机/);
+});
+
+test('历史查询按本地时刻、设备和来源筛选，分页与实时轮询互不覆盖', async () => {
+  const queries = [];
+  const old = event('human', {source:'onvif',channel:5});
+  const b = await browser('events', {api:{loadEventHistory:async filters => {
+    queries.push(filters);
+    return filters.before ? {events:[event('motion',{source:'xm',channel:7})]} : {events:[old],next:'next-page'};
+  }}});
+  b.el('events-start').value='2026-01-01T01:00:00';
+  b.el('events-end').value='2026-01-02T00:00:00';
+  b.el('events-source').value='native';
+  b.el('events-source').fire('change');
+  b.el('events-device').value='one';
+  b.el('events-device').fire('change');
+  await b.el('events-search').fire('click');
+  assert.equal(queries[0].start,new Date('2026-01-01T01:00:00').toISOString());
+  assert.equal(queries[0].source,'native');
+  assert.equal(queries[0].device_id,'one');
+  assert.match(b.el('events-feed').innerHTML,/通道 5/);
+  b.events=[event('human',{source:'onvif',channel:8})];
+  await b.poll();
+  assert.doesNotMatch(b.el('events-feed').innerHTML,/通道 8/);
+  await b.el('events-older').fire('click');
+  assert.equal(queries[1].before,'next-page');
+  assert.match(b.el('events-feed').innerHTML,/通道 7/);
+  await b.el('events-newer').fire('click');
+  assert.match(b.el('events-feed').innerHTML,/通道 5/);
+  b.el('events-live').fire('click');
+  assert.match(b.el('events-feed').innerHTML,/通道 8/);
+  assert.equal(b.el('events-start').value,'');
+});
+
+test('历史查询拒绝倒置时间，迟到结果不能恢复已退出的历史页面', async () => {
+  const waiting=pending();
+  let requests=0;
+  const b=await browser('events', {api:{loadEventHistory:()=>{requests++;return waiting.promise;}}});
+  b.el('events-start').value='2026-01-03T10:00';
+  b.el('events-end').value='2026-01-02T10:00';
+  await b.el('events-search').fire('click');
+  assert.equal(requests,0);
+  b.el('events-end').value='';
+  const search=b.el('events-search').fire('click');
+  assert.equal(requests,1);
+  b.go('overview');
+  waiting.resolve({events:[event('motion',{source:'xm',channel:9})]});
+  await search;
+  b.go('events');
+  assert.doesNotMatch(b.el('events-feed').innerHTML,/通道 9/);
+});
+
 test('分析结果区分原生上报、外部哭声与本地帧差和音量得分', async () => {
   const b = await browser('baby', {events: [
     event('motion', {detector: 'local-motion', score: 0.88}),
@@ -147,7 +219,7 @@ test('分析结果区分原生上报、外部哭声与本地帧差和音量得�
   assert.match(b.html, /本地音量检测 · 检测得分 91%/);
   assert.match(b.html, /外部哭声提醒/);
   assert.match(b.html, /已调度 3 个任务，含设备告警订阅/);
-  assert.match(b.html, /1 台设备并行分析/);
+  assert.match(b.html, /1 台设备.*1 项本地分析/);
   assert.doesNotMatch(b.html, /XM 设备上报|外部原文|63%|baby-dnd|baby-cooldown/);
 });
 
@@ -157,7 +229,7 @@ test('轮询只替换分析结果和调度说明，焦点离开后仍保留尚�
   const slider = b.el('algo-confidence');
   slider.value = '82';
   slider.fire('input');
-  b.el('algo-model').value = 'local-sound';
+  b.el('algo-0-local-sound').checked = true;
   b.el('algo-enabled').checked = false;
   b.events = [event('motion', {detector: 'local-motion', score: 0.88})];
   b.algorithm.scheduled = 7;
@@ -165,7 +237,7 @@ test('轮询只替换分析结果和调度说明，焦点离开后仍保留尚�
   assert.equal(b.renders, renders);
   assert.equal(b.el('algo-confidence'), slider);
   assert.equal(b.el('algo-confidence-value').textContent, '82%');
-  assert.equal(b.el('algo-model').value, 'local-sound');
+  assert.equal(b.el('algo-0-local-sound').checked, true);
   assert.equal(b.el('algo-enabled').checked, false);
   assert.match(b.el('algo-results').innerHTML, /88%/);
   assert.match(b.el('algo-status').innerHTML, /7 个任务/);
@@ -178,11 +250,13 @@ test('轮询只替换分析结果和调度说明，焦点离开后仍保留尚�
 test('算法保存只接受提醒动作，使用服务端返回值且不会重新挂载页面', async () => {
   const b = await browser('baby');
   const renders = b.renders;
-  b.el('algo-model').value = 'local-sound';
+  b.el('algo-0-local-motion').checked = false;
+  b.el('algo-0-local-sound').checked = true;
   b.el('algo-confidence').value = '90';
   b.el('algo-action').value = 'move';
   await b.el('algo-save').fire('click');
-  assert.deepEqual({...b.writes[0]}, {enabled: true, model: 'local-sound', confidence: 0.9, action: 'notify'});
+  assert.deepEqual(JSON.parse(JSON.stringify(b.writes[0])), {enabled: true, model: 'local-sound',
+    targets: {one: ['local-sound']}, confidence: 0.9, action: 'notify'});
   assert.equal(b.CH.store.state.settings.algorithmModel, 'local-sound');
   assert.equal(b.CH.store.state.settings.algorithmScheduled, 4);
   assert.equal(b.renders, renders);
@@ -191,7 +265,8 @@ test('算法保存只接受提醒动作，使用服务端返回值且不会重�
 
 test('算法配置可以同时保存多个本地检测模型', async () => {
   const b = await browser('baby');
-  b.el('algo-model').value = 'local-motion,local-sound';
+  b.el('algo-0-local-motion').checked = true;
+  b.el('algo-0-local-sound').checked = true;
   await b.el('algo-save').fire('click');
   assert.equal(b.writes[0].model, 'local-motion,local-sound');
   assert.equal(b.CH.store.state.settings.algorithmModel, 'local-motion,local-sound');
@@ -200,10 +275,10 @@ test('算法配置可以同时保存多个本地检测模型', async () => {
 test('配置保存失败保留草稿，退出会话后迟到的成功响应不污染当前会话', async () => {
   const b = await browser('baby');
   const button = b.el('algo-save');
-  b.el('algo-model').value = 'local-sound';
+  b.el('algo-0-local-sound').checked = true;
   b.CH.api.saveAlgorithm = async () => { throw new Error('raw error'); };
   await button.fire('click');
-  assert.equal(b.el('algo-model').value, 'local-sound');
+  assert.equal(b.el('algo-0-local-sound').checked, true);
   assert.equal(b.CH.store.state.settings.algorithmModel, 'local-motion');
   assert.doesNotMatch(b.notices.join(''), /raw error/);
   const wait = pending();
@@ -214,6 +289,68 @@ test('配置保存失败保留草稿，退出会话后迟到的成功响应不�
   wait.resolve({ok: true});
   await saving;
   assert.equal(b.CH.store.state.settings.algorithmModel, 'local-motion');
+});
+
+test('按设备选择补充能力，声明、上报和本地调度互相独立', async () => {
+  const settings = {enabled: true, confidence: 0.7, model: 'local-motion,local-sound',
+    targets: {one:['local-motion'],two:['local-sound']}, subscriptions: {one:'subscribed',two:'retrying'},
+    event_topics: {one:['motion','human']}, native_observed: {one:['motion']}, local_scheduled: {two:['local-sound']}};
+  const b = await browser('baby', {api: {
+    loadAlgorithms: async () => settings,
+    loadDevices: async () => [
+      {id:'one', name:'门口 <一>', enabled:true, capabilities:{events:true}},
+      {id:'two', name:'房间', enabled:true, capabilities:{audio:true,events:true}},
+      {id:'three', name:'走廊', enabled:true, capabilities:{audio:true}}
+    ]
+  }});
+  assert.equal(b.el('algo-0-local-motion').checked, true);
+  assert.equal(b.el('algo-0-local-sound').disabled, true);
+  assert.equal(b.el('algo-1-local-sound').checked, true);
+  assert.equal(b.el('algo-1-local-motion').checked, false);
+  assert.equal(b.el('algo-2-local-sound').checked, false);
+  assert.match(b.html, /门口 &lt;一&gt;/);
+  assert.match(b.html, /设备声明.*人形/);
+  assert.match(b.html, /原生已收到.*移动/);
+  assert.match(b.html, /重试中/);
+  assert.doesNotMatch(b.html, /原生已收到 移动侦测、人形/);
+  settings.native_observed.two = ['sound'];
+  settings.local_scheduled = {};
+  await b.poll();
+  assert.match(b.el('algo-report-1').innerHTML, /原生已收到.*声音/);
+  assert.match(b.el('algo-status').innerHTML, /0 项本地分析/);
+  await b.el('algo-save').fire('click');
+  assert.deepEqual(JSON.parse(JSON.stringify(b.writes[0].targets)), {one:['local-motion'],two:['local-sound']});
+  assert.equal(b.el('algo-0-local-sound').disabled, true);
+});
+
+test('首次开启时没有选择不能隐式启用全部设备，清空后可关闭', async () => {
+  const b = await browser('baby', {api: {loadAlgorithms: async () => ({enabled:false, model:'local-motion'})}});
+  assert.equal(b.el('algo-0-local-motion').checked, false);
+  b.el('algo-enabled').checked = true;
+  await b.el('algo-save').fire('click');
+  assert.equal(b.writes.length, 0);
+  assert.match(b.notices.join(''), /请选择/);
+  b.el('algo-enabled').checked = false;
+  await b.el('algo-save').fire('click');
+  assert.deepEqual(Object.keys(b.writes[0].targets), []);
+});
+
+test('视觉服务按已加载模型开放选项并区分本地、人形和设备镜头遮挡', async () => {
+  const b = await browser('baby', {
+    api: {loadAlgorithms: async () => ({enabled:true, targets:{one:['local-human']},
+      vision_available:{'local-human':true,'local-face':false,'local-baby-cover':false}})},
+    events: [event('human',{detector:'local-human',score:.91}),event('face_recognized',{detector:'local-face',score:.88}),
+      event('baby_face_covered',{detector:'local-baby-cover',score:.85}),event('video_tamper',{source:'xm'})]
+  });
+  assert.equal(b.el('algo-0-local-human').checked, true);
+  assert.equal(b.el('algo-0-local-human').disabled, false);
+  assert.equal(b.el('algo-0-local-face').disabled, true);
+  assert.equal(b.el('algo-0-local-baby-cover').disabled, true);
+  assert.match(b.html, /本地检测结果.*3 条/);
+  assert.match(b.html, /疑似婴儿面部遮挡/);
+  assert.doesNotMatch(b.html, /XM 设备上报|本地音量检测/);
+  await b.el('algo-save').fire('click');
+  assert.deepEqual([...b.writes[0].targets.one], ['local-human']);
 });
 
 test('调用算法接口失败时使用设置快照，两个来源都不可用时锁定编辑', async () => {
@@ -356,6 +493,20 @@ test('目录占用和单设备配额独立，初次加载保留不足 1 MB 的�
   assert.match(b.html, /录像目录总占用.*2 MB/);
 });
 
+test('事件缓存单独显示秒数和不足提示，不被显示成手动录像', async () => {
+  const b = await browser('recording',{api:{
+    loadRecordPolicies: async () => [{deviceId:'one', enabled:true, event_recording:true,
+      event_window_enabled:true, event_pre_seconds:150, event_post_seconds:150, buffering:true,
+      buffered_seconds:72, partial_window:true, event_pending:true, segment_minutes:8}]
+  }});
+  const html = b.el('record-devices').innerHTML;
+  assert.match(html, /预录 72 \/ 150 秒/);
+  assert.match(html, /延录中/);
+  assert.match(html, /上次预录不足/);
+  assert.match(html, /事件前 150 秒.*事件后 150 秒/);
+  assert.doesNotMatch(html, /手动录像中/);
+});
+
 test('统计接口失败不误报零用量', async () => {
   const b = await browser('recording', {api: {loadStorage: async () => { throw new Error(); }}});
   assert.match(b.el('record-storage').innerHTML, /暂无统计/);
@@ -370,11 +521,11 @@ test('慢速 NAS 不阻塞设备、设置和检测结果，完成时不会覆盖
   assert.equal(b.CH.store.state.storage.loading, true);
   assert.match(b.html, /已调度 3 个任务/);
   const renders = b.renders;
-  b.el('algo-model').value = 'local-sound';
+  b.el('algo-0-local-sound').checked = true;
   wait.resolve(b.storage);
   await flush();
   assert.equal(b.CH.store.state.storage.available, true);
-  assert.equal(b.el('algo-model').value, 'local-sound');
+  assert.equal(b.el('algo-0-local-sound').checked, true);
   assert.equal(b.renders, renders);
 });
 

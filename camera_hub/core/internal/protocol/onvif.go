@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 )
 
 // ONVIFAdapter 从设备服务定位 Media、PTZ 和 Events，各服务可能使用不同的路径或端口。
 type ONVIFAdapter struct {
+	*nativeMedia
 	subscriptionStatus
 	device   *model.Device
 	override string
@@ -29,33 +29,26 @@ type ONVIFAdapter struct {
 	username string
 	password string
 	http     *http.Client
-	go2rtc   *Go2RTCClient
-	talk     *RelayTalk
 
 	serviceMu sync.Mutex
 	services  *onvifServices
 	profileMu sync.Mutex
 	profile   string
 	selection onvifSelection
-
-	previewMu     sync.Mutex
-	preview       string
-	lowRegistered bool
-	limiter       *TranscodeLimiter
-	closed        bool
 }
 
 type onvifServices struct {
 	media, ptz, events string
 }
 
-func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTCClient) *ONVIFAdapter {
+func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, _ *Go2RTCClient) *ONVIFAdapter {
+	return newONVIFAdapter(cfg, nativeOptions{client: client})
+}
+
+func newONVIFAdapter(cfg model.DeviceConfig, opts nativeOptions) *ONVIFAdapter {
 	endpoint := strings.TrimSpace(cfg.ONVIFEndpoint)
 	if endpoint != "" && !strings.Contains(endpoint, "://") {
 		endpoint = "http://" + endpoint
-		if !strings.Contains(strings.TrimPrefix(endpoint, "http://"), "/") {
-			endpoint += "/onvif/device_service"
-		}
 	}
 	address, err := url.Parse(endpoint)
 	if err != nil || (address.Scheme != "http" && address.Scheme != "https") ||
@@ -64,25 +57,17 @@ func NewONVIFAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTC
 	} else if address.Path == "" || address.Path == "/" {
 		address.Path = "/onvif/device_service"
 	}
-	// 保留出站白名单和超时，禁止重定向将整个 SOAP 认证报文转发给其他主机。
-	if client != nil {
-		local := *client
-		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &local
-	}
 	a := &ONVIFAdapter{
 		device: newDevice(cfg), endpoint: address,
 		username: cfg.Username, password: cfg.Password,
 		profile: strings.TrimSpace(cfg.ONVIFProfile),
-		http:    client, go2rtc: go2rtc, talk: NewRelayTalk(go2rtc, cfg.ID),
+		http:    opts.deviceHTTP(),
 	}
 	if cfg.ONVIFVideo == "rtsp" {
 		a.override = RTSPWithCredentials(cfg.RTSPURL, "", "")
 	}
-	a.talk.separateSource = a.SourceURL
-	if cfg.TalkProtocol == model.TalkProtocolMultitrans {
-		a.talk.multitransSource = a.SourceURL
-	}
+	a.nativeMedia = newNativeMedia(cfg, opts, a.SourceURL)
+	a.nativeMedia.low = a.lowSource
 	return a
 }
 
@@ -90,9 +75,13 @@ func (a *ONVIFAdapter) Device() *model.Device { return a.device }
 
 // 摄像头可能返回通配地址或相对路径。仅接受同一台设备的服务和媒体流。
 func (a *ONVIFAdapter) deviceURL(raw string, stream bool) (*url.URL, error) {
+	return resolveONVIFURL(a.endpoint, raw, stream)
+}
+
+func resolveONVIFURL(base *url.URL, raw string, stream bool) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
-	if err != nil || raw == "" || a.endpoint == nil || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || raw == "" || base == nil || u.Fragment != "" || u.Opaque != "" {
 		return nil, errors.New("ONVIF 设备返回的地址无效")
 	}
 	if stream {
@@ -100,14 +89,15 @@ func (a *ONVIFAdapter) deviceURL(raw string, stream bool) (*url.URL, error) {
 			return nil, errors.New("ONVIF 设备未返回 RTSP 地址")
 		}
 	} else {
-		u = a.endpoint.ResolveReference(u)
+		u = base.ResolveReference(u)
 		if u.User != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-			(a.endpoint.Scheme == "https" && u.Scheme != "https") {
+			(base.Scheme == "https" && u.Scheme != "https") {
 			return nil, errors.New("ONVIF 服务地址无效")
 		}
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsUnspecified() {
-		host := a.endpoint.Hostname()
+	// 同一 IPv6 地址可能同时使用压缩和展开写法。统一沿用配置的主机，保留设备指定的端口。
+	host := base.Hostname()
+	if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsUnspecified() || ip.Equal(net.ParseIP(host))) {
 		if u.Port() != "" {
 			host = net.JoinHostPort(host, u.Port())
 		} else if strings.Contains(host, ":") {
@@ -115,7 +105,7 @@ func (a *ONVIFAdapter) deviceURL(raw string, stream bool) (*url.URL, error) {
 		}
 		u.Host = host
 	}
-	if !strings.EqualFold(u.Hostname(), a.endpoint.Hostname()) {
+	if !strings.EqualFold(u.Hostname(), base.Hostname()) {
 		return nil, errors.New("ONVIF 服务或媒体地址与设备主机不匹配")
 	}
 	return u, nil
@@ -208,16 +198,9 @@ func (a *ONVIFAdapter) sourceForProfile(ctx context.Context, media, profile stri
 	return uri.String(), nil
 }
 
-// RawStreamURL 按原设备名注册录像和本地算法的输入，不占用预览转码额度。
+// RawStreamURL 仅返回平台入口。录像和分析通过 MediaInput 打开主码流。
 func (a *ONVIFAdapter) RawStreamURL(ctx context.Context) (string, error) {
-	uri, err := a.SourceURL(ctx)
-	if err != nil {
-		return "", err
-	}
-	if err := a.go2rtc.EnsureStream(ctx, a.device.ID, uri); err != nil {
-		return "", err
-	}
-	return a.go2rtc.StreamURL(a.device.ID), nil
+	return a.StreamURL(ctx)
 }
 
 // PTZ 除控制器的定时 Stop 外还向设备发送超时，防止网络断开后持续转动。
@@ -278,51 +261,6 @@ func (a *ONVIFAdapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
 
 // Audio 预览静音由播放器控制，禁止为此改写摄像头音频编码配置。
 func (a *ONVIFAdapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
-
-// Talk 使用已注册 RTSP 源的回传通道。仅支持由 go2rtc 成功协商的机型。
-func (a *ONVIFAdapter) Talk(ctx context.Context, on bool) error {
-	err := a.talk.Talk(ctx, on)
-	if on && err != nil {
-		diagnostics.Record("onvif", "error", "标准音频回传失败: "+err.Error())
-	}
-	if on && errors.Is(err, model.ErrUnsupported) && a.talk.multitransSource == nil {
-		if ctx.Value(model.TalkModeKey{}) == model.TalkAuto && ctx.Err() == nil {
-			err = a.talk.Talk(context.WithValue(ctx, model.TalkModeKey{}, model.TalkSeparate), true)
-			if !errors.Is(err, model.ErrUnsupported) {
-				diagnostics.Record("onvif", "info", "独立 RTSP 音频回传已建立")
-				return err
-			}
-			diagnostics.Record("onvif", "error", "独立 RTSP 音频回传失败: "+err.Error())
-			return errors.New("标准和独立 RTSP 回传均未协商成功，请检查设备音频输出和回传协议")
-		}
-		return errors.New("ONVIF 音频回传协商失败，请尝试独立 RTSP 连接，或在设备设置中选择适配的对讲方式")
-	}
-	return err
-}
-
-func (a *ONVIFAdapter) WriteTalkAudio(ctx context.Context, alaw []byte) error {
-	return a.talk.WriteTalkAudio(ctx, alaw)
-}
-
-func (a *ONVIFAdapter) Close() error {
-	_ = a.talk.Talk(context.Background(), false)
-	a.previewMu.Lock()
-	defer a.previewMu.Unlock()
-	if a.closed {
-		return nil
-	}
-	a.closed = true
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var err error
-	if a.limiter.DropPreview(a.device.ID) {
-		err = a.go2rtc.DeleteStream(ctx, ".camera-hub-h264-"+a.device.ID)
-	}
-	if a.lowRegistered {
-		err = errors.Join(err, a.go2rtc.DeleteStream(ctx, onvifLowStreamName(a.device.ID)))
-	}
-	return err
-}
 
 // Discover 通过 WS-Discovery（UDP 组播）发现局域网内 ONVIF 设备，返回设备服务地址。
 // 仅使用本地组播，不访问任何云端服务。

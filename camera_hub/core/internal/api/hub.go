@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"sort"
@@ -12,6 +13,7 @@ import (
 
 	"camera-hub/internal/algorithm"
 	"camera-hub/internal/control"
+	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 	"camera-hub/internal/record"
@@ -31,6 +33,7 @@ type Hub struct {
 	runCtx     context.Context
 	cancel     context.CancelFunc
 	gbPlatform protocol.GBPlatform
+	gbPreview  media.Pool
 
 	mu       sync.RWMutex
 	devices  map[string]*model.Device
@@ -53,6 +56,7 @@ type Hub struct {
 	router      *algorithm.EventRouter
 	publisher   Publisher
 	go2rtc      *protocol.Go2RTCClient
+	deviceHTTP  *http.Client
 
 	transcode        model.TranscodeConfig
 	transcodeLimiter *protocol.TranscodeLimiter
@@ -65,6 +69,7 @@ type Hub struct {
 	// 与 SSE 长连接 /api/v1/events 分工：列表用于页面初始化，SSE 用于增量推送。
 	recentMu     sync.RWMutex
 	recentEvents []model.Event
+	history      *eventHistory
 
 	// 事件规则只控制"是否产生提醒/录像"，绝不驱动执行器。
 	rulesMu sync.RWMutex
@@ -91,6 +96,9 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 		return nil, err
 	}
 	go2rtc := &protocol.Go2RTCClient{BaseURL: cfg.Go2RTC.APIURL, HTTP: client, MemoryOnly: true}
+	if !cfg.Go2RTC.Enabled {
+		go2rtc.BaseURL = ""
+	}
 
 	// 运行期设置覆盖配置文件：录像路径、兜底配额、算法配置。
 	var rules map[string]bool
@@ -120,23 +128,26 @@ func NewHub(cfg *model.Config, publisher Publisher) (*Hub, error) {
 	}
 
 	h := &Hub{
-		config:           cfg,
-		devices:          make(map[string]*model.Device),
-		adapters:         make(map[string]protocol.Adapter),
-		configs:          make(map[string]model.DeviceConfig),
-		deviceStore:      deviceStore,
-		settingsStore:    settingsStore,
-		algorithmConfig:  cfg.Algorithms,
-		safety:           control.NewSafetyState(),
-		controlLock:      &control.ControlLock{},
-		publisher:        publisher,
-		go2rtc:           go2rtc,
-		transcode:        cfg.Transcode,
-		transcodeLimiter: protocol.NewTranscodeLimiter(cfg.Transcode.MaxConcurrent),
-		events:           make(chan model.Event, 64),
-		subscribers:      make(map[chan model.Event]struct{}),
-		recentEvents:     make([]model.Event, 0, recentEventLimit),
-		rules:            make(map[string]bool),
+		config:          cfg,
+		devices:         make(map[string]*model.Device),
+		adapters:        make(map[string]protocol.Adapter),
+		configs:         make(map[string]model.DeviceConfig),
+		deviceStore:     deviceStore,
+		settingsStore:   settingsStore,
+		algorithmConfig: cfg.Algorithms,
+		safety:          control.NewSafetyState(),
+		controlLock:     &control.ControlLock{},
+		publisher:       publisher,
+		go2rtc:          go2rtc,
+		deviceHTTP:      client,
+		transcode:       cfg.Transcode,
+		events:          make(chan model.Event, 64),
+		subscribers:     make(map[chan model.Event]struct{}),
+		recentEvents:    make([]model.Event, 0, recentEventLimit),
+		rules:           make(map[string]bool),
+	}
+	if cfg.Transcode.Enabled {
+		h.transcodeLimiter = protocol.NewTranscodeLimiter(cfg.Transcode.MaxConcurrent)
 	}
 	h.xiaomiPTZ = NewXiaomiPTZProxy(go2rtc, h.safety, cfg.Safety)
 	h.xiaomiPTZ.control = h.controlLock
@@ -195,12 +206,14 @@ func (h *Hub) Start(ctx context.Context) {
 	h.runCtx, h.cancel = context.WithCancel(ctx)
 	ctx = h.runCtx
 	h.detectorMu.Unlock()
+	h.restoreHistory(ctx)
 	go h.eventLoop(ctx)
+	go h.watchEventCoverage(ctx)
 	recordConfig := h.recorder.Config()
 	record.StartRetentionLoop(ctx, h.recorder, h.safety, recordConfig)
 	go record.NewMotionRecordSupervisor(h.recorder, h.safety, recordConfig).Run(ctx, h.recordEvents(ctx))
 	h.syncAlgorithms()
-	// 注册普通流，不主动向国标设备发起点播。
+	// 只为确有需要的适配器注册和预热，按需模式不在冷启动时取流。
 	go func() {
 		for _, dev := range h.Devices() {
 			if ctx.Err() != nil {
@@ -217,6 +230,22 @@ func (h *Hub) Start(ctx context.Context) {
 	}()
 }
 
+// 只检查本机订阅代次，不发探测请求，也不因一段时间无告警而启动分析。
+func (h *Hub) watchEventCoverage(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if h.algorithms.RefreshCoverage() {
+				h.syncAlgorithms()
+			}
+		}
+	}
+}
+
 func (h *Hub) eventLoop(ctx context.Context) {
 	// Filter repeat device notifications before fan-out, preserving distinct channels.
 	recent := make(map[model.EventKey]time.Time)
@@ -225,6 +254,9 @@ func (h *Hub) eventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case event := <-h.events:
+			if event.Timestamp.IsZero() {
+				event.Timestamp = time.Now().UTC()
+			}
 			if event.Type == model.EventBabyCry {
 				if event.Data == nil {
 					event.Data = map[string]any{}
@@ -233,7 +265,9 @@ func (h *Hub) eventLoop(ctx context.Context) {
 					event.Data["source"] = "local-model"
 				}
 			}
-			if event.Type == model.EventMotion || event.Type == model.EventSound || event.Type == model.EventHuman || event.Type == model.EventAreaIntrusion || event.Type == model.EventLineCross || event.Type == model.EventLoiter {
+			switch event.Type {
+			case model.EventMotion, model.EventSound, model.EventHuman, model.EventAreaIntrusion, model.EventLineCross,
+				model.EventLoiter, model.EventVideoTamper, model.EventFaceRecognized, model.EventBabyFaceCovered:
 				if event.Data == nil {
 					h.mu.RLock()
 					if cfg, ok := h.configs[event.DeviceID]; ok && cfg.Protocol == model.ProtocolONVIF {
@@ -344,6 +378,11 @@ func (h *Hub) Emit(event model.Event) {
 
 // rememberEvent 把事件追加到最近事件缓冲，超过上限时丢弃最早的记录。
 func (h *Hub) rememberEvent(event model.Event) {
+	if store := h.historyStore(); store != nil {
+		if err := store.append(event); err != nil {
+			recordDiagnostic("events", "error", "历史事件写入失败，保留本次实时提醒。请检查本机存储空间和权限。")
+		}
+	}
 	h.recentMu.Lock()
 	defer h.recentMu.Unlock()
 	h.recentEvents = append(h.recentEvents, event)
@@ -373,8 +412,7 @@ func (h *Hub) Devices() []*model.Device {
 	defer h.mu.RUnlock()
 	out := make([]*model.Device, 0, len(h.devices))
 	for _, device := range h.devices {
-		copyValue := *device
-		copyValue.AudioEnabled = h.audio.Enabled(device.ID)
+		copyValue := h.snapshotLocked(device)
 		out = append(out, &copyValue)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -389,12 +427,20 @@ func (h *Hub) Device(id string) (*model.Device, error) {
 	if !ok {
 		return nil, model.ErrNotFound
 	}
-	copyValue := *device
-	copyValue.AudioEnabled = h.audio.Enabled(id)
+	copyValue := h.snapshotLocked(device)
 	return &copyValue, nil
 }
 
-// RefreshStream 确保设备流已注册进 go2rtc，并刷新设备模型中的播放地址。
+func (h *Hub) snapshotLocked(d *model.Device) model.Device {
+	view := *d
+	view.AudioEnabled = h.audio.Enabled(d.ID)
+	if provider, ok := h.adapters[d.ID].(interface{ MediaStats() (int, int, bool) }); ok {
+		view.MediaInputs, view.MediaReaders, view.StreamReady = provider.MediaStats()
+	}
+	return view
+}
+
+// RefreshStream 刷新平台播放入口，按需取流的原生设备只在协商后标记为已连接。
 func (h *Hub) RefreshStream(ctx context.Context, id string) (string, error) {
 	h.editMu.RLock()
 	defer h.editMu.RUnlock()
@@ -420,7 +466,8 @@ func (h *Hub) refreshStream(ctx context.Context, id string, preview bool) (strin
 			device.StreamReady = false
 			device.StreamError = sanitizeStreamError(err)
 		} else {
-			device.StreamReady = true
+			_, native := adapter.(protocol.NativeProvider)
+			device.StreamReady = !native
 			device.StreamError = ""
 			device.StreamURL = streamURL
 		}
@@ -473,7 +520,7 @@ func (h *Hub) replaceDevice(ctx context.Context, cfg model.DeviceConfig) error {
 	if err := cfg.NormalizeTalkProtocol(); err != nil {
 		return err
 	}
-	adapter, err := protocol.NewAdapter(cfg, h.go2rtc.HTTP, h.go2rtc, h.transcode, h.transcodeLimiter)
+	adapter, err := protocol.NewAdapter(cfg, h.deviceHTTP, h.go2rtc, h.transcode, h.transcodeLimiter)
 	if err != nil {
 		return err
 	}
@@ -528,6 +575,9 @@ func (h *Hub) detach(id string) {
 	h.audio.Drop(id)
 	if closer, ok := a.(protocol.Closer); ok {
 		_ = closer.Close()
+	}
+	if _, native := a.(protocol.NativeProvider); native || h.go2rtc == nil {
+		return
 	}
 	_ = h.go2rtc.DeleteStream(context.Background(), id)
 	if hadPreview {
@@ -788,14 +838,20 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 	h.mu.RUnlock()
 	cfg.Enabled = h.algorithms.Enabled()
 	cfg = model.NormalizeAlgorithm(cfg)
+	native, local := h.algorithms.Coverage()
 	return map[string]interface{}{
-		"enabled":       cfg.Enabled,
-		"model":         cfg.Model,
-		"confidence":    cfg.Confidence,
-		"scheduled":     h.algorithms.Scheduled(),
-		"subscriptions": subscriptions,
-		"event_topics":  topics,
-		"devices":       cfg.Devices, "cry_available": algorithm.CryAvailable(),
+		"enabled":          cfg.Enabled,
+		"model":            cfg.Model,
+		"confidence":       cfg.Confidence,
+		"scheduled":        h.algorithms.Scheduled(),
+		"subscriptions":    subscriptions,
+		"event_topics":     topics,
+		"native_observed":  native,
+		"local_scheduled":  local,
+		"vision_available": algorithm.VisionAvailable(context.Background()),
+		"targets":          cfg.Targets,
+		"paused":           cfg.Paused,
+		"devices":          cfg.Devices, "cry_available": algorithm.CryAvailable(),
 		"action": cfg.Action,
 	}
 }
@@ -845,6 +901,38 @@ func (h *Hub) UpdateRecordSettings(ctx context.Context, days, maxGB int, recordi
 	return nil
 }
 
+// normalizeTargets 由每台设备的选择生成旧界面可读的摘要。调度只使用原分配，
+// 避免用设备集合和模型集合的笛卡尔积放大解码负载。
+func (h *Hub) normalizeTargets(cfg *model.AlgorithmConfig) error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var devices, models []string
+	targets := make(map[string][]string, len(cfg.Targets))
+	for id, names := range cfg.Targets {
+		d := h.devices[id]
+		if d == nil || !validDeviceID.MatchString(id) || !d.Enabled || len(names) == 0 {
+			return fmt.Errorf("%w: 请选择已启用的设备和对应的检测项", model.ErrUnsupported)
+		}
+		for _, name := range names {
+			if !model.SupportedAlgorithmModel(name) || (model.RequiresAudio(name) && !d.Capabilities.Audio) {
+				return fmt.Errorf("%w: 检测项不受支持或设备未启用音频", model.ErrUnsupported)
+			}
+			if !slices.Contains(targets[id], name) {
+				targets[id] = append(targets[id], name)
+			}
+			if !slices.Contains(models, name) {
+				models = append(models, name)
+			}
+		}
+		devices = append(devices, id)
+	}
+	slices.Sort(devices)
+	slices.Sort(models)
+	cfg.Targets = targets
+	cfg.Devices, cfg.Model = strings.Join(devices, ","), strings.Join(models, ",")
+	return nil
+}
+
 // UpdateAlgorithmSettings 更新算法配置（写操作需人工管理员会话）。
 // action 只接受 notify，其他值（云台/对讲/发声等执行器动作）一律拒绝。
 func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmConfig) error {
@@ -853,6 +941,11 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 	}
 	if cfg.Action != "" && !model.ValidAlgorithmAction(cfg.Action) {
 		return fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作")
+	}
+	if cfg.Targets != nil {
+		if err := h.normalizeTargets(&cfg); err != nil {
+			return err
+		}
 	}
 	cfg = model.NormalizeAlgorithm(cfg)
 	models := model.AlgorithmModels(cfg)
@@ -865,18 +958,42 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		}
 	}
 	cfg.Model = strings.Join(models, ",")
+	if cfg.Enabled {
+		var available map[string]bool
+		for _, name := range models {
+			if name == "local-motion" || model.RequiresAudio(name) {
+				continue
+			}
+			if cfg.Targets == nil {
+				return fmt.Errorf("%w: 视觉模型需要逐台指定分析设备", model.ErrUnsupported)
+			}
+			if available == nil {
+				available = algorithm.VisionAvailable(ctx)
+			}
+			if !available[name] {
+				return fmt.Errorf("%w: 视觉模型未就绪，请检查本地服务、模型和登记样本", model.ErrUnsupported)
+			}
+		}
+	}
 	h.settingsMu.Lock()
 	defer h.settingsMu.Unlock()
 	next := h.settingsSnapshot()
+	if cfg.Targets == nil && next.Algorithms.Targets != nil {
+		if cfg.Enabled {
+			return fmt.Errorf("%w: 已按设备设置补充分析，请刷新页面后重新保存", model.ErrUnsupported)
+		}
+		cfg = next.Algorithms
+		cfg.Enabled = false
+	}
 	if cfg.Enabled && slices.Contains(models, "local-cry") && (cfg.Devices == "" || !algorithm.CryAvailable()) {
 		return fmt.Errorf("%w: 请先启动本地哭声服务并选择设备", model.ErrUnsupported)
 	}
-	if cfg.Enabled && cfg.Devices != "" {
+	if cfg.Enabled && cfg.Targets == nil && cfg.Devices != "" {
 		seen := map[string]bool{}
 		h.mu.RLock()
 		for _, id := range strings.Split(cfg.Devices, ",") {
 			device, ok := h.configs[id]
-			if id == "" || seen[id] || !ok || !device.Enabled || (cfg.Model != "local-motion" && !device.Capabilities.Audio) {
+			if id == "" || seen[id] || !ok || !device.Enabled || (slices.ContainsFunc(models, model.RequiresAudio) && !device.Capabilities.Audio) {
 				h.mu.RUnlock()
 				return fmt.Errorf("%w: 请仅选择已启用且符合能力要求的设备", model.ErrUnsupported)
 			}
@@ -920,6 +1037,7 @@ func (h *Hub) updateEventRules(ctx context.Context, rules map[string]bool, autom
 			return err
 		}
 		h.syncAlgorithms()
+		h.recorder.RefreshBuffers()
 	}
 	return nil
 }
@@ -963,6 +1081,10 @@ func (h *Hub) Close() error {
 	h.talk.ForceStopAll()
 	h.ptz.ForceStopAll()
 	h.recorder.ForceStopAll()
+	if store := h.historyStore(); store != nil {
+		store.close()
+	}
+	h.gbPreview.Close()
 	h.mu.RLock()
 	adapters := make([]protocol.Adapter, 0, len(h.adapters))
 	for _, adapter := range h.adapters {
@@ -991,8 +1113,14 @@ func (h *Hub) recordEvents(ctx context.Context) <-chan model.Event {
 	go func() {
 		defer close(out)
 		for e := range in {
-			if e.Type.IsReminderOnly() || !h.ruleEnabled(e.Type) {
+			if !h.ruleEnabled(e.Type) {
 				continue
+			}
+			if e.Type.IsReminderOnly() {
+				plan, ok := h.recorder.Plan(e.DeviceID)
+				if !ok || !plan.AllowsEventRecording(e.Type) {
+					continue
+				}
 			}
 			select {
 			case out <- e:
@@ -1018,7 +1146,11 @@ func (h *Hub) syncAlgorithms() {
 			continue
 		}
 		d := *dev
-		inputs[id] = algorithm.Input{Device: &d, Adapter: h.adapters[id], Relay: h.go2rtc}
+		in := algorithm.Input{Device: &d, Adapter: h.adapters[id]}
+		if _, native := in.Adapter.(protocol.NativeProvider); !native && h.go2rtc != nil {
+			in.Relay = h.go2rtc
+		}
+		inputs[id] = in
 	}
 	h.mu.RUnlock()
 	h.algorithms.Sync(h.runCtx, inputs, cfg, h.events)

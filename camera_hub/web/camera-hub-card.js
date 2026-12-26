@@ -14,7 +14,7 @@
  *
  * 自包含策略：Shadow DOM 内注入全部样式（EMBED_CSS 复用设计令牌，支持 --ch-* 覆盖）。
  * 渲染逻辑复用 js/embed-core.js：页面已有 CH.embedCore 就直接用；否则按本文件自身
- * URL 推导同站点的 js/embed-core.js 并动态加载，因此只需保证两个文件按目录结构部署。
+ * URL 推导同站点的 js/embed-core.js。首次点播时从同一目录按需加载 webrtc-player.js。
  *
  * 注意：这是"脱离 HA 的独立嵌入"形态，与 HA 集成里的 www/camera-hub-card.js 互不引用、各自独立。
  * 安全边界：云台/对讲均为人工按压式、单次有上限、不做自动动作；后端 403 的功能块会被隐藏。
@@ -49,7 +49,7 @@
       };
       script.onerror = function () {
         corePromise = null;
-        reject(new Error('无法加载 ' + url));
+        reject(new Error('无法加载嵌入核心，请检查静态资源部署'));
       };
       (doc.head || doc.body).appendChild(script);
     });
@@ -102,11 +102,11 @@
           theme: self.getAttribute('theme') || 'auto',
           base: self.getAttribute('base') || ''
         });
-      }).catch(function (err) {
+      }).catch(function () {
         if (seq !== self._seq || !self.isConnected) return;
         self._mountPoint.innerHTML = '<div style="padding:16px;border:1px solid var(--ch-border,#e3dfd9);' +
           'border-radius:12px;color:var(--ch-text-muted,#6f6a63);font:13px/1.6 system-ui,sans-serif">' +
-          '嵌入核心加载失败：' + String(err && err.message ? err.message : err) + '</div>';
+          '嵌入核心加载失败，请检查静态资源和配置。</div>';
       });
     }
   }

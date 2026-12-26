@@ -1,80 +1,142 @@
+// Package diagnostics keeps two independent, bounded in-memory logs.
 package diagnostics
 
 import (
-	"regexp"
-	"strings"
+	"encoding/json"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
-// Entry is a local, bounded diagnostic event. It intentionally contains only
-// a short sanitized summary and never stores credentials, URLs, SDP, or audio.
+const (
+	maxEntries      = 300
+	defaultLimitKiB = 32
+	MaxLimitKiB     = 64
+)
+
+// Entry is populated only by Record and RecordAction. No free-form metadata.
 type Entry struct {
-	Time  string `json:"time"`
-	Area  string `json:"area"`
-	Level string `json:"level"`
-	Error string `json:"error"`
+	Time   string `json:"time"`
+	Area   string `json:"area"`
+	Level  string `json:"level"`
+	Error  string `json:"error,omitempty"`
+	Action string `json:"action,omitempty"`
 }
 
-const maxEntries = 300
+type item struct {
+	entry    Entry
+	at       time.Time
+	sequence int64
+	size     int
+}
 
-var ring = struct {
-	sync.RWMutex
-	items []Entry
-}{items: make([]Entry, 0, maxEntries)}
+// Filter includes both endpoints. Through protects a reviewed selection from
+// new arrivals even if two events have the same displayed second.
+type Filter struct {
+	Start, End time.Time
+	Through    int64
+}
 
-// 外部库的错误可能包含完整媒体地址、请求头或多行 SDP。敏感行只保留错误类别。
-var sensitive = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|\bsips?:|\b(?:bearer|basic|authorization|cookie|password|passwd|access_token|token|api[_-]?key|secret|pwd)\b["']?\s*[:= ]|\bv=0(?:\s|$)|\bm=(?:audio|video)\b`)
+func (f Filter) matches(i item) bool {
+	return (f.Through == 0 || i.sequence <= f.Through) &&
+		(f.Start.IsZero() || !i.at.Before(f.Start)) && (f.End.IsZero() || !i.at.After(f.End))
+}
 
-func summary(message string) string {
-	message = strings.TrimSpace(message)
-	if i := strings.IndexAny(message, "\r\n"); i >= 0 {
-		message = message[:i]
+// UsedBytes counts the UTF-8 JSON records in the entire category, without
+// response metadata or separators. Through is a string for lossless JS use.
+type Snapshot struct {
+	Category   string  `json:"category"`
+	Entries    []Entry `json:"entries"`
+	Through    int64   `json:"through,string"`
+	Total      int     `json:"total"`
+	UsedBytes  int     `json:"used_bytes"`
+	LimitBytes int     `json:"limit_bytes"`
+	MaxEntries int     `json:"max_entries"`
+}
+
+type Log struct {
+	mu          sync.RWMutex
+	category    string
+	items       []item
+	sequence    int64
+	used, limit int
+}
+
+func newLog(category string) *Log {
+	return &Log{category: category, limit: defaultLimitKiB * 1024}
+}
+
+var (
+	Runtime    = newLog("runtime")
+	Operations = newLog("operations")
+)
+
+func (l *Log) add(e Entry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now().UTC()
+	e.Time = now.Format(time.RFC3339)
+	data, _ := json.Marshal(e) // Entry consists only of strings.
+	l.sequence = max(l.sequence+1, now.UnixNano())
+	l.items = append(l.items, item{e, now.Truncate(time.Second), l.sequence, len(data)})
+	l.used += len(data)
+	l.trim()
+}
+
+func (l *Log) trim() {
+	for len(l.items) > maxEntries || l.used > l.limit {
+		l.used -= l.items[0].size
+		l.items[0] = item{}
+		l.items = l.items[1:]
 	}
-	if loc := sensitive.FindStringIndex(message); loc != nil {
-		message = message[:loc[0]] + "[已隐藏敏感内容]"
+}
+
+func (l *Log) SetLimitKiB(n int) bool {
+	if n < 1 || n > MaxLimitKiB {
+		return false
 	}
-	if len(message) > 240 {
-		n := 240
-		for n > 0 && !utf8.RuneStart(message[n]) {
-			n--
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limit = n * 1024
+	l.trim()
+	return true
+}
+
+func (l *Log) Read(f Filter) Snapshot {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s := Snapshot{
+		Category: l.category, Through: l.sequence, Total: len(l.items),
+		UsedBytes: l.used, LimitBytes: l.limit, MaxEntries: maxEntries,
+		Entries: make([]Entry, 0, len(l.items)),
+	}
+	if f.Through > 0 && f.Through < s.Through {
+		s.Through = f.Through
+	}
+	for _, i := range l.items {
+		if f.matches(i) {
+			s.Entries = append(s.Entries, i.entry)
 		}
-		message = message[:n] + "…"
 	}
-	return message
+	return s
 }
 
-func Record(area, level, message string) {
-	area = strings.TrimSpace(area)
-	level = strings.TrimSpace(level)
-	message = summary(message)
-	if area == "" {
-		area = "system"
+func (l *Log) Remove(f Filter) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := l.items[:0]
+	for _, i := range l.items {
+		if f.matches(i) {
+			l.used -= i.size
+			continue
+		}
+		kept = append(kept, i)
 	}
-	if level == "" {
-		level = "info"
-	}
-	if message == "" {
-		message = "未知错误"
-	}
-
-	ring.Lock()
-	ring.items = append(ring.items, Entry{Time: time.Now().Format(time.RFC3339), Area: area, Level: level, Error: message})
-	if len(ring.items) > maxEntries {
-		ring.items = ring.items[len(ring.items)-maxEntries:]
-	}
-	ring.Unlock()
+	removed := len(l.items) - len(kept)
+	clear(l.items[len(kept):])
+	l.items = kept
+	return removed
 }
 
-func Recent() []Entry {
-	ring.RLock()
-	defer ring.RUnlock()
-	return append([]Entry(nil), ring.items...)
-}
-
-func Clear() {
-	ring.Lock()
-	ring.items = ring.items[:0]
-	ring.Unlock()
-}
+// Recent and Clear retain their original runtime-only semantics.
+func Recent() []Entry { return Runtime.Read(Filter{}).Entries }
+func Clear()          { Runtime.Remove(Filter{}) }

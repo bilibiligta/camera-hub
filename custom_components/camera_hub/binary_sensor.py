@@ -18,6 +18,10 @@ _NATIVE_ALERTS = {
     "human": ("人形侦测", "mdi:account-alert"),
     "sound": ("声音侦测", "mdi:volume-high"),
     "area_intrusion": ("区域入侵", "mdi:shield-alert"),
+    "video_tamper": ("视频遮挡", "mdi:camera-off"),
+    "face_recognized": ("人脸识别", "mdi:face-recognition"),
+    "baby_face_covered": ("疑似婴儿面部遮挡", "mdi:alert-circle-outline"),
+    "baby_cry": ("疑似婴儿啼哭", "mdi:baby-face-outline"),
     "line_cross": ("越线侦测", "mdi:vector-line"),
 }
 

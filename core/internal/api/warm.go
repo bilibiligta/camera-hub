@@ -2,6 +2,7 @@ package api
 
 import (
 	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
 	"context"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ type warmJob struct {
 func (h *Hub) keepWarm(id string, preview bool) {
 	h.mu.RLock()
 	cfg := h.configs[id]
+	native, direct := h.adapters[id].(protocol.NativeProvider)
 	h.mu.RUnlock()
 	if !cfg.Enabled || cfg.Protocol == model.ProtocolGB28181 || !(cfg.PreviewMode == "always" || cfg.PreviewMode == "balanced" && preview) {
 		return
@@ -27,7 +29,7 @@ func (h *Hub) keepWarm(id string, preview bool) {
 	h.detectorMu.Lock()
 	parent := h.runCtx
 	h.detectorMu.Unlock()
-	if parent == nil || parent.Err() != nil || h.go2rtc == nil || h.go2rtc.HTTP == nil {
+	if parent == nil || parent.Err() != nil || (!direct && (h.go2rtc == nil || h.go2rtc.HTTP == nil)) {
 		return
 	}
 	h.warmMu.Lock()
@@ -48,10 +50,6 @@ func (h *Hub) keepWarm(id string, preview bool) {
 	if cfg.PreviewMode == "balanced" {
 		job.timer = time.AfterFunc(90*time.Second, cancel)
 	}
-	client := *h.go2rtc.HTTP
-	client.Timeout = 0
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	target := strings.TrimRight(h.go2rtc.BaseURL, "/") + "/api/stream.mp4?video=h264,h265&src=" + url.QueryEscape(id)
 	go func() {
 		defer close(job.done)
 		defer cancel()
@@ -62,6 +60,21 @@ func (h *Hub) keepWarm(id string, preview bool) {
 			}
 			h.warmMu.Unlock()
 		}()
+		if direct {
+			for ctx.Err() == nil {
+				_ = native.Warm(ctx, "main")
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Second):
+				}
+			}
+			return
+		}
+		client := *h.go2rtc.HTTP
+		client.Timeout = 0
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		target := strings.TrimRight(h.go2rtc.BaseURL, "/") + "/api/stream.mp4?video=h264,h265&src=" + url.QueryEscape(id)
 		for ctx.Err() == nil {
 			req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
 			if err != nil {

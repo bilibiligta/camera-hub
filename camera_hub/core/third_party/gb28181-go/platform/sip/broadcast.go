@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -29,11 +30,13 @@ import (
 // plus the dialog state captured when the device INVITEs back.
 type broadcastSession struct {
 	sourceID   string
+	ssrc       string
 	audio      <-chan []byte
 	inviteReq  sip.Request
 	inviteResp sip.Response
 	cancel     context.CancelFunc
 	ready      chan struct{}
+	done       chan struct{}
 	// secured marks a GB35114-armed sender (level B/C negotiated on this
 	// dialog).
 	secured bool
@@ -45,7 +48,11 @@ type BroadcastHandle struct {
 	deviceID string
 	notify   <-chan sip.Response
 	ready    <-chan struct{}
+	done     <-chan struct{}
 }
+
+// Done closes when either endpoint tears down this specific dialog.
+func (h *BroadcastHandle) Done() <-chan struct{} { return h.done }
 
 // Ready closes when the device's INVITE session is up — audio pushed
 // into the source channel flows from that point.
@@ -76,6 +83,8 @@ func (h *BroadcastHandle) WaitNotify(ctx context.Context) int {
 		case <-grace:
 			return 0
 		case <-ctx.Done():
+			return 0
+		case <-h.done:
 			return 0
 		}
 	}
@@ -112,8 +121,10 @@ func (s *Server) StartBroadcast(deviceID, sourceID string, audio <-chan []byte) 
 	}
 	bs := &broadcastSession{
 		sourceID: sourceID,
+		ssrc:     manscdp.SSRC(false, s.cfg.ServerID, 7000+sn%1000),
 		audio:    audio,
 		ready:    make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	s.broadcasts[deviceID] = bs
 	s.mu.Unlock()
@@ -122,24 +133,53 @@ func (s *Server) StartBroadcast(deviceID, sourceID string, audio <-chan []byte) 
 		_ = s.StopBroadcast(deviceID)
 		return nil, fmt.Errorf("gb28181: send Broadcast notify: %w", err)
 	}
-	return &BroadcastHandle{s: s, deviceID: deviceID, notify: tx.Responses(), ready: bs.ready}, nil
+	return &BroadcastHandle{s: s, deviceID: deviceID, notify: tx.Responses(), ready: bs.ready, done: bs.done}, nil
+}
+
+// Caller holds s.mu. A remote BYE requires only a response, never another BYE.
+func (s *Server) detachBroadcast(deviceID string) *broadcastSession {
+	bs := s.broadcasts[deviceID]
+	if bs != nil {
+		delete(s.broadcasts, deviceID)
+		if bs.cancel != nil {
+			bs.cancel()
+		}
+		close(bs.done)
+	}
+	return bs
+}
+
+func (s *Server) stopBroadcastOnBye(req sip.Request) bool {
+	callID, ok := req.CallID()
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for deviceID, bs := range s.broadcasts {
+		if bs.inviteReq == nil {
+			continue
+		}
+		if id, ok := bs.inviteReq.CallID(); ok && *id == *callID {
+			s.detachBroadcast(deviceID)
+			return true
+		}
+	}
+	return false
 }
 
 // StopBroadcast tears the broadcast down: stops the audio sender and
 // sends the in-dialog BYE (§9.12.1 信令17-20 simplified).
 func (s *Server) StopBroadcast(deviceID string) error {
 	s.mu.Lock()
-	bs := s.broadcasts[deviceID]
-	delete(s.broadcasts, deviceID)
+	bs := s.detachBroadcast(deviceID)
 	s.mu.Unlock()
 	if bs == nil {
-		return fmt.Errorf("gb28181: no broadcast armed for %q", deviceID)
-	}
-	if bs.cancel != nil {
-		bs.cancel()
+		// A simultaneous device BYE may have already detached this session.
+		return nil
 	}
 	if bs.inviteReq != nil {
-		return s.sendByeForTalk(bs.inviteReq, bs.inviteResp)
+		return s.sendVoiceBye(bs.inviteReq, bs.inviteResp, true)
 	}
 	return nil
 }
@@ -187,10 +227,11 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	}
 	serverHost := s.localIPFor(req.Source())
 	srcPort := conn.LocalAddr().(*net.UDPAddr).Port
-	ssrc := randUint32()
+	// Use the same GB live SSRC in the answer and every outgoing RTP packet.
+	ssrcNum, _ := strconv.ParseUint(bs.ssrc, 10, 32)
 	sdp := fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 %s\r\ns=Play\r\nc=IN IP4 %s\r\nt=0 0\r\n"+
-		"m=audio %d RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\ny=%d\r\n",
-		serverHost, serverHost, srcPort, ssrc)
+		"m=audio %d RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\ny=%s\r\n",
+		serverHost, serverHost, srcPort, bs.ssrc)
 	// GB35114 B/C on platform-sent broadcast audio: the answer carries the
 	// a=security attribute (with the sealed VEK at C) and the sender arms
 	// the cryptor/signer. A C-level failure fails closed (488) rather than
@@ -213,6 +254,20 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 		}
 	}
 	resp := sip.NewResponseFromRequest("", req, sip.StatusCode(200), "OK", sdp)
+	if to, ok := resp.To(); ok {
+		if to.Params == nil {
+			to.Params = sip.NewParams()
+		}
+		if !to.Params.Has("tag") {
+			to.Params.Add("tag", sip.String{Str: fmt.Sprintf("%08x", randUint32())})
+		}
+	}
+	_, portNum, _ := parseSIPListen(s.cfg.SIPListen)
+	localPort := sip.Port(portNum)
+	resp.AppendHeader(&sip.ContactHeader{Address: &sip.SipUri{
+		FUser: sip.String{Str: s.cfg.ServerID}, FHost: serverHost, FPort: &localPort,
+		FUriParams: s.deviceTransportParams(deviceID),
+	}})
 	ct := sip.ContentType("application/sdp")
 	resp.AppendHeader(&ct)
 	if _, err := srv.Respond(resp); err != nil {
@@ -243,7 +298,7 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	bs.cancel = cancel
 	bs.secured = secured
 	s.mu.Unlock()
-	go runBroadcastSender(ctx, conn, dst, bs.audio, bcCryptor, bcSigner)
+	go runBroadcastSender(ctx, conn, dst, uint32(ssrcNum), bs.audio, bcCryptor, bcSigner)
 	close(bs.ready)
 	slog.Info("gb28181: broadcast session up")
 	return true
@@ -254,8 +309,7 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 // advances by the payload length). GB35114 sessions sign the plaintext
 // frame (level B) into an RFC 8285 extension and encrypt the payload
 // (level C). Twin of the device package's runTalkbackSender (gb28181-go#94).
-func runBroadcastSender(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr, frames <-chan []byte, cryptor platform.RTPCryptor, signer func(au []byte, ssrc, timestamp uint32) ([]byte, error)) {
-	ssrc := randUint32()
+func runBroadcastSender(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr, ssrc uint32, frames <-chan []byte, cryptor platform.RTPCryptor, signer func(au []byte, ssrc, timestamp uint32) ([]byte, error)) {
 	seq := uint16(randUint32())
 	ts := randUint32()
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -271,6 +325,10 @@ func runBroadcastSender(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr
 			_ = conn.Close()
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return
+			}
 			select {
 			case frame := <-frames:
 				if len(frame) == 0 || len(frame) > 2048 {

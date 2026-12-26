@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +71,7 @@ type playState struct {
 	deviceID   string
 	streamName string
 	feed       *broadcaster
+	receiver   *platform.Receiver
 	ready      bool
 	registered bool
 	started    time.Time
@@ -89,7 +91,7 @@ type Service struct {
 	talkMu       sync.Mutex
 	pendingVoice map[string]voiceInvite
 	talks        map[string]string
-	broadcasts   map[string]chan []byte
+	broadcasts   map[string]*voiceBroadcast
 	registrar    StreamRegistrar
 	sink         EventSink
 
@@ -101,7 +103,7 @@ type Service struct {
 
 	lifecycle    sync.Mutex
 	active       sync.WaitGroup
-	channelLocks sync.Map
+	channelLocks platform.ChannelLocks
 	playMu       sync.Mutex
 	plays        map[string]*playState
 	alarm        chan gbsip.Event
@@ -129,7 +131,7 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 		plays:        make(map[string]*playState),
 		talks:        make(map[string]string),
 		pendingVoice: make(map[string]voiceInvite),
-		broadcasts:   make(map[string]chan []byte),
+		broadcasts:   make(map[string]*voiceBroadcast),
 		alarm:        make(chan gbsip.Event, 32),
 	}
 	s.source = newMediaSource(cfg.StreamSourceListen)
@@ -246,22 +248,22 @@ func (s *Service) stopLocked() error {
 	s.active.Wait()
 	s.bus.Unsubscribe(gbsip.TopicGB28181Alarm, s.alarm)
 	s.stopDeviceTalks("")
+	s.playMu.Lock()
+	plays := s.plays
+	s.plays = make(map[string]*playState)
+	s.playMu.Unlock()
+	var registered []string
+	for _, state := range plays {
+		s.source.remove(state.streamName)
+		if state.registered {
+			registered = append(registered, state.streamName)
+		}
+	}
 	s.server.ByeAllSessions()
 	_ = s.server.Stop()
 	s.sessions.StopAll()
-	s.playMu.Lock()
-	names := make(map[string]bool, len(s.plays))
-	for _, state := range s.plays {
-		names[state.streamName] = state.registered
-	}
-	s.plays = make(map[string]*playState)
-	s.playMu.Unlock()
-	for name, registered := range names {
-		s.source.remove(name)
-		if registered {
-			s.deleteStream(name)
-		}
-	}
+	s.deleteStreams(registered...)
+
 	for _, dev := range s.devices.AllDevices() {
 		s.devices.Unregister(dev.ID)
 		_ = s.store.DeleteGB28181Device(context.Background(), dev.ID)
@@ -397,122 +399,160 @@ func (s *Service) onlineChannel(channelID string) (string, error) {
 	return ch.DeviceID, nil
 }
 
-func (s *Service) channelLock(channelID string) *sync.Mutex {
-	lock, _ := s.channelLocks.LoadOrStore(channelID, &sync.Mutex{})
-	return lock.(*sync.Mutex)
+// Tie only setup to the service lifetime. Stop cancels setup before waiting
+// for active operations, even if the caller supplied no deadline.
+func (s *Service) setupContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	s.mu.RLock()
+	life := s.ctx
+	s.mu.RUnlock()
+	if life == nil || life.Err() != nil {
+		cancel()
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(life, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // Play 只建立媒体会话。同一通道串行，其他设备、快照和告警不等待 INVITE。
 func (s *Service) Play(ctx context.Context, channelID string) (string, error) {
-	return s.openMedia(ctx, channelID, true)
+	state, err := s.openMedia(ctx, channelID, true)
+	if err != nil {
+		return "", err
+	}
+	return s.registrarURL(state.streamName), nil
 }
 
-// 调用方持有通道锁。录像直接读取本机 TS，同一 SIP 会话可按需追加浏览器中继。
-func (s *Service) mediaURL(ctx context.Context, state *playState, relay bool) (string, error) {
-	state.feed.requested()
-	if !relay {
-		return s.source.url(state.streamName), nil
-	}
-	if s.registrar != nil && !state.registered {
+// 调用方持有通道锁。同一 SIP 会话可按需追加兼容中继。
+func (s *Service) prepareMedia(ctx context.Context, state *playState, relay bool) error {
+	if relay && s.registrar != nil && !state.registered {
 		if err := s.registrar.EnsureStream(ctx, state.streamName, s.source.url(state.streamName)); err != nil {
-			return "", errors.New("注册 go2rtc 流失败，请检查媒体服务状态")
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("注册 go2rtc 流失败，请检查媒体服务状态")
 		}
 		s.playMu.Lock()
 		state.registered = true
 		s.playMu.Unlock()
 	}
-	return s.registrarURL(state.streamName), nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state.feed.requested()
+	return nil
 }
 
-func (s *Service) openMedia(ctx context.Context, channelID string, relay bool) (string, error) {
+// Return the exact generation selected under the channel lock. A delayed
+// reader must never attach to a replacement just because it has the same ID.
+func (s *Service) openMedia(ctx context.Context, channelID string, relay bool) (*playState, error) {
 	if !s.beginOperation() {
-		return "", fmt.Errorf("GB28181 服务未运行")
+		return nil, fmt.Errorf("GB28181 服务未运行")
 	}
 	defer s.active.Done()
+	ctx, end := s.setupContext(ctx)
+	defer end()
 	if _, err := s.onlineChannel(channelID); err != nil {
-		return "", err
+		return nil, err
 	}
-	lock := s.channelLock(channelID)
-	lock.Lock()
-	defer lock.Unlock()
+	if err := s.channelLocks.Lock(ctx, channelID); err != nil {
+		return nil, err
+	}
+	defer s.channelLocks.Unlock(channelID)
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 	if !s.snapshotRunning() {
-		return "", model.ErrDisabled
+		return nil, model.ErrDisabled
 	}
 	deviceID, err := s.onlineChannel(channelID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	s.playMu.Lock()
 	state := s.plays[channelID]
 	s.playMu.Unlock()
-	if state != nil && state.deviceID == deviceID && s.sessions.GetReceiver(channelID) != nil {
-		return s.mediaURL(ctx, state, relay)
-	}
 	if state != nil {
 		if state.deviceID == deviceID && s.live(channelID, state) {
-			return s.mediaURL(ctx, state, relay)
+			if err := s.prepareMedia(ctx, state, relay); err != nil {
+				return nil, err
+			}
+			return state, nil
 		}
 		s.release(channelID, state)
 	}
-	// 上游看门狗在重试前有等待期，旧播放任务可能已在此期间被卸载。
+
 	// 未绑定回调的接收器不能直接复用，否则新观众收不到帧。
 	if s.sessions.GetReceiver(channelID) != nil {
 		_ = s.sessions.Bye(channelID)
 	}
 	name := "gb28181-" + channelID
-	state = &playState{deviceID: deviceID, streamName: name, feed: s.source.ensure(name), started: time.Now()}
+	state = &playState{deviceID: deviceID, streamName: name, feed: s.source.ensure(name)}
 	// 在 INVITE 前绑定回调，保留 ACK 后立即到达的第一个 IDR 和音频。
 	s.playMu.Lock()
 	s.plays[channelID] = state
 	s.playMu.Unlock()
-	if err := s.server.InviteChannel(deviceID, channelID); err != nil {
+	if err := s.server.InviteChannelContext(ctx, deviceID, channelID); err != nil {
 		s.release(channelID, state)
-		if errors.Is(err, platform.ErrNoAvailablePorts) {
-			return "", errors.New("国标 RTP 端口池已用尽")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return "", errors.New("国标点流失败，请检查设备响应和媒体传输方式")
+		if errors.Is(err, platform.ErrNoAvailablePorts) {
+			return nil, errors.New("国标 RTP 端口池已用尽")
+		}
+		return nil, errors.New("国标点流失败，请检查设备响应和媒体传输方式")
 	}
 	if err := ctx.Err(); err != nil {
 		s.release(channelID, state)
-		return "", err
+		return nil, err
 	}
-	if !s.snapshotRunning() || s.sessions.GetReceiver(channelID) == nil {
+	receiver := s.sessions.GetReceiver(channelID)
+	if !s.snapshotRunning() || receiver == nil {
 		s.release(channelID, state)
-		return "", fmt.Errorf("国标媒体会话已结束")
+		return nil, fmt.Errorf("国标媒体会话已结束")
 	}
-	url, err := s.mediaURL(ctx, state, relay)
-	if err != nil {
+	if err := s.prepareMedia(ctx, state, relay); err != nil {
 		s.release(channelID, state)
-		return "", err
+		return nil, err
 	}
 	s.playMu.Lock()
+	state.receiver = receiver
+	state.started = time.Now()
 	state.ready = true
 	s.playMu.Unlock()
-	return url, nil
+	if !s.live(channelID, state) {
+		s.release(channelID, state)
+		return nil, fmt.Errorf("国标媒体会话已结束")
+	}
+	return state, nil
 }
 
 // SourceURL 返回本机 MPEG-TS，单独录像时不启动浏览器媒体中继。
 func (s *Service) SourceURL(ctx context.Context, channelID string) (string, error) {
-	return s.openMedia(ctx, channelID, false)
+	state, err := s.openMedia(ctx, channelID, false)
+	if err != nil {
+		return "", err
+	}
+	return s.source.url(state.streamName), nil
 }
 
 func (s *Service) streamURL(channelID string) string {
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
 	state := s.plays[channelID]
-	if state == nil || !state.ready || !state.registered || s.sessions.GetReceiver(channelID) == nil {
+	if state == nil || !state.ready || (s.registrar != nil && !state.registered) || !s.live(channelID, state) {
 		return ""
 	}
 	return s.registrarURL(state.streamName)
 }
 
-// registrarURL 返回 go2rtc WebRTC 播放地址。
+// registrarURL 返回平台信令入口。外部注册器仅供显式集成兼容。
 func (s *Service) registrarURL(streamName string) string {
 	if s.registrar == nil {
-		return ""
+		return "/api/v1/gb28181/channels/" + strings.TrimPrefix(streamName, "gb28181-") + "/webrtc"
 	}
 	return s.registrar.StreamURL(streamName)
 }
@@ -560,7 +600,36 @@ func (s *Service) live(channelID string, state *playState) bool {
 		return false
 	}
 	rcv := s.sessions.GetReceiver(channelID)
-	return rcv != nil && (rcv.HasReceivedRTP() || time.Since(state.started) < 15*time.Second)
+	if rcv == nil || rcv != state.receiver {
+		return false
+	}
+	select {
+	case <-rcv.Done():
+		return false
+	default:
+	}
+	if !rcv.HasReceivedRTP() {
+		return time.Since(state.started) < nativeVideoTimeout
+	}
+	if rcv.SinceLastPacket() >= nativeVideoTimeout || rcv.Stalled(nativeVideoTimeout) {
+		return false
+	}
+	if rcv.AudioOnly() {
+		return true
+	}
+	// Audio may continue after the video track stalls.
+	state.feed.mu.Lock()
+	lastVideo := state.feed.lastVideo
+	state.feed.mu.Unlock()
+	if !lastVideo.IsZero() && time.Since(lastVideo) >= nativeVideoTimeout {
+		return false
+	}
+	// Match the platform watchdog for streams which never refresh an IDR.
+	age, ok := rcv.SinceLastIDR()
+	if !ok {
+		return time.Since(state.started) < nativeVideoTimeout
+	}
+	return age < 10*time.Minute
 }
 
 // cleanupLoop 回收设备 BYE、离线、未送流及所有下游都已离开的会话。
@@ -594,21 +663,26 @@ func (s *Service) reapAt(now time.Time) {
 		}
 	}
 	s.playMu.Unlock()
+	var registered, held []string
 	for id, p := range entries {
-		lock := s.channelLock(id)
-		if !lock.TryLock() {
+		if !s.channelLocks.TryLock(id) {
 			continue
 		}
-		if !s.live(id, p) || p.feed.retireIfIdle(now) {
-			s.release(id, p)
+		if (!s.live(id, p) || p.feed.retireIfIdle(now)) && s.detach(id, p) {
+			// Keep the channel reserved until its old registration is gone.
+			registered = append(registered, p.streamName)
+			held = append(held, id)
+			continue
 		}
-		lock.Unlock()
+		s.channelLocks.Unlock(id)
 	}
-	// 库自身的延迟重试可能在最后一名读者退出并回收后才建立接收器。
-	// 此时已没有对应的应用播放任务，必须单独终止，避免后台持续拉流。
+	s.deleteStreams(registered...)
+	for _, id := range held {
+		s.channelLocks.Unlock(id)
+	}
+	// 清理未绑定到应用播放任务的接收器，避免后台持续拉流。
 	for _, id := range s.sessions.ChannelIDs() {
-		lock := s.channelLock(id)
-		if !lock.TryLock() {
+		if !s.channelLocks.TryLock(id) {
 			continue
 		}
 		s.playMu.Lock()
@@ -617,10 +691,15 @@ func (s *Service) reapAt(now time.Time) {
 		if !owned {
 			_ = s.sessions.Bye(id)
 		}
-		lock.Unlock()
+		s.channelLocks.Unlock(id)
 	}
 	s.talkMu.Lock()
 	for id := range s.talks {
+		if s.broadcasts[id].ended() {
+			delete(s.broadcasts, id)
+			delete(s.talks, id)
+			continue
+		}
 		if _, err := s.onlineChannel(id); err != nil || (s.broadcasts[id] == nil && !s.server.TalkStatusFor(id).Active) {
 			_ = s.endVoice(id)
 		}
@@ -630,27 +709,42 @@ func (s *Service) reapAt(now time.Time) {
 
 // release 在通道锁内调用，保证旧会话不会删掉后继会话的 go2rtc 注册。
 func (s *Service) release(channelID string, state *playState) {
-	s.playMu.Lock()
-	if s.plays[channelID] != state {
-		s.playMu.Unlock()
-		return
-	}
-	delete(s.plays, channelID)
-	s.playMu.Unlock()
-	_ = s.server.ByeChannel(state.deviceID, channelID)
-	s.source.remove(state.streamName)
-	if state.registered {
-		s.deleteStream(state.streamName)
+	if s.detach(channelID, state) {
+		s.deleteStreams(state.streamName)
 	}
 }
 
-func (s *Service) deleteStream(name string) {
-	if s.registrar == nil {
+// detach closes local readers first and reports whether this generation
+// also owns a compatibility registration. The caller holds the channel lock.
+func (s *Service) detach(channelID string, state *playState) bool {
+	s.playMu.Lock()
+	if s.plays[channelID] != state {
+		s.playMu.Unlock()
+		return false
+	}
+	delete(s.plays, channelID)
+	s.playMu.Unlock()
+	s.source.remove(state.streamName)
+	_ = s.server.ByeChannel(state.deviceID, channelID)
+	return state.registered
+}
+
+// Share one cleanup budget across compatibility registrations. Preserve
+// sequential calls and reserve time for later names if a registrar stalls.
+func (s *Service) deleteStreams(names ...string) {
+	if s.registrar == nil || len(names) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = s.registrar.DeleteStream(ctx, name)
+	deadline := time.Now().Add(3 * time.Second)
+	for i, name := range names {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), remaining/time.Duration(len(names)-i))
+		_ = s.registrar.DeleteStream(ctx, name)
+		cancel()
+	}
 }
 
 // snapshotRunning 读取运行标记。

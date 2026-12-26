@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 )
 
@@ -82,6 +84,9 @@ func (t *broadcastTaskStore) load() (broadcastTaskIndex, error) {
 	var index broadcastTaskIndex
 	if err := json.Unmarshal(data, &index); err != nil {
 		return broadcastTaskIndex{}, fmt.Errorf("解析广播任务失败: %w", err)
+	}
+	for i := range index.Items {
+		index.Items[i].Error = sanitizeBroadcastTaskError(index.Items[i].Error)
 	}
 	return index, nil
 }
@@ -236,21 +241,27 @@ func allowedBroadcastTransition(from, to string) bool {
 	return false
 }
 
-// sanitizeBroadcastTaskError 去掉可能夹带凭据的错误文本，只保留长度受限的单行摘要。
+// 仅允许执行器生成的中文原因、计数和本地工具名。兼容旧索引，禁止回显底层报错。
+var broadcastReasonPattern = regexp.MustCompile(`^(?:[\p{Han}0-9 ，：；（）×]|ffmpeg|espeak-ng)*$`)
+
 func sanitizeBroadcastTaskError(text string) string {
-	text = strings.ReplaceAll(text, "\n", " ")
-	text = strings.ReplaceAll(text, "\r", " ")
 	text = strings.TrimSpace(text)
-	if len([]rune(text)) > 200 {
-		text = string([]rune(text)[:200])
+	if !broadcastReasonPattern.MatchString(text) {
+		return "播送失败（详细原因已省略）"
 	}
-	lower := strings.ToLower(text)
-	for _, marker := range []string{"password", "token", "secret", "rtsp://", "http://", "https://", "@"} {
-		if strings.Contains(lower, marker) {
-			return "播送失败（详细原因已省略）"
-		}
+	if r := []rune(text); len(r) > 200 {
+		return string(r[:200])
 	}
 	return text
+}
+
+// 索引和文件读写错误可能携带存储路径，只对外报告操作失败。
+func writeBroadcastError(w http.ResponseWriter, err error) {
+	status := statusForError(err)
+	if status == http.StatusInternalServerError {
+		err = errors.New("广播数据读写失败，请检查存储空间和权限")
+	}
+	writeError(w, status, err)
 }
 
 func (t *broadcastTaskStore) remove(id string) error {
@@ -276,18 +287,19 @@ func (t *broadcastTaskStore) remove(id string) error {
 // --- HTTP 处理器 ---
 
 func (s *Server) handleBroadcastTasks(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	switch r.Method {
 	case http.MethodGet:
 		limit := broadcastTaskMaxCount
 		items, err := s.broadcastTasks.list(limit)
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"items": items})
 	case http.MethodPost:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		s.createBroadcastTask(w, r)
@@ -338,6 +350,10 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 		mediaIDs = append(mediaIDs, id)
 	}
 	text := strings.TrimSpace(body.Text)
+	if strings.ContainsRune(text, 0) {
+		writeError(w, http.StatusBadRequest, errors.New("文字广播不能包含空字符"))
+		return
+	}
 	if len([]rune(text)) > broadcastTaskMaxTextLen {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("文字广播不能超过 %d 字", broadcastTaskMaxTextLen))
 		return
@@ -398,17 +414,19 @@ func (s *Server) createBroadcastTask(w http.ResponseWriter, r *http.Request) {
 		Voice:       voice,
 	})
 	if err != nil {
-		handleError(w, err)
+		writeBroadcastError(w, err)
 		return
 	}
 	select {
 	case s.broadcastTasks.wake <- struct{}{}:
 	default:
 	}
+	diagnostics.RecordAction(diagnostics.ActionBroadcastSchedule)
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"item": task})
 }
 
 func (s *Server) handleBroadcastTaskItem(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/broadcast/tasks/")
 	id = strings.Trim(id, "/")
 	if !validBroadcastMediaID(id) {
@@ -418,7 +436,7 @@ func (s *Server) handleBroadcastTaskItem(w http.ResponseWriter, r *http.Request)
 	switch r.Method {
 	case http.MethodPatch:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		var body struct {
@@ -434,17 +452,18 @@ func (s *Server) handleBroadcastTaskItem(w http.ResponseWriter, r *http.Request)
 		}
 		updated, err := s.broadcastTasks.update(id, broadcastTask{Status: "canceled", OkDevices: -1, FailedDevices: -1})
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
+		diagnostics.RecordAction(diagnostics.ActionBroadcastCancel)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"item": updated})
 	case http.MethodDelete:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		if err := s.broadcastTasks.remove(id); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

@@ -74,6 +74,15 @@ cry_data["events_available"] = False
 assert not cry.available
 alert = scope["CameraHubDeviceAlertBinarySensor"](SimpleNamespace(data={"devices":[{"id":"front"}], "events_available":True, "events":[{"device_id":"front","type":"motion","timestamp":"2026-01-04"}]}), "entry", "front", "motion")
 assert alert.available and alert.is_on and alert.extra_state_attributes["alert_type"] == "motion"
+for kind in ("video_tamper", "face_recognized", "baby_face_covered", "baby_cry"):
+    state = {"devices":[{"id":"front"}], "events_available":True,
+             "events":[{"device_id":"front","type":kind,"timestamp":"2026-01-04",
+                        "data":{"source":"local-model","private":"not for export"}}]}
+    entity = scope["CameraHubDeviceAlertBinarySensor"](SimpleNamespace(data=state), "entry", "front", kind)
+    assert entity.is_on and entity.extra_state_attributes["alert_type"] == kind
+    assert "private" not in str(entity.extra_state_attributes)
+    state["events"][0]["device_id"] = "other"
+    assert not entity.is_on
 print("Sensor isolation and availability checks passed")
 
 

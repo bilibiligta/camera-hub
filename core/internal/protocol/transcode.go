@@ -65,20 +65,11 @@ func (l *TranscodeLimiter) Used() int {
 // Preview 只在有播放请求时申请转码额度。转码始终读取注册过的内部流名，
 // 录像、检测、云台和对讲使用原始通道。容量不足时先回收无人观看的通道。
 func (l *TranscodeLimiter) Preview(ctx context.Context, client *Go2RTCClient, id string, bitrate ...string) (string, error) {
-	return l.preview(ctx, client, id, false, bitrate...)
-}
-
-// 只允许由合法设备 ID 派生的内部源。低清和主流共享同一设备的转码额度。
-func (l *TranscodeLimiter) preview(ctx context.Context, client *Go2RTCClient, id string, onvifLow bool, bitrate ...string) (string, error) {
 	if !streamIDPattern.MatchString(id) {
 		return "", errors.New("无法识别预览通道")
 	}
-	source := id
-	if onvifLow {
-		source = onvifLowStreamName(id)
-	}
 	if l == nil {
-		return source, nil
+		return id, nil
 	}
 	if client == nil || client.HTTP == nil {
 		return "", errors.New("未配置预览媒体服务")
@@ -109,10 +100,10 @@ func (l *TranscodeLimiter) preview(ctx context.Context, client *Go2RTCClient, id
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			return source, nil
+			return id, nil
 		}
 	}
-	spec := "ffmpeg:" + source + "#video=h264#audio=opus"
+	spec := "ffmpeg:" + id + "#video=h264#audio=opus"
 	if os.Getenv("CAMERA_HUB_PREVIEW_VAAPI") == "1" {
 		spec += "#hardware=vaapi"
 	}

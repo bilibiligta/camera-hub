@@ -129,26 +129,46 @@ GO2RTC_BIN="/opt/camera-hub/bin/go2rtc-${SUFFIX}"
 
 [ -x "${CORE_BIN}" ] || bashio::exit.nok "Missing binary: ${CORE_BIN}"
 
-# 中继不需要国标、MQTT 或 Supervisor 的凭据。等本机 API 就绪再登记流。
+# 中继仅用于小米。关闭、缺少或端口冲突时不要向其他进程提供小米凭据，原生设备继续启动。
+export CAMERA_HUB_GO2RTC_ENABLED=false
 if bashio::config.true 'go2rtc_enabled'; then
-  [ -x "${GO2RTC_BIN}" ] || bashio::exit.nok "Missing go2rtc"
-  if wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
-    bashio::exit.nok "Port 1984 already has a media service"
-  fi
-  bashio::log.info "Starting local go2rtc (${SUFFIX})"
-  "${RUNAS[@]}" env -i PATH="$PATH" HOME="${CONF_DIR}" TZ="${TZ:-UTC}" \
-    "${GO2RTC_BIN}" -c "${CONF_DIR}/go2rtc.yaml" -c /opt/camera-hub/relay-local.yaml &
-  relay_pid=$!
-  ready=false
-  for attempt in {1..30}; do
-    kill -0 "$relay_pid" 2>/dev/null || break
-    if wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
-      ready=true
-      break
+  if [ ! -x "${GO2RTC_BIN}" ]; then
+    bashio::log.warning "Xiaomi relay is unavailable. Native media remains enabled."
+  elif wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams; then
+    bashio::log.warning "Xiaomi relay port in use. Keeping the integration disabled."
+  else
+    "${RUNAS[@]}" env -i PATH="$PATH" HOME="${CONF_DIR}" TZ="${TZ:-UTC}" \
+      "${GO2RTC_BIN}" -c "${CONF_DIR}/go2rtc.yaml" -c /opt/camera-hub/relay-local.yaml &
+    relay_pid=$!
+    for attempt in {1..30}; do
+      kill -0 "$relay_pid" 2>/dev/null || break
+      if wget -q -T 1 -O /dev/null http://127.0.0.1:1984/api/streams && kill -0 "$relay_pid" 2>/dev/null; then
+        export CAMERA_HUB_GO2RTC_ENABLED=true
+        break
+      fi
+      sleep 0.3
+    done
+    if [ "$CAMERA_HUB_GO2RTC_ENABLED" != true ]; then
+      bashio::log.warning "Xiaomi relay did not start. Native media remains enabled."
     fi
-    sleep 0.3
-  done
-  [ "$ready" = true ] || bashio::exit.nok "Local go2rtc did not become ready. Check port 1984 and local API configuration."
+  fi
+fi
+
+# 仅用户选择后启动。隔离环境变量，模型目录只读，不下载模型或外发样本。
+unset CAMERA_HUB_VISION_SOCKET CAMERA_HUB_CRY_SOCKET
+if [ "$(bashio::config 'local_ai' 'false')" = true ]; then
+  ai_dir="$(mktemp -d /run/camera-hub-ai.XXXXXX)"
+  chown abc:abc "$ai_dir"
+  models=/share/camera-hub/models
+  worker=/opt/camera-hub/vision/worker.py
+  export CAMERA_HUB_VISION_SOCKET="$ai_dir/vision.sock"
+  "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
+    CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker" &
+  if [ -f "$models/baby_cry.onnx" ]; then
+    export CAMERA_HUB_CRY_SOCKET="$ai_dir/cry.sock"
+    "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
+      CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" python3 -B "$worker" cry &
+  fi
 fi
 
 bashio::log.info "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"

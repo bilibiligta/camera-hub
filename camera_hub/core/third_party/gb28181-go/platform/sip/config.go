@@ -101,6 +101,10 @@ type Config struct {
 	// TCPFraming selects the TCP-passive framing: "rfc4571", "0x24", or "auto".
 	TCPFraming string `yaml:"tcp_framing"` // default "auto"
 
+	// ManagedLiveSessions leaves retries and expiry to the embedding host.
+	// Its reader lifetime must not be extended by a catalog or a delayed INVITE.
+	ManagedLiveSessions bool `yaml:"-"`
+
 	// MediaTransport selects the RTP media transport for INVITE sessions:
 	// "tcp-passive" (default), "udp", or "tcp-active".
 	MediaTransport string `yaml:"media_transport"`

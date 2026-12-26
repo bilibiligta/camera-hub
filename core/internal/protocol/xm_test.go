@@ -247,6 +247,45 @@ func TestXMTalk(t *testing.T) {
 	}
 }
 
+func TestXMTalkTail(t *testing.T) {
+	for _, size := range []int{1, 160, 319, 320, 321, 480} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			voice := bytes.Repeat([]byte{0xaa}, size)
+			a, done := xmTestAdapter(t, func(m *xmMock) error {
+				for _, cmd := range []uint16{xmTalkClaim, xmTalk} {
+					var body map[string]any
+					if err := m.accept(cmd, &body); err != nil {
+						return err
+					}
+				}
+				want := append(bytes.Clone(voice), bytes.Repeat([]byte{0xd5}, (320-size%320)%320)...)
+				for len(want) > 0 {
+					packet, err := m.receive(xmTalkAudio)
+					if err != nil {
+						return err
+					}
+					if len(packet) != 328 || !bytes.Equal(packet[8:], want[:320]) {
+						return errors.New("missing tail or incorrect A-law silence")
+					}
+					want = want[320:]
+				}
+				_, err := m.receive(xmTalk)
+				return err
+			})
+			if err := a.Talk(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.WriteTalkAudio(t.Context(), voice); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Talk(t.Context(), false); err != nil {
+				t.Fatal(err)
+			}
+			xmWait(t, done)
+		})
+	}
+}
+
 func TestXMAlarmSubscription(t *testing.T) {
 	a, done := xmTestAdapter(t, func(m *xmMock) error {
 		var subscribe map[string]any

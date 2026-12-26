@@ -95,7 +95,7 @@
         '<div style="min-width:0;flex:1">' +
           '<h3 class="device-name">' + CH.ui.esc(d.Name) + '</h3>' +
           '<div class="device-id">' + CH.ui.esc(d.ID) + '</div>' +
-        '</div>' + CH.ui.statusBadge(d) +
+        '</div><span data-stream-status>' + CH.ui.statusBadge(d) + '</span>' +
       '</div>' +
       '<div class="device-meta">' +
         '<span class="badge badge-primary">' + CH.ui.esc(CH.store.PROTOCOL_LABELS[d.Protocol] || d.Protocol) + '</span>' +
@@ -105,7 +105,7 @@
       '<div class="cap-list">' + (capList.length
         ? capList.map(function (c) { return '<span class="badge badge-info">' + c.label + '</span>'; }).join('')
         : '<span class="badge">无附加能力</span>') + '</div>' +
-      (compact ? '' : '<dl class="key-value"><dt>主码流</dt><dd>' + (d.StreamReady ? '已注册' : '按需连接') + '</dd>' +
+      (compact ? '' : '<dl class="key-value"><dt>媒体连接</dt><dd data-stream-counts>' + CH.ui.esc(CH.ui.mediaSummary(d)) + '</dd>' +
         '<dt>子码流</dt><dd>' + (d.SubStreamURL ? '已配置' : '未配置') + '</dd>' +
         (canChooseTalk(d.Protocol) ? '<dt>对讲方式</dt><dd>' + talkName(d) + '</dd>' : '') + '</dl>') +
       '<div class="device-actions">' + actions + '</div>' +

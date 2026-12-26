@@ -14,6 +14,13 @@ import (
 
 const maxSpeechBytes = 8 << 20
 
+var errInvalidSpeech = errors.New("语音参数无效")
+
+func validSpeechInput(voice, text string) bool {
+	return (voice == "cmn" || voice == "en-us") && strings.TrimSpace(text) != "" &&
+		utf8.RuneCountInString(text) <= broadcastTaskMaxTextLen && !strings.ContainsRune(text, 0)
+}
+
 func (s *Server) handleSpeech(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
@@ -34,7 +41,7 @@ func (s *Server) handleSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text := strings.TrimSpace(body.Text)
-	if text == "" || utf8.RuneCountInString(text) > 200 || strings.ContainsRune(text, 0) || (body.Voice != "cmn" && body.Voice != "en-us") {
+	if !validSpeechInput(body.Voice, text) {
 		writeError(w, 400, errors.New("请输入 1 至 200 字并选择普通话或英语"))
 		return
 	}
@@ -55,8 +62,12 @@ func (s *Server) handleSpeech(w http.ResponseWriter, r *http.Request) {
 }
 
 func synthesize(ctx context.Context, voice, text string) ([]byte, error) {
+	// 启动子进程前也校验持久化任务，只有白名单音色可以进入命令行。
+	if !validSpeechInput(voice, text) {
+		return nil, errInvalidSpeech
+	}
 	cmd := exec.CommandContext(ctx, "espeak-ng", "-v", voice, "-b", "1", "--stdin", "--stdout")
-	cmd.Stdin = strings.NewReader(text)
+	cmd.Stdin = strings.NewReader(text + "\n")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

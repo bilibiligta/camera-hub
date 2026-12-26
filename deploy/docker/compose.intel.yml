@@ -8,5 +8,12 @@ services:
     group_add:
       - "${RENDER_GID:?请设置渲染设备所属组的数字 GID}"
   camera-hub:
+    build:
+      args:
+        INTEL_VIDEO: "1"
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    group_add:
+      - "${RENDER_GID:?请设置渲染设备所属组的数字 GID}"
     environment:
       CAMERA_HUB_PREVIEW_VAAPI: "1"

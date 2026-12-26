@@ -1,14 +1,7 @@
-"""Camera Hub 摄像头实体：每台设备一个 CameraEntity。
-
-安全边界（SEC）：
-- stream_source 通过集成 API 客户端（带令牌）向后端 /embed/.../stream 取流地址；
-  返回给 HA 的只是流 URL，不含嵌入令牌。
-- 若后端返回的是 go2rtc WebRTC/MSE 地址，需安装 go2rtc 集成以获得 WebRTC；
-  若为 RTSP/HTTP-FLV，HA 的 stream 集成会自动转 HLS；两者都失败时提供快照兜底。
-"""
+"""相机实体仅按需提供 JPEG。实时画面由卡片通过 HA WebSocket 协商。"""
 from __future__ import annotations
 
-import logging
+import asyncio
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -18,10 +11,9 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import CameraHubApiError, CameraHubAuthError
+from .api import CameraHubApi, CameraHubApiError
 from .const import DOMAIN
 
-_LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
 
@@ -29,10 +21,10 @@ def _capabilities(device: dict[str, Any]) -> set[str]:
     """宽松解析设备能力：兼容 list 与 dict。"""
     caps = device.get("capabilities") or []
     if isinstance(caps, dict):
-        return {str(k) for k, v in caps.items() if v}
-    if isinstance(caps, list):
-        return {str(c) for c in caps}
-    return set()
+        caps = [key for key, enabled in caps.items() if enabled]
+    if not isinstance(caps, list):
+        return set()
+    return {key for key in caps if isinstance(key, str) and key.isidentifier()}
 
 
 async def async_setup_entry(
@@ -68,13 +60,16 @@ class CameraHubCamera(CoordinatorEntity, Camera):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_brand = "Camera Hub"
-    _attr_supported_features = CameraEntityFeature.STREAM
+    _attr_supported_features = CameraEntityFeature(0)
 
-    def __init__(self, coordinator, api, device: dict[str, Any]) -> None:
+    def __init__(self, coordinator, api: CameraHubApi, device: dict[str, Any]) -> None:
         """显式初始化两个父类，避免多重继承漏掉 Camera 的令牌/流初始化。"""
         Camera.__init__(self)
         CoordinatorEntity.__init__(self, coordinator)
         self._api = api
+        self._snapshot_task: asyncio.Task[bytes] | None = None
+        self._snapshot_waiters = 0
+        self._snapshot_suspended = False
         self._device_id = str(device.get("id") or "")
         self._attr_unique_id = f"{DOMAIN}_camera_{self._device_id}"
         self._attr_name = str(device.get("name") or self._device_id)
@@ -96,62 +91,97 @@ class CameraHubCamera(CoordinatorEntity, Camera):
         return {}
 
     @property
-    def _available_for_stream(self) -> bool:
-        """后端 embed 设备模型只有 enabled、没有 online。
-
-        兼容说明：优先取 online（若后端将来提供），其次用 enabled，
-        两者都缺失时乐观视为可用。若沿用 online 默认 False，会导致所有
-        摄像头永久不可用——这是与后端对齐后修正的关键点。
-        """
+    def available(self) -> bool:
+        """未取流时 stream_ready 可能为假，不能据此禁止第一次请求。"""
         device = self._device
-        if "online" in device:
-            return bool(device["online"])
-        return bool(device.get("enabled", True))
+        return (
+            not self._snapshot_suspended
+            and super().available
+            and bool(device)
+            and bool(device.get("enabled", True))
+            and bool(device.get("online", True))
+        )
 
     @property
     def is_streaming(self) -> bool:
-        """可用设备视为可推流。"""
-        return self._available_for_stream
+        """卡片独立管理 WebRTC 会话，实体自身不持续拉流。"""
+        return False
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """暴露设备元数据（不含令牌）。"""
+        """只公开码流名称，媒体入口留在后端。"""
         device = self._device
+        sub = device.get("sub_stream_url")
+        profiles = ["main"]
+        if isinstance(sub, str) and sub.strip():
+            profiles.append("sub")
         return {
             "device_id": self._device_id,
             "protocol": device.get("protocol"),
-            "online": device.get("online", self._available_for_stream),
+            "online": device.get("online", self.available),
             "enabled": device.get("enabled"),
             "capabilities": sorted(_capabilities(device)),
+            "stream_profiles": profiles,
         }
 
-    async def stream_source(self) -> str | None:
-        """_async：向后端取流地址（令牌由 API 客户端注入），只返回 URL 字符串。"""
-        if not self._available_for_stream:
-            return None
+    async def stream_source(self) -> None:
+        """WebRTC 信令入口不能作为 HA 流媒体源。"""
+        return None
+
+    @callback
+    def _cancel_snapshot(self) -> asyncio.Task[bytes] | None:
+        """先分离旧请求，避免设备恢复时新读者加入已取消的任务。"""
+        task = self._snapshot_task
+        self._snapshot_task = None
+        self._snapshot_waiters = 0
+        if task is not None and not task.done():
+            task.cancel()
+        return task
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self._snapshot_task is not None and not self.available:
+            self._cancel_snapshot()
+        super()._handle_coordinator_update()
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._snapshot_suspended = True
+        task = self._cancel_snapshot()
         try:
-            stream = await self._api.async_get_stream(self._device_id)
-        except CameraHubAuthError:
-            _LOGGER.warning("设备 %s 的流地址被权限屏蔽（403）", self._device_id)
-            return None
-        except CameraHubApiError as err:
-            _LOGGER.debug("获取设备 %s 流地址失败: %s", self._device_id, err)
-            return None
-        url = stream.get("url") if isinstance(stream, dict) else stream
-        return str(url) if url else None
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await super().async_will_remove_from_hass()
+
+    async def async_added_to_hass(self) -> None:
+        self._snapshot_suspended = False
+        await super().async_added_to_hass()
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """快照兜底：优先从流中取一帧（依赖 ffmpeg/stream 集成），失败返回 None。"""
-        source = await self.stream_source()
-        if not source:
+        """复用同一设备正在进行的取图请求。缩放和短时缓存由后端负责。"""
+        if not self.available:
             return None
+        if self._snapshot_task is None:
+            self._snapshot_task = self.hass.async_create_task(
+                self._api.async_get_snapshot(self._device_id)
+            )
+        task = self._snapshot_task
+        self._snapshot_waiters += 1
         try:
-            # ffmpeg 为 HA 内置集成；未加载或格式不支持时静默降级
-            from homeassistant.components.ffmpeg import async_get_image
-
-            return await async_get_image(self.hass, source, width=width, height=height)
-        except Exception as err:  # noqa: BLE001 - 快照为尽力而为，不能影响实体可用性
-            _LOGGER.debug("设备 %s 快照抓取失败: %s", self._device_id, err)
+            image = await asyncio.shield(task)
+            return image if task is self._snapshot_task and self.available else None
+        except asyncio.CancelledError:
+            # 失效的共享请求返回空图，但调用方主动取消必须继续传播。
+            reader = asyncio.current_task()
+            if task is self._snapshot_task or (reader and reader.cancelling()):
+                raise
             return None
+        except CameraHubApiError:
+            return None
+        finally:
+            if task is self._snapshot_task:
+                self._snapshot_waiters -= 1
+                if not self._snapshot_waiters:
+                    self._cancel_snapshot()

@@ -1,14 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
@@ -16,40 +16,12 @@ import (
 
 // 模拟两个分辨率和统一设备端点，验证预览不会覆盖录像、检测与控制共用的原始主流。
 func TestONVIFLowPreviewLifecycle(t *testing.T) {
-	const (
-		id         = "sample"
-		low        = ".camera-hub-onvif-low-" + id
-		transcoded = ".camera-hub-h264-" + id
-		collection = "/api/v1/devices"
-		item       = collection + "/" + id
-		highURI    = "rtsp://127.0.0.1/higher"
-		lowURI     = "rtsp://127.0.0.1/lower"
-	)
-	var mu sync.Mutex
-	streams := map[string]string{}
-	var signaled string
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		q := r.URL.Query()
-		name, src := q.Get("name"), q.Get("src")
-		switch {
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/streams":
-			if name == transcoded && streams[low] != lowURI {
-				t.Error("transcode requested before the lower resolution input")
-			}
-			streams[name] = src
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/streams":
-			delete(streams, src)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/webrtc" && streams[src] != "":
-			signaled = src
-			_, _ = io.WriteString(w, "v=0\r\n")
-		default:
-			t.Error("unexpected media request")
-			http.NotFound(w, r)
-		}
-	}))
-	defer relay.Close()
+	const id = "sample"
+	const collection = "/api/v1/devices"
+	const item = collection + "/" + id
+	high, _ := apiCamera(t)
+	low, _ := apiCamera(t)
+	highURI, lowURI := high.LocalURL(), low.LocalURL()
 	camera := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		var response string
@@ -77,7 +49,7 @@ func TestONVIFLowPreviewLifecycle(t *testing.T) {
 	defer camera.Close()
 	s, auth, _ := newTestServer(t)
 	defer s.hub.Close()
-	s.hub.go2rtc = &protocol.Go2RTCClient{HTTP: relay.Client(), BaseURL: relay.URL, MemoryOnly: true}
+	hits := rejectRelay(t, s.hub)
 	s.hub.transcodeLimiter = protocol.NewTranscodeLimiter(1)
 	header := adminHeader(t, auth)
 	ctx := t.Context()
@@ -89,59 +61,51 @@ func TestONVIFLowPreviewLifecycle(t *testing.T) {
 		}
 		return rec.Body.String()
 	}
-	check := func(want map[string]string, slots int, signal string) {
-		t.Helper()
-		mu.Lock()
-		defer mu.Unlock()
-		if !maps.Equal(streams, want) || s.hub.TranscodeUsed() != slots || signaled != signal {
-			t.Fatalf("relay mismatch after %q: streams=%d slots=%d signal=%q", signal, len(streams), s.hub.TranscodeUsed(), signaled)
-		}
-	}
 	base := `{"id":"sample","protocol":"onvif","enabled":true,"capabilities":{"ptz":true,"record":true}`
 	request(http.MethodPost, collection, base+`,"onvif_endpoint":"`+camera.URL+`","onvif_low_preview":true}`, 201)
-	raw := map[string]string{id: highURI}
-	preview := map[string]string{id: highURI, low: lowURI}
-	converted := map[string]string{id: highURI, low: lowURI, transcoded: "ffmpeg:" + low + "#video=h264#audio=opus"}
-	check(raw, 0, "")
-	var info struct{ URL string }
-	if err := json.Unmarshal([]byte(request(http.MethodGet, item+"/stream?profile=main", "", 200)), &info); err != nil || info.URL != s.hub.go2rtc.StreamURL(low) {
-		t.Fatal("GET /stream returned the pre-registered raw input")
+	if high.Readers()+low.Readers() != 0 {
+		t.Fatal("adding ONVIF camera started streaming")
 	}
-	check(preview, 0, "")
+	var info struct{ URL string }
+	if err := json.Unmarshal([]byte(request(http.MethodGet, item+"/stream?profile=main", "", 200)), &info); err != nil || info.URL != item+"/webrtc?profile=main" {
+		t.Fatal("exposed ONVIF source instead of application signaling URL")
+	}
+	request(http.MethodPost, item+"/webrtc?profile=main", apiOffer(t), 200)
+	if high.Readers() != 0 || low.Readers() != 1 {
+		t.Fatal("low preview opened the full-resolution source")
+	}
 	a := s.hub.lookup(id).(*protocol.ONVIFAdapter)
 	if src, err := a.SourceURL(ctx); err != nil || src != highURI {
-		t.Fatal("recording lost the main input")
+		t.Fatal("recording lost main input")
 	}
-	if src, err := a.RawStreamURL(ctx); err != nil || src != s.hub.go2rtc.StreamURL(id) || a.PreviewStreamName() != low {
-		t.Fatal("analysis changed the preview")
+	if _, err := a.MediaInput(ctx, "main"); err != nil || high.Readers() != 1 || low.Readers() != 1 {
+		t.Fatal("analysis did not retain the high-resolution input")
 	}
 	if err := a.PTZ(ctx, model.PTZCommand{Direction: model.PTZStop}); err != nil {
-		t.Fatal("PTZ did not retain its associated profile")
+		t.Fatal("PTZ lost its associated profile")
 	}
-	check(preview, 0, "")
-	// 旧版管理客户端未传新字段，开启转码后仍需保留低清选项，并释放上一次的别名。
 	request(http.MethodPut, item, base+`,"transcode_h264":true}`, 200)
-	check(raw, 0, "")
+	if !s.hub.lookup(id).Device().ONVIFLowPreview {
+		t.Fatal("edit lost low-preview preference")
+	}
 	if !s.hub.transcodeLimiter.TryAcquire() {
-		t.Fatal("startup reserved a preview slot")
+		t.Fatal("device edit started an encoder")
 	}
-	signal := func() {
-		t.Helper()
-		request(http.MethodPost, item+"/webrtc?profile=main", "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n", 200)
-	}
-	signal()
-	check(preview, 1, low)
+	request(http.MethodPost, item+"/webrtc?profile=main", apiOffer(t), 200)
 	s.hub.transcodeLimiter.Release()
-	for range 2 {
-		mu.Lock()
-		clear(streams)
-		signaled = ""
-		mu.Unlock()
-		signal()
-		check(converted, 1, transcoded)
-	}
 	request(http.MethodDelete, item, "", 200)
-	check(nil, 0, transcoded)
+	wait, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	for high.Readers()+low.Readers() > 0 {
+		select {
+		case <-time.After(time.Millisecond * 10):
+		case <-wait.Done():
+			t.Fatal("camera streams survived device removal")
+		}
+	}
+	if s.hub.TranscodeUsed() != 0 || hits.Load() != 0 {
+		t.Fatal("unexpected relay request or leaked encoder")
+	}
 }
 
 func TestONVIFLowPreviewPersistence(t *testing.T) {

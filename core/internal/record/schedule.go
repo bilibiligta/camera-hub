@@ -14,31 +14,90 @@ import (
 	"camera-hub/internal/model"
 )
 
-// Schedule 使用服务端本地时间，星期日为 0。跨午夜时，星期以开始日期为准。
+// Weekdays 显式拒绝数组中的 null，避免被 JSON 解码为星期日。
+type Weekdays []int
+
+func (days *Weekdays) UnmarshalJSON(data []byte) error {
+	var values []*int
+	if err := json.Unmarshal(data, &values); err != nil {
+		return errors.New("星期必须是 0 至 6 的整数")
+	}
+	*days = nil
+	for _, value := range values {
+		if value == nil {
+			return errors.New("星期不能为空")
+		}
+		*days = append(*days, *value)
+	}
+	return nil
+}
+
+// SchedulePeriod 使用服务器本地时间，星期日为 0，跨午夜按开始日期选择星期。
+type SchedulePeriod struct {
+	Days  Weekdays `json:"days"`
+	Start string   `json:"start"`
+	End   string   `json:"end"`
+}
+
 type Schedule struct {
-	Continuous bool   `json:"continuous,omitempty"`
-	Enabled    bool   `json:"enabled"`
-	Days       []int  `json:"days"`
-	Start      string `json:"start"`
-	End        string `json:"end"`
+	Continuous bool             `json:"continuous,omitempty"`
+	Enabled    bool             `json:"enabled"`
+	Periods    []SchedulePeriod `json:"periods,omitempty"`
+	// 兼容单时段计划。两种表示互斥，避免更新时意外启用旧时段。
+	Days  Weekdays `json:"days,omitempty"`
+	Start string   `json:"start,omitempty"`
+	End   string   `json:"end,omitempty"`
+}
+
+func (s Schedule) periods() []SchedulePeriod {
+	if len(s.Periods) != 0 {
+		return s.Periods
+	}
+	return []SchedulePeriod{{Days: s.Days, Start: s.Start, End: s.End}}
+}
+
+func (s Schedule) clone() Schedule {
+	s.Days = slices.Clone(s.Days)
+	s.Periods = slices.Clone(s.Periods)
+	for i := range s.Periods {
+		s.Periods[i].Days = slices.Clone(s.Periods[i].Days)
+	}
+	return s
 }
 
 func (s Schedule) Validate() error {
 	if s.Continuous && !s.Enabled {
 		return errors.New("持续录像需要启用计划")
 	}
-	if (!s.Enabled || s.Continuous) && len(s.Days) == 0 && s.Start == "" && s.End == "" {
+	legacy := len(s.Days) != 0 || s.Start != "" || s.End != ""
+	if len(s.Periods) != 0 && legacy {
+		return errors.New("请勿同时提交单时段和多时段计划")
+	}
+	if len(s.Periods) == 0 && !legacy {
+		if s.Enabled && !s.Continuous {
+			return errors.New("请添加至少一个录像时段")
+		}
 		return nil
 	}
-	if (s.Enabled && len(s.Days) == 0) || len(s.Days) > 7 {
+	for i, period := range s.periods() {
+		// 旧编辑器允许停用的单时段保留时间、取消勾选全部日期。
+		if err := period.validate(s.Enabled || len(s.Periods) != 0); err != nil {
+			return fmt.Errorf("第 %d 个时段：%w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func (p SchedulePeriod) validate(requireDays bool) error {
+	if (requireDays && len(p.Days) == 0) || len(p.Days) > 7 {
 		return errors.New("请选择录像日期")
 	}
-	for i, d := range s.Days {
-		if d < 0 || d > 6 || slices.Contains(s.Days[:i], d) {
+	for i, d := range p.Days {
+		if d < 0 || d > 6 || slices.Contains(p.Days[:i], d) {
 			return errors.New("星期无效或重复")
 		}
 	}
-	for _, hhmm := range []string{s.Start, s.End} {
+	for _, hhmm := range []string{p.Start, p.End} {
 		if _, err := time.Parse("15:04", hhmm); err != nil || len(hhmm) != 5 {
 			return errors.New("请选择有效的开始和结束时间")
 		}
@@ -47,45 +106,73 @@ func (s Schedule) Validate() error {
 }
 
 func (s Schedule) active(now time.Time) bool {
-	if !s.Enabled {
-		return false
+	if !s.Enabled || s.Continuous {
+		return s.Enabled
 	}
-	if s.Continuous {
-		return true
-	}
-	clock := now.Format("15:04")
-	if s.Start < s.End {
-		if clock < s.Start || clock >= s.End {
-			return false
+	clock, today := now.Format("15:04"), int(now.Weekday())
+	for _, p := range s.periods() {
+		day := today
+		if p.Start < p.End {
+			if clock < p.Start || clock >= p.End {
+				continue
+			}
+		} else if clock < p.End {
+			day = (today + 6) % 7
+		} else if clock < p.Start {
+			continue
 		}
-	} else if clock < s.End {
-		now = now.AddDate(0, 0, -1)
-	} else if clock < s.Start {
-		return false
+		if slices.Contains(p.Days, day) {
+			return true
+		}
 	}
-	return slices.Contains(s.Days, int(now.Weekday()))
+	return false
 }
 
+// 仅手动停止时合并相交和相接的时段，常规轮询只需判断当前是否命中。
 func (s Schedule) endOfWindow(now time.Time) time.Time {
 	if !s.active(now) {
 		return now
 	}
+	at := func(offset int, clock string) time.Time {
+		t, _ := time.Parse("15:04", clock)
+		return time.Date(now.Year(), now.Month(), now.Day()+offset, t.Hour(), t.Minute(), 0, 0, now.Location())
+	}
 	if s.Continuous {
-		return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+		return at(1, "00:00")
 	}
-	end, _ := time.Parse("15:04", s.End)
-	if now.Format("15:04") >= s.End {
-		now = now.AddDate(0, 0, 1)
+	periods := slices.Clone(s.periods())
+	slices.SortFunc(periods, func(a, b SchedulePeriod) int { return strings.Compare(a.Start, b.Start) })
+	end := now
+	// 昨日开始的跨夜时段也可能覆盖当前时间。按日历推进，不假定每天恰好 24 小时。
+	for day := -1; day <= 7; day++ {
+		weekday := (int(now.Weekday()) + day + 7) % 7
+		for _, p := range periods {
+			if !slices.Contains(p.Days, weekday) {
+				continue
+			}
+			if at(day, p.Start).After(end) {
+				return end
+			}
+			last := day
+			if p.End <= p.Start {
+				last++
+			}
+			if until := at(last, p.End); until.After(end) {
+				end = until
+				if len(periods) == 1 {
+					return end // 保留单时段按本次结束时间恢复的语义
+				}
+			}
+		}
 	}
-	return time.Date(now.Year(), now.Month(), now.Day(), end.Hour(), end.Minute(), 0, 0, now.Location())
+	// 整周无间隔的计划同持续录像，避免无限暂停。
+	return at(1, "00:00")
 }
 
 func (r *Recorder) Schedule(id string) Schedule {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := r.schedules[id]
-	s.Days = slices.Clone(s.Days)
-	return s
+	return r.schedules[id].clone()
 }
 
 func (r *Recorder) SetPlan(plan model.RecordingPlan) {
@@ -95,6 +182,9 @@ func (r *Recorder) SetPlan(plan model.RecordingPlan) {
 	}
 	r.mu.Lock()
 	r.plans[plan.DeviceID] = plan
+	if !plan.Audio {
+		delete(r.audioWarnings, plan.DeviceID)
+	}
 	r.mu.Unlock()
 	if !plan.Enabled {
 		r.StopInternal(plan.DeviceID)
@@ -130,9 +220,10 @@ func (r *Recorder) LoadPlans(settingsFile string) error {
 	if settingsFile == "" || strings.HasPrefix(settingsFile, "<") {
 		settingsFile = "settings.json"
 	}
-	r.plansFile = settingsFile + ".recording.json"
-	data, err := os.ReadFile(r.plansFile)
+	file := settingsFile + ".recording.json"
+	data, err := os.ReadFile(file)
 	if os.IsNotExist(err) {
+		r.plansFile = file
 		return nil
 	}
 	if err != nil {
@@ -146,8 +237,18 @@ func (r *Recorder) LoadPlans(settingsFile string) error {
 		if _, ok := r.plans[p.DeviceID]; !ok {
 			continue
 		}
-		if p.Schedule.Validate() != nil || p.RetentionDays < 0 || p.MaxBytes < 0 || !validProfile(p.Profile) {
+		if err := p.Schedule.Validate(); err != nil {
+			return fmt.Errorf("录像计划配置无效：%w", err)
+		}
+		if p.RetentionDays < 0 || p.MaxBytes < 0 || !validProfile(p.Profile) || !p.ValidTimes() {
 			return errors.New("录像计划配置无效")
+		}
+	}
+	// 整个文件验证通过后再切换，避免后面的无效计划导致部分设备提前生效。
+	r.plansFile = file
+	for _, p := range stored {
+		if _, ok := r.plans[p.DeviceID]; !ok {
+			continue
 		}
 		if !r.config.Audio {
 			p.Audio = false
@@ -190,6 +291,7 @@ func (r *Recorder) persistLocked() error {
 
 // SavePlan 与配置持久化一起提交。磁盘写入失败时保留旧值。
 func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error {
+	defer r.RefreshBuffers()
 	id := plan.DeviceID
 	r.mu.Lock()
 	old, exists := r.plans[id]
@@ -201,7 +303,7 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 		r.mu.Unlock()
 		return model.ErrDisabled
 	}
-	if plan.RetentionDays < 0 || plan.MaxBytes < 0 || !validProfile(plan.Profile) {
+	if plan.RetentionDays < 0 || plan.MaxBytes < 0 || !validProfile(plan.Profile) || !plan.ValidTimes() {
 		r.mu.Unlock()
 		return model.ErrUnsupported
 	}
@@ -211,9 +313,7 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 			r.mu.Unlock()
 			return fmt.Errorf("%w: %s", model.ErrUnsupported, err)
 		}
-		s := *schedule
-		s.Days = slices.Clone(schedule.Days)
-		r.schedules[id] = s
+		r.schedules[id] = schedule.clone()
 	}
 	r.plans[id] = plan
 	if err := r.persistLocked(); err != nil {
@@ -223,6 +323,9 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 	}
 	if schedule != nil {
 		delete(r.pausedUntil, id)
+	}
+	if !plan.Audio {
+		delete(r.audioWarnings, id)
 	}
 	if item := r.active[id]; item != nil && (!plan.Enabled || (item.kind == "motion" && plan.DisableEvents) || (old.Audio && !plan.Audio) || (item.kind == "schedule" && !r.schedules[id].active(time.Now()))) {
 		item.cancel()
@@ -235,12 +338,14 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 }
 
 func (r *Recorder) DeletePlan(id string) error {
+	defer r.RefreshBuffers()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.plans, id)
 	delete(r.schedules, id)
 	delete(r.pausedUntil, id)
 	delete(r.failures, id)
+	delete(r.audioWarnings, id)
 	if err := r.persistLocked(); err != nil {
 		return errors.New("无法清除已删除设备的录像计划")
 	}
@@ -249,6 +354,7 @@ func (r *Recorder) DeletePlan(id string) error {
 
 // reconcile 只管理自动任务，定时窗口结束不会打断手动录像。
 func (r *Recorder) reconcile(ctx context.Context, now time.Time) {
+	defer r.refreshBuffers(ctx)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, item := range r.active {
@@ -265,6 +371,7 @@ func (r *Recorder) reconcile(ctx context.Context, now time.Time) {
 }
 
 func (r *Recorder) runSchedules(ctx context.Context) {
+	r.refreshBuffers(ctx)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {

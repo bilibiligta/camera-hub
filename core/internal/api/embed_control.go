@@ -57,7 +57,7 @@ func (s *Server) embedControl(w http.ResponseWriter, r *http.Request, id, featur
 	next := h.settingsSnapshot()
 	cfg := &next.Algorithms
 	contains := func(csv string) bool { return strings.Contains(","+csv+",", ","+id+",") }
-	if !cfg.Enabled || !d.Enabled || !h.algorithms.Enabled() || !h.safety.AutomationEnabled() || (cfg.Devices != "" && !contains(cfg.Devices)) || (cfg.Model != "local-motion" && !d.Capabilities.Audio) {
+	if !cfg.Enabled || !h.algorithms.Enabled() || !h.safety.AutomationEnabled() || len(cfg.ModelsFor(*d)) == 0 {
 		handleError(w, model.ErrDisabled)
 		return
 	}

@@ -27,6 +27,7 @@ func sipConfig(cfg model.GB28181Config) gbsip.Config {
 		Realm:                 cfg.Realm,
 		Password:              cfg.Password,
 		MediaTransport:        cfg.MediaTransport,
+		ManagedLiveSessions:   true,
 		PortRange:             cfg.PortRange,
 		HeartbeatInterval:     cfg.HeartbeatInterval,
 		CatalogInterval:       cfg.CatalogInterval,

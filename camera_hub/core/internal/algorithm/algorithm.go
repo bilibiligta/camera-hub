@@ -34,11 +34,12 @@ type Registry struct {
 	safety *control.SafetyState
 
 	// 控制路径串行更新。取消任务后等待退出时不占用 mu。
-	update    sync.Mutex
-	mu        sync.Mutex
-	detectors map[string]Detector
-	enabled   bool
-	jobs      map[jobKey]*job
+	update          sync.Mutex
+	mu              sync.Mutex
+	detectors       map[string]Detector
+	enabled         bool
+	jobs            map[jobKey]*job
+	coverageChanged bool
 }
 
 // NewRegistry 构造算法注册表。默认 enabled=false。

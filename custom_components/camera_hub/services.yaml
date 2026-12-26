@@ -1,11 +1,10 @@
-# Camera Hub 服务定义（HA 2024.8+ 术语：action/服务；前端通过 hass.callService 调用）
-# 安全边界：云台/对讲均为按压式、有时长上限，仅人工触发，禁止自动化/算法事件驱动。
+# 云台和对讲供人工操作。卡片的实时视频、对讲音频和录像回放经独立媒体通道处理。
 
 ptz:
   name: 云台控制（按压式）
   description: >-
-    向指定设备发送一次短时云台指令。按压式、时长上限 2000 毫秒，
-    方向仅限白名单；功能被后端屏蔽时返回 403 并优雅拒绝。
+    向已授权设备发送短时云台指令，松开时发送 stop。
+    需要设备支持云台并授予 ptz 权限。
   fields:
     device_id:
       name: 设备 ID
@@ -28,9 +27,10 @@ ptz:
             - right
             - zoom_in
             - zoom_out
+            - stop
     duration_ms:
       name: 按压时长（毫秒）
-      description: 按压持续时间，50-2000 毫秒，超出自动钳制。
+      description: 单次指令有效时长为 50 至 2000 毫秒，默认 300 毫秒。
       required: false
       default: 300
       selector:
@@ -43,8 +43,8 @@ ptz:
 talk:
   name: 对讲（按压式）
   description: >-
-    开启或关闭对讲。请按住开启、松开关闭，切勿作为常开开关使用；
-    功能被后端屏蔽时返回 403 并优雅拒绝。
+    需要 talk 权限。仅开启或结束对讲会话，请配对调用。
+    此操作不传送麦克风音频，按住说话请使用仪表板卡片。
   fields:
     device_id:
       name: 设备 ID
@@ -61,10 +61,10 @@ talk:
         boolean:
 
 play_recordings:
-  name: 播放录像
+  name: 刷新录像列表
   description: >-
-    读取指定设备的录像列表，并把待播放地址通过 camera_hub_recordings_updated
-    事件广播给前端卡片。载荷不含任何嵌入令牌。
+    需要 record 权限。通过 camera_hub_recordings_updated 事件返回录像列表和所选条目的元数据，
+    不含播放地址或令牌。在卡片中点选录像后另行授权播放。
   fields:
     device_id:
       name: 设备 ID
@@ -75,7 +75,7 @@ play_recordings:
         text:
     recording_id:
       name: 录像 ID
-      description: 可选。指定要播放的录像；留空时仅刷新列表并选第一条。
+      description: 可选。填写录像标识或文件名。留空或未匹配时选取首条，列表为空时无选中项。
       required: false
       selector:
         text:

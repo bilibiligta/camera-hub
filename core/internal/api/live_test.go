@@ -2,14 +2,13 @@ package api
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
@@ -59,78 +58,61 @@ func TestSubstreamSelectionAndCleanup(t *testing.T) {
 	s, auth, _ := newTestServer(t)
 	defer s.hub.Close()
 	header := adminHeader(t, auth)
-	var signaled, registered, deleted string
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch {
-		case r.URL.Path == "/api/webrtc":
-			signaled = q.Get("src")
-			_, _ = w.Write([]byte("v=0"))
-		case r.Method == "PATCH":
-			if strings.HasSuffix(q.Get("src"), "/alternate") {
-				registered = q.Get("name")
-			}
-		case r.Method == "DELETE":
-			deleted = q.Get("src")
-		default:
-			w.WriteHeader(400)
-		}
-	}))
-	defer relay.Close()
-	s.hub.go2rtc = &protocol.Go2RTCClient{HTTP: relay.Client(), BaseURL: relay.URL, MemoryOnly: true}
+	calls := rejectRelay(t, s.hub)
 	ctx := withAdmin(t.Context(), "test")
-	cfg := model.DeviceConfig{ID: "door", Protocol: model.ProtocolXM, RTSPURL: "rtsp://example.invalid/main", SubStreamURL: "rtsp://example.invalid/alternate", Enabled: true}
+	hi, _ := apiCamera(t)
+	lo, _ := apiCamera(t)
+	cfg := model.DeviceConfig{ID: "door", Protocol: model.ProtocolXM, Enabled: true, RTSPURL: hi.LocalURL(), SubStreamURL: lo.LocalURL()}
 	if err := s.hub.AddDevice(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
 	view := doRequest(t, s, "GET", "/api/v1/devices", header, "")
-	if strings.Contains(view.Body.String(), "example.invalid") || !strings.Contains(view.Body.String(), "sub_stream_url") {
+	if strings.Contains(view.Body.String(), "rtsp:") || !strings.Contains(view.Body.String(), "sub_stream_url") {
 		t.Fatal("incorrect substream view")
 	}
-	offer := "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"
-	for _, tc := range []struct {
-		profile, name string
-		code          int
-	}{{"sub", subStreamName("door"), 200}, {"main", "door", 200}, {"arbitrary", "", 400}} {
-		signaled = ""
-		rec := doRequest(t, s, "POST", "/api/v1/devices/door/webrtc?profile="+tc.profile+"&src=ignored", header, offer)
-		if rec.Code != tc.code || signaled != tc.name {
-			t.Errorf("%s: %d, src %s", tc.profile, rec.Code, signaled)
+	for _, profile := range []string{"arbitrary", "sub", "main"} {
+		r := doRequest(t, s, "POST", "/api/v1/devices/door/webrtc?profile="+profile+"&src=ignored", header, apiOffer(t))
+		if profile == "arbitrary" {
+			if r.Code != 400 || hi.Readers() != 0 || lo.Readers() != 0 {
+				t.Fatal("invalid profile opened a camera")
+			}
+		} else if r.Code != 200 || lo.Readers() != 1 || profile == "sub" && hi.Readers() != 0 || profile == "main" && hi.Readers() != 1 {
+			t.Fatalf("incorrect native selection for %s, status %d", profile, r.Code)
 		}
 	}
 	if err := s.hub.DeleteDevice(ctx, "door"); err != nil {
 		t.Fatal(err)
 	}
-	if registered != subStreamName("door") || deleted != registered {
-		t.Fatal("substream was not registered and removed")
+	if calls.Load() != 0 {
+		t.Fatal("native device still contacted external relay")
+	}
+	until := time.Now().Add(time.Second)
+	for hi.Readers()+lo.Readers() != 0 && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hi.Readers()+lo.Readers() != 0 {
+		t.Fatal("device cleanup did not release cameras")
 	}
 }
 
 type leasePlatform struct {
 	protocol.GBPlatform
-	calls atomic.Int32
+	calls  atomic.Int32
+	source string
 }
 
 func (p *leasePlatform) SourceURL(context.Context, string) (string, error) {
-	if p.calls.Add(1) == 1 {
-		return "http://127.0.0.1/first", nil
-	}
-	return "http://127.0.0.1/second", nil
+	p.calls.Add(1)
+	return p.source, nil
 }
 
 func TestGBStreamRefreshAfterIdle(t *testing.T) {
 	s, auth, _ := newTestServer(t)
 	defer s.hub.Close()
 	header := adminHeader(t, auth)
-	var refreshed atomic.Bool
-	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch && r.URL.Query().Get("src") == "http://127.0.0.1/second" {
-			refreshed.Store(true)
-		}
-	}))
-	defer relay.Close()
-	s.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: relay.URL, HTTP: relay.Client(), MemoryOnly: true}
-	p := &leasePlatform{}
+	hits := rejectRelay(t, s.hub)
+	first, upstream := apiCamera(t)
+	p := &leasePlatform{source: first.LocalURL()}
 	s.hub.gbPlatform = p
 	cfg := model.DeviceConfig{ID: "hall", Enabled: true, Protocol: model.ProtocolGB28181, GB28181Channel: "video"}
 	if err := s.hub.AddDevice(withAdmin(t.Context(), "admin"), cfg); err != nil {
@@ -139,14 +121,21 @@ func TestGBStreamRefreshAfterIdle(t *testing.T) {
 	if p.calls.Load() != 0 {
 		t.Fatal("adding a channel must not start a stream")
 	}
-	for range 2 {
-		rec := doRequest(t, s, "GET", "/api/v1/devices/hall/stream", header, "")
-		if rec.Code != 200 {
-			t.Fatalf("play: %d", rec.Code)
-		}
+	n := s.hub.lookup("hall").(protocol.NativeProvider)
+	if _, err := n.MediaInput(t.Context(), "main"); err != nil {
+		t.Fatal(err)
 	}
-	if !refreshed.Load() {
-		t.Fatal("stale GB source retained")
+	upstream.Close()
+	second, _ := apiCamera(t)
+	p.source = second.LocalURL()
+	until := time.Now().Add(2 * time.Second)
+	for p.calls.Load() < 2 && time.Now().Before(until) {
+		_, _ = n.MediaInput(t.Context(), "main")
+		time.Sleep(10 * time.Millisecond)
+	}
+	r := doRequest(t, s, "GET", "/api/v1/devices/hall/stream", header, "")
+	if r.Code != 200 || hits.Load() != 0 || p.calls.Load() != 2 || second.Readers() != 1 {
+		t.Fatal("did not re-open native GB source after disconnect")
 	}
 }
 

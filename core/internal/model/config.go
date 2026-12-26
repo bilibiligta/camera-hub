@@ -35,12 +35,14 @@ type Config struct {
 // AlgorithmConfig 是算法配置。Action 只能是 notify（仅提醒），
 // 永不接受任何执行器动作，从结构层面杜绝算法驱动云台/对讲。
 type AlgorithmConfig struct {
-	Paused     string
-	Enabled    bool
-	Model      string
-	Devices    string  // Comma-separated IDs for opt-in local analysis.
-	Confidence float64 // 置信度阈值，范围 (0,1]
-	Action     string  // 只允许 "notify"
+	Paused  string
+	Enabled bool
+	Model   string
+	Devices string // Comma-separated IDs for opt-in local analysis.
+	// nil 表示旧版全局选择。空对象明确表示全部只使用设备上报，不能省略。
+	Targets    map[string][]string `json:"targets"`
+	Confidence float64             // 置信度阈值，范围 (0,1]
+	Action     string              // 只允许 "notify"
 }
 
 // AlgorithmModels 返回去重后的本地分析模型。Model 继续使用字符串字段，
@@ -60,12 +62,58 @@ func AlgorithmModels(cfg AlgorithmConfig) []string {
 }
 
 func SupportedAlgorithmModel(model string) bool {
-	switch model {
-	case "local-motion", "local-sound", "local-cry":
-		return true
-	default:
-		return false
+	return AlgorithmEvent(model) != ""
+}
+
+// AlgorithmEvent 只映射语义相同的告警。音量变化不能替代哭声分类。
+func AlgorithmEvent(name string) EventType {
+	switch name {
+	case "local-motion":
+		return EventMotion
+	case "local-human":
+		return EventHuman
+	case "local-face":
+		return EventFaceRecognized
+	case "local-baby-cover":
+		return EventBabyFaceCovered
+	case "local-sound":
+		return EventSound
+	case "local-cry":
+		return EventBabyCry
 	}
+	return ""
+}
+
+func RequiresAudio(name string) bool {
+	return name == "local-sound" || name == "local-cry"
+}
+
+// ModelsFor 供调度器和 HA 共用。返回配置范围内、设备具备输入条件的项目，
+// 不把 HA 的暂停状态混入选择，否则暂停后无法再次开启。
+func (cfg AlgorithmConfig) ModelsFor(d Device) []string {
+	if !d.Enabled || d.ID == "" {
+		return nil
+	}
+	var candidates []string
+	if cfg.Targets != nil {
+		candidates = cfg.Targets[d.ID]
+	} else {
+		if cfg.Devices != "" && !strings.Contains(","+cfg.Devices+",", ","+d.ID+",") {
+			return nil
+		}
+		candidates = AlgorithmModels(cfg)
+	}
+	var selected []string
+	for _, name := range candidates {
+		if !SupportedAlgorithmModel(name) || (RequiresAudio(name) && !d.Capabilities.Audio) {
+			continue
+		}
+		if cfg.Targets == nil && cfg.Devices == "" && name != "local-motion" && name != "local-sound" {
+			continue
+		}
+		selected = append(selected, name)
+	}
+	return selected
 }
 
 // NormalizeAlgorithm 把算法配置归一化到安全默认；非法动作一律回退为 notify。
@@ -407,6 +455,11 @@ func LoadConfig(path string) (*Config, error) {
 	if section := getMap(root, "go2rtc"); section != nil {
 		cfg.Go2RTC.Enabled = getBool(section, "enabled", cfg.Go2RTC.Enabled)
 		cfg.Go2RTC.APIURL = getString(section, "api_url", cfg.Go2RTC.APIURL)
+	}
+	if v, ok := os.LookupEnv("CAMERA_HUB_GO2RTC_ENABLED"); ok {
+		if enabled, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.Go2RTC.Enabled = enabled
+		}
 	}
 	if section := getMap(root, "record"); section != nil {
 		cfg.Record.Dir = getString(section, "dir", cfg.Record.Dir)

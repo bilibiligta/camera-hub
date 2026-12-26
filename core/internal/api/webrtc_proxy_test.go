@@ -52,14 +52,11 @@ func TestWebRTCSignalProxy(t *testing.T) {
 	}
 	srv.hub.go2rtc = &protocol.Go2RTCClient{BaseURL: fakeGo2RTC.URL, HTTP: client}
 
-	// 添加一台 RTSP 设备，触发流注册（假 go2rtc 返回 200）。
+	// 只有小米继续通过此代理，其他四类设备另用原生链路回归。
 	adminCtx := withAdmin(context.Background(), "admin")
 	cfg := model.DeviceConfig{
-		ID:       "cam-proxy-test",
-		Enabled:  true,
-		Name:     "测试相机",
-		Protocol: model.ProtocolRTSP,
-		RTSPURL:  "rtsp://user:secret@10.0.0.5/stream",
+		ID: "cam-proxy-test", Enabled: true, Name: "测试相机",
+		Protocol: model.ProtocolXiaomi, XiaomiDeviceID: "fixture.invalid",
 	}
 	if err := srv.hub.AddDevice(adminCtx, cfg); err != nil {
 		t.Fatalf("添加设备失败: %v", err)

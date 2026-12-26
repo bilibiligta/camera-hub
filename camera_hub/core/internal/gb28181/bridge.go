@@ -50,7 +50,19 @@ func (b mediaBridge) GB28181AudioWriter(id string) func(string, []byte, []byte, 
 // 这里不要求库创建摄像头、操作存储或自动发起回放。
 func (mediaBridge) EnsureGB28181Camera(string, string, string, string) error { return nil }
 func (mediaBridge) OnGB28181Invite(string)                                   {}
-func (mediaBridge) OnGB28181Bye(string)                                      {}
+
+// Wake readers promptly on a remote BYE. A later INVITE may already own
+// the channel when this notification arrives, so check ownership first.
+func (b mediaBridge) OnGB28181Bye(id string) {
+	b.s.playMu.Lock()
+	p := b.s.plays[id]
+	ended := p != nil && p.ready && b.s.sessions.GetReceiver(id) == nil
+	b.s.playMu.Unlock()
+	if ended {
+		p.feed.close()
+	}
+}
+
 func (mediaBridge) NewGB28181PlaybackSink(string) (platform.AUWriter, error) {
 	return nil, model.ErrUnsupported
 }

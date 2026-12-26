@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type eventTopics []model.EventType
 
 func (topics *eventTopics) UnmarshalXML(d *xml.Decoder, root xml.StartElement) error {
 	depth := 1
+	pendingMotion := false
 	for depth > 0 {
 		tok, err := d.Token()
 		if err != nil {
@@ -30,10 +32,19 @@ func (topics *eventTopics) UnmarshalXML(d *xml.Decoder, root xml.StartElement) e
 				continue
 			}
 			depth++
+			// 容器不能代替 Motion 子主题，单独发布的叶节点仍按原方式识别。
+			pendingMotion = strings.EqualFold(v.Name.Local, "CellMotionDetector")
+			if pendingMotion {
+				continue
+			}
 			if kind := mapONVIFTopic(v.Name.Local); kind != "" && !slices.Contains(*topics, kind) {
 				*topics = append(*topics, kind)
 			}
 		case xml.EndElement:
+			if pendingMotion && !slices.Contains(*topics, model.EventMotion) {
+				*topics = append(*topics, model.EventMotion)
+			}
+			pendingMotion = false
 			depth--
 		}
 	}

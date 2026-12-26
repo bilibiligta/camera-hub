@@ -1,163 +1,62 @@
-# Camera Hub — Home Assistant 原生集成
+# Camera Hub 的 Home Assistant 集成
 
-把 camera-hub 的多协议摄像头接入 Home Assistant：在「设置 → 设备与服务 → 添加集成」里**配置一次**认证，之后前端卡片直接调用摄像头能力，无需每次输入令牌。
+加载项和自定义集成分别安装、升级。集成也能连接独立部署的 Camera Hub。相机实体按需读取 JPEG，仪表板卡片负责实时预览、监听、对讲和平台录像回放。
 
-## 安全边界（先看这里）
+## 安装与授权
 
-- **嵌入令牌（embed token）只在配置流程里填一次**，存入 HA 的 config entry，由 HA 后端保管。
-- 前端 Lovelace 卡片**不接触令牌**：它只通过 `hass.callService` / `hass.states` 与 HA 交互，令牌由集成 Python 侧注入到对 camera-hub 的请求 header。
-- **云台 / 对讲是按压式执行器**：方向走白名单、时长上限 2000ms，仅供人工操作；自动化与算法事件不得驱动（后端会二次校验）。功能被后端屏蔽时返回 403，集成优雅降级为空数据，不崩溃、不重试。
-- 集成只依赖 HA 自带的 `aiohttp`，无额外 pip 依赖。
+1. 确认 Home Assistant 能访问 Camera Hub 管理服务。集成的 `hacs.json` 声明 HA 2024.8 起，依赖 HA 自带的 `aiohttp`。具体版本兼容性需在目标实例验证。
+2. 将本仓库 `custom_components/camera_hub/` 整个目录复制到 `<HA 配置目录>/custom_components/camera_hub/`，包括 `www/`，重启 HA。使用集成压缩包时解压后检查目录层级。使用 HACS 时在「集成 → 自定义仓库」选择集成类别，确认仓库可被识别后再安装。当前源码的 HACS 元数据位于集成目录。
+3. 以 Camera Hub 管理员身份进入「设置 → Home Assistant 接入」。填写核心实际看到的 HA 来源 IP 和允许访问的 Camera Hub 设备 ID，多个用英文逗号分隔。经过反向代理时核对直接连接来源，限制代理的访问范围。基础权限包含 `live`，其余按需授权。
+4. 在 HA「设置 → 设备与服务 → 添加集成」搜索 Camera Hub，填写平台根地址，勿加 `/api` 后缀。将仅显示一次的接入令牌直接填入集成配置。默认每 10 分钟轮询一次，可设 1–1440 分钟。提交时集成请求 `GET /api/v1/embed/devices` 验证连接和授权。
+5. 令牌由 HA 后端保存在配置条目中。限制 HA 配置及备份的读取权限。不要把令牌写进卡片、网址、自动化事件或日志。停用客户端时在平台「管理令牌」撤销授权，并关闭已打开的媒体会话。
 
-## 前置条件
+## 实体与权限
 
-1. camera-hub 后端已启动，且已提供受限接口 `/api/v1/embed/`（功能由嵌入令牌的授权范围决定）。
-2. **先在 camera-hub Web 界面生成嵌入令牌（embed token）**。没有令牌无法完成本集成配置。生成时请一次性勾选全部功能（live / ptz / talk / record / alarm / algo）：后端按功能门控，`GET /devices` 需要 `live`、`GET /events` 需要 `alarm` 或 `algo`，缺哪项对应数据会返回 403（集成会降级为空，不报错）。
-3. Home Assistant 2024.8+（使用 `action` 服务术语与 config entry 现代 API）。
+| 实体 | 用途及授权 |
+|---|---|
+| `camera` | 每台设备提供静态图，需 `live`。属性 `stream_profiles` 标明主流与可用子流。实体可用不保证持续收帧 |
+| `sensor` | 全局最近事件、事件数和各设备最近事件。需 `alarm` 或 `algo`。最近事件实体还列出最近 10 条摘要 |
+| `binary_sensor` | 各设备移动、人形、声音、入侵、越线、视频遮挡、人脸识别、婴儿面部遮挡和啼哭，另有全局啼哭提醒 |
+| `button` | 按设备能力提供云台方向与缩放按钮、对讲开关按钮。分别需 `ptz`、`talk` |
+| `switch` | 手动录像需 `record_control`，本地分析暂停或恢复需 `analysis_control`。前者仍受平台录像开关和策略约束，后者仅适用于已启用自动化和已选检测项的设备 |
 
-> 字段兼容说明：后端设备模型不维护"在线状态"，只有 `enabled`；集成以 `enabled` 作为可用性判据。录像元数据为 `{device_id, name, size, modified_at}`，无内嵌回放 URL——卡片点击录像项会广播 `play_recordings` 服务事件，具体回放地址由后端/前端另行提供。
+事件实体使用平台最近 200 条中获授权的记录。计数只覆盖该窗口，二值实体在窗口内仍有匹配记录时可持续为开。重启恢复的事件也可能出现。做提醒时核对时间戳，勿将状态当作当前仍在发生或历史总数。全局啼哭实体只为符合来源和分数条件的本地模型事件显示 `confidence`。婴儿提醒需人工确认。
 
-## 安装
+## 添加仪表板卡片
 
-### 方式 A：手动复制
-
-把 `custom_components/camera_hub/` 整个目录复制到 HA 配置目录下的 `custom_components/camera_hub/`，然后重启 Home Assistant。
-
-### 方式 B：HACS 自定义仓库
-
-1. HACS → 集成 → 右上角菜单 → 自定义仓库，添加本仓库，类别选「集成」。
-2. 在 HACS 中搜索并安装「Camera Hub」，重启 Home Assistant。
-
-> 仓库根有 `hacs.json`（本目录内也保留了一份供分发参考）。若你把仓库作为 HACS 自定义仓库使用，请确保 `hacs.json` 位于仓库根目录。
-
-## 配置集成
-
-1. 进入「设置 → 设备与服务 → 添加集成」，搜索 **Camera Hub**。
-2. 填写：
-   - **Camera Hub 地址**：如 `http://10.0.0.5:8020`（不要带 `/api` 后缀）。
-   - **嵌入令牌**：在 camera-hub Web 界面生成的 embed token。
-   - **扫描间隔（分钟）**：可选，默认 10 分钟；范围 1–1440。
-3. 提交后，集成会发一次只读 `GET /api/v1/embed/devices` 验证连接与令牌：
-   - 连不上 → 提示「无法连接」；令牌无效/403 → 提示「令牌无效或权限不足」。
-4. 成功后会创建集成实例，并生成以下实体。
-
-### 生成的实体
-
-| 平台 | 实体 | 说明 |
-| --- | --- | --- |
-| camera | 每台设备一个摄像头 | 实时画面；流地址来自 `/embed/devices/{id}/stream` |
-| sensor | 最近事件 | state 为最近事件类型，属性含详情与最近 10 条 |
-| sensor | 事件总数 | 当前轮询窗口内事件条数 |
-| binary_sensor | 疑似婴儿哭声 | 本地或外部哭声事件在当前轮询窗口内存在时开启，仅作人工复核提醒 |
-| button | 对讲开 / 对讲关 | 按压式：按住开、松开关 |
-| button | 云台上/下/左/右/放大/缩小 | 按压式，单次 300ms，上限 2000ms |
-
-## 加载 Lovelace 卡片
-
-集成自带卡片 `www/camera-hub-card.js`。集成加载时仅注册卡片脚本。更新加载项不会更新自定义集成。安装或更新集成并重启 HA 后，按以下步骤添加资源。
-
-1. 进入「设置 → 仪表板 → 资源 → 添加资源」。
-2. URL 填：`/camera_hub/camera-hub-card.js`
-3. 资源类型选：**JavaScript 模块**。
-
-4. 在仪表板添加卡片时搜索 Camera Hub，选择摄像头、显示功能和对讲参数。已有旧资源时请避免重复加载。每台摄像头的最近告警来自独立传感器，告警数量仅统计当前事件窗口。
-
-### 卡片配置示例
+集成加载时注册脚本。在 HA「设置 → 仪表板 → 资源」添加 `/camera_hub/camera-hub-card.js`，类型选 **JavaScript 模块**。若曾手动复制脚本到 `www/`，避免重复加载旧资源。升级后重启 HA 并刷新浏览器缓存。在仪表板搜索 Camera Hub，或使用手动配置。
 
 ```yaml
 type: custom:camera-hub-card
-device_id: cam-01          # camera-hub 中的设备 ID
-name: 客厅摄像头
-talk_volume: 50           # 麦克风增益百分比
-talk_timeout: 0           # 秒，0 不限
-duration_ms: 300           # 云台按压时长，50-2000ms
-features:                  # 按需渲染，缺省为全部
-  - live                   # 实时画面
-  - ptz                    # 云台方向按钮
-  - talk                   # 对讲（按住说话）
-  - record                 # 录像列表与播放
-  - algo                   # 算法事件
-  - alarm                  # 告警计数
+layout: 2
+device_ids:
+  - "<设备 ID 一>"
+  - "<设备 ID 二>"
+features: [live, ptz, talk, record, algo, alarm]
+duration_ms: 300
+talk_volume: 50
+talk_timeout: 0
 ```
 
-卡片通过 `hass.states` 找到 `device_id` 匹配的摄像头实体与事件传感器，实时画面走 HA 的 `/api/camera_proxy/` 标准代理（其中的 `access_token` 是 HA 摄像头临时令牌，**不是 embed token**）。
+- 单路可用 `device_id`。多路用 `device_ids`，填 Camera Hub 设备 ID。`layout` 支持 1、2、4、8 格，省略时自动选择能容纳所选设备的布局。`features` 控制显示范围，省略时显示全部六项，实际权限由核心校验。
+- 空闲格使用 HA 相机代理的静态图或已停止画面的最后一帧，可能不是当前画面。点选后启动预览，再点当前格停止。打开「多路同看」后逐个点选，已打开的其他画面保持静音。共用控制区跟随当前设备，可切换声音、码流、统计和全屏。隐藏页面或「全部停止」会释放媒体会话。
+- **卡片媒体通道要求 HA 管理员和已配置的设备。** [相机实体](camera.py) 不提供持续流源。卡片通过 HA WebSocket 命令 `camera_hub/media` 转交 WebRTC 信令和对讲数据，浏览器仍需能与媒体端建立 ICE 连接。非小米预览及所有平台录像回放由核心处理，小米实时预览需要本机 go2rtc。
+- 对讲须在安全浏览器环境中授权麦克风，按住说话，松开结束。`talk_volume` 是麦克风增益百分比。`talk_timeout` 单位秒，0 表示卡片不另设时限，平台限制仍有效。云台按压时长 `duration_ms` 为 50–2000 毫秒。
 
-### 实时画面说明
+## 操作和回放
 
-- 若后端返回的是 **RTSP / HTTP-FLV** 地址：HA 的 `stream` 集成会自动转成 HLS。
-- 若返回的是 **go2rtc WebRTC / MSE** 地址：建议安装 go2rtc 集成以获得 WebRTC 播放；否则可能只有快照/无画面。
-- 快照为尽力而为：集成会尝试从流中抓帧，失败时不影响实体可用性。
+[服务定义](services.yaml)中的 `device_id` 均使用 Camera Hub 设备 ID。云台和对讲供人工操作，不要用事件自动触发。
 
-### 部署依赖（录像回放）
+| 操作 | 行为 |
+|---|---|
+| `camera_hub.ptz` | `direction` 选 `up`、`down`、`left`、`right`、`zoom_in`、`zoom_out` 或 `stop`，默认按压 300 毫秒 |
+| `camera_hub.talk` | `on` 为布尔值，分别启动和结束会话。按钮和服务仅发送控制请求，传送麦克风声音请用卡片 |
+| `camera_hub.play_recordings` | 需 `record`。获取平台录像列表，可用 `recording_id` 指定条目。未指定或未匹配时选择首条，列表为空时选中项为空 |
 
-录像回放复用 go2rtc WebRTC 机制：**go2rtc 进程必须能访问录像目录**（同一文件系统或同一 volume）。HAOS 下若 go2rtc 看不到 camera-hub 的 `/data/recordings`，`play` 接口会返回 502，需要在部署层挂载共享目录——这是录像回放唯一的环境依赖。实时画面不受此影响。
+点「刷新录像」后，[集成后端](__init__.py) 只向 `camera_hub_recordings_updated` 发送 `device_id`、`recordings` 和 `playing`。后两项只含筛选后的元数据，**事件不含播放地址、令牌或音频**。在卡片中点选文件才另行发起有权限检查的 WebRTC 协商。核心读取已完成的 MP4，无需向 go2rtc 共享录像目录。`record` 不授予启停录像权限。
 
-## 服务（可在自动化/脚本/开发者工具调用）
+## 部署后检查
 
-> 云台与对讲**仅限人工触发**。虽然 HA 允许在自动化里调用任意服务，但后端会校验操作来源，算法/自动化驱动的执行器动作会被拒绝。
-
-```yaml
-# 云台按压（方向白名单 + 时长上限）
-action: camera_hub.ptz
-data:
-  device_id: cam-01
-  direction: up          # up/down/left/right/zoom_in/zoom_out
-  duration_ms: 300       # 50-2000
-
-# 对讲开 / 关（配对使用，按住开、松开关）
-action: camera_hub.talk
-data:
-  device_id: cam-01
-  on: true
-
-# 读取录像列表并把待播放地址广播给前端卡片
-action: camera_hub.play_recordings
-data:
-  device_id: cam-01
-  recording_id: ""       # 可选，留空选第一条
-```
-
-`play_recordings` 会先读取录像列表，然后**由 HA 后端用嵌入令牌调用** `GET /embed/devices/{id}/recordings/{name}/play` 换取可播放地址（go2rtc WebRTC URL），把 url 放进 `playing.url` 一起广播。卡片订阅 `camera_hub_recordings_updated` 事件拿到 `{device_id, recordings, playing}`，直接用 `playing.url` 播放。载荷**不含令牌**——令牌始终留在 HA 后端，不进浏览器 URL/历史。
-
-后端 400/502/503（文件名非法 / go2rtc 注册流失败 / go2rtc 未配置）或 403（未授权）时，集成优雅降级：事件仍广播录像列表但不带 url，卡片显示「回放暂不可用」占位。
-
-## 真机验证步骤
-
-1. 确认后端 `/api/v1/embed/devices` 用 embed token 可返回设备列表。
-2. 安装集成并重启 HA → 添加集成，填地址与令牌 → 应成功创建实例。
-3. 检查 `Developers Tools → States`：出现 `camera.*`、`sensor.camera_hub_*`、`binary_sensor.camera_hub_baby_cry` 和 `button.camera_hub_*` 实体。
-4. 打开摄像头实体，确认能出画面（或至少快照）。
-5. 把卡片加到仪表板，确认按 features 渲染。
-6. 点云台按钮 → 后端收到一次带 `direction`/`duration_ms` 的 POST。
-7. 按住/松开对讲按钮 → 后端收到两次 `on:true/false` 的 POST。
-8. 点「刷新录像」→ 卡片出现录像列表。
-9. 用无效令牌配置 → 应提示「令牌无效或权限不足」，不产生实体。
-10. 屏蔽某功能（后端返回 403）→ 对应数据降级为空，集成仍可用，日志有 warning。
-
-## 故障排查
-
-- **添加集成提示无法连接**：检查地址是否带错 `/api` 后缀、端口与网络可达性。
-- **提示令牌无效**：确认令牌在 camera-hub Web 里生成且未过期、授权范围包含 `devices`。
-- **没有画面**：检查 `/embed/devices/{id}/stream` 返回的 URL 类型；WebRTC 场景请装 go2rtc 集成。
-- **云台/对讲无反应**：确认后端未屏蔽该功能（403）、执行器人工闸门已按后端要求开启。
-
-## 目录结构
-
-```
-custom_components/camera_hub/
-├── __init__.py          # 入口：客户端/协调器/服务注册/卸载
-├── manifest.json        # 集成元数据（domain=camera_hub, version=1.1.0）
-├── const.py             # 常量、端点、安全限制
-├── api.py               # aiohttp API 客户端（令牌注入/超时/403 降级）
-├── config_flow.py       # 配置流程（含 options）
-├── camera.py            # 摄像头实体
-├── sensor.py            # 事件传感器
-├── binary_sensor.py     # 婴儿哭声辅助提醒
-├── button.py            # 对讲/云台按压按钮
-├── services.yaml        # 服务定义
-├── strings.json         # 字符串
-├── translations/zh.json # 中文翻译
-├── www/camera-hub-card.js # Lovelace 卡片
-├── hacs.json            # HACS 配置
-└── README.md            # 本文档
-```
+1. 先确认设备实体、静态图和事件时间，再用管理员卡片逐路验证预览、监听、切换与停止。静态图失败时检查主码流、FFmpeg 与 `live` 权限。仅实时画面失败时检查 ICE 路由、浏览器编码和转码额度。
+2. 在获准的测试设备上分别确认云台松开即停、对讲实际出声且能结束。回放时核对所选设备、分片音轨和画面。不要用收到列表事件代替播放验证。
+3. 连接失败时核对根地址、端口和证书。401 检查令牌及来源，403 检查设备范围和功能授权。升级时备份旧集成及配置，并确认平台、Python 集成和卡片版本匹配。更多接口细节见[嵌入指南](../../docs/EMBED_CARDS.md)。

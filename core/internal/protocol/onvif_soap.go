@@ -51,15 +51,19 @@ type onvifResponse struct {
 		From  string `xml:"EarliestRecording"`
 		Until string `xml:"LatestRecording"`
 	} `xml:"RecordingInformation"`
-	Media    string `xml:"Capabilities>Media>XAddr"`
-	PTZ      string `xml:"Capabilities>PTZ>XAddr"`
-	Events   string `xml:"Capabilities>Events>XAddr"`
-	Services []struct {
+	Media     string `xml:"Capabilities>Media>XAddr"`
+	PTZ       string `xml:"Capabilities>PTZ>XAddr"`
+	Events    string `xml:"Capabilities>Events>XAddr"`
+	Recording string `xml:"Capabilities>Extension>Recording>XAddr"`
+	Search    string `xml:"Capabilities>Extension>Search>XAddr"`
+	Replay    string `xml:"Capabilities>Extension>Replay>XAddr"`
+	Services  []struct {
 		Namespace string
 		XAddr     string
 	} `xml:"Service"`
 	Profiles   []onvifProfile
 	URI        string `xml:"MediaUri>Uri"`
+	ReplayURI  string `xml:"Uri"`
 	Reference  string `xml:"SubscriptionReference>Address"`
 	Parameters struct {
 		Items []onvifParam `xml:",any"`

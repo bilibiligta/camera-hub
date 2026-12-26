@@ -48,6 +48,7 @@ core/*.test
 # 本地运行数据
 devices.json
 settings.json
+events.db
 record_plans.json
 auth_users.json
 embed_tokens.json

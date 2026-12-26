@@ -12,25 +12,25 @@ import (
 	"camera-hub/internal/protocol"
 )
 
-// 经过设备适配器、WebRTC 入口和中继注册路径。中继重启后应先恢复原流，
-// 再恢复转码流。录像和云台仍可按原始设备 ID 查找同一个媒体源。
-func TestTranscodePreviewAcrossProtocols(t *testing.T) {
-	onvif := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "<trt:GetStreamUri>") {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/soap+xml")
-		_, _ = io.WriteString(w, `<Envelope><Body><GetStreamUriResponse><MediaUri><Uri>rtsp://127.0.0.1/onvif</Uri></MediaUri></GetStreamUriResponse></Body></Envelope>`)
-	}))
-	defer onvif.Close()
+func TestDisabledTranscodeHasNoNativeVideoSlots(t *testing.T) {
+	cfg := model.DefaultConfig()
+	cfg.Transcode.Enabled = false
+	cfg.SettingsFile = t.TempDir() + "/settings.json"
+	cfg.DevicesFile = t.TempDir() + "/devices.json"
+	h, err := NewHub(cfg, NoopPublisher{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if h.transcodeLimiter.TryAcquire() || h.TranscodeUsed() != 0 {
+		t.Fatal("disabled transcoding granted an encoder slot")
+	}
+}
+
+// 小米继续保留原有的转码与重连路径。其余协议见 TestNativeTranscodeAcrossProtocols。
+func TestXiaomiTranscodeRenewal(t *testing.T) {
 	for _, cfg := range []model.DeviceConfig{
-		{Protocol: model.ProtocolRTSP, RTSPURL: "rtsp://127.0.0.1/main"},
-		{Protocol: model.ProtocolONVIF, ONVIFEndpoint: onvif.URL, ONVIFProfile: "profile-1"},
-		{Protocol: model.ProtocolGB28181, GB28181Channel: "video"},
 		{Protocol: model.ProtocolXiaomi, XiaomiDeviceID: "xiaomi://127.0.0.1?did=test"},
-		{Protocol: model.ProtocolXM, RTSPURL: "rtsp://127.0.0.1/xm"},
 	} {
 		t.Run(string(cfg.Protocol), func(t *testing.T) {
 			cfg.ID, cfg.Enabled, cfg.TranscodeH264 = "hall-"+string(cfg.Protocol), true, true

@@ -47,6 +47,27 @@ test('all authenticated requests stay on the local API, including playback and t
   }
 });
 
+test('camera authentication and transcode failures use fixed categories without ending the user session',async()=>{
+  const {api,respond,expired}=client();
+  for(const code of ['device_auth','transcode_busy','untrusted']){
+    respond(()=>new Response(JSON.stringify({code,error:'private_detail'}),{status:502}));
+    await assert.rejects(api.webrtcSignal('hall','offer',undefined,'main',undefined,1),e=>
+      e.status===502 && !e.message.includes('private_detail') && e.mediaCode===(code==='untrusted'?'':code));
+  }
+  assert.equal(expired(),0);
+});
+
+test('archive negotiation stays on authenticated camera route and rejects untrusted archive indices',async()=>{
+  const {api,calls}=client();
+  await api.webrtcSignal('hall','offer',undefined,'main',undefined,3);
+  assert.equal(calls[0].url,'/api/v1/devices/hall/archive-play?index=3');
+  assert.equal(calls[0].opts.method,'POST');
+  for(const invalid of [0,9,'1&src=other',-1,1.5]){
+    await assert.rejects(api.webrtcSignal('hall','offer',undefined,'main',undefined,invalid));
+  }
+  assert.equal(calls.length,1);
+});
+
 test('stale media or logout response cannot end a newer session',async()=>{
   const {api,respond,expired} = client();
   const delays = [];
@@ -67,6 +88,23 @@ test('login returns the session to the active dialog without storing it',async()
   respond(()=>new Response(JSON.stringify({token:'new-session'})));
   assert.equal((await api.login('example','example')).token,'new-session');
   assert.equal(api.getToken(),'test-only');
+});
+
+test('algorithm requests always preserve explicit camera assignments, including an empty selection', async () => {
+  const {api,calls} = client();
+  for (const targets of [{first:['local-motion'], second:['local-sound']}, {}]) {
+    await api.saveAlgorithm({enabled: !!Object.keys(targets).length, targets, confidence: .73});
+    assert.deepEqual(JSON.parse(calls.at(-1).opts.body).targets, targets);
+  }
+});
+
+test('partial recording edits send the chosen time window without resetting the stream profile', async()=>{
+  const {api,calls}=client();
+  await api.saveRecordPolicy('hall',{eventRecording:true, eventWindowEnabled:true, eventPreSeconds:0, eventPostSeconds:300, segmentMinutes:10});
+  const value=JSON.parse(calls.at(-1).opts.body);
+  assert.deepEqual([value.event_recording, value.event_window_enabled, value.event_pre_seconds, value.event_post_seconds, value.segment_minutes],
+    [true,true,0,300,10]);
+  assert.equal(value.profile,undefined);
 });
 
 test('recording changes use one partial update and preserve unrelated settings',async()=>{

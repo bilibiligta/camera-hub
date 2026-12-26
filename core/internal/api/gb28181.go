@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/gb28181"
+	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 )
@@ -61,7 +65,7 @@ func (s *Server) handleGB28181Status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.gb28181.Status())
 }
 
-// handleGB28181Play 发起国标点流，并把结果流注册进 go2rtc。
+// handleGB28181Play 将国标目录预览接到内置媒体会话。
 // 安全约束：仅建立视频播放会话；需要管理员人工会话，不接受设备或算法事件触发。
 func (s *Server) handleGB28181Play(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -88,13 +92,37 @@ func (s *Server) handleGB28181Play(w http.ResponseWriter, r *http.Request) {
 		handleError(w, model.ErrNotFound)
 		return
 	}
+	if signal {
+		offer := readPreviewOffer(w, r)
+		if offer == nil {
+			return
+		}
+		provider, ok := s.gb28181.(protocol.GBMediaProvider)
+		if !ok {
+			handleError(w, model.ErrUnsupported)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+		defer cancel()
+		stream, err := s.hub.gbPreview.Open(ctx, channelID, func(ctx context.Context) (*media.Input, error) {
+			return provider.OpenNative(ctx, channelID)
+		})
+		if err != nil {
+			writeError(w, http.StatusBadGateway, errors.New("国标点流或关键帧接收失败"))
+			return
+		}
+		answer, err := stream.Answer(ctx, offer, media.PreviewOptions{Limiter: s.hub.transcodeLimiter})
+		if err != nil || len(answer) == 0 || len(answer) > maxSDP {
+			writeError(w, http.StatusBadGateway, errors.New("国标预览协商失败"))
+			return
+		}
+		diagnostics.RecordAction(diagnostics.ActionPreview)
+		writePreviewAnswer(w, answer)
+		return
+	}
 	url, err := s.gb28181.Play(r.Context(), channelID)
 	if err != nil {
 		handleError(w, err)
-		return
-	}
-	if signal {
-		s.signalStream(w, r, "gb28181-"+channelID)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "url": url})

@@ -24,7 +24,6 @@ type XMAdapter struct {
 	*RTSPAdapter
 	endpoint, user, password string
 	channel                  int
-	dial                     func(context.Context, string, string) (net.Conn, error)
 	life                     context.Context
 	cancel                   context.CancelFunc
 	mu                       sync.Mutex
@@ -40,15 +39,14 @@ type xmMove struct {
 	timer   *time.Timer
 }
 
-func NewXMAdapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTCClient) *XMAdapter {
-	rtsp := NewRTSPAdapter(cfg, go2rtc)
+func NewXMAdapter(cfg model.DeviceConfig, client *http.Client, _ *Go2RTCClient) *XMAdapter {
+	return newXMAdapter(cfg, nativeOptions{client: client})
+}
+
+func newXMAdapter(cfg model.DeviceConfig, opts nativeOptions) *XMAdapter {
+	rtsp := newRTSPAdapter(cfg, opts)
 	life, cancel := context.WithCancel(context.Background())
 	a := &XMAdapter{RTSPAdapter: rtsp, user: cfg.Username, password: cfg.Password, channel: cfg.XMChannel, life: life, cancel: cancel}
-	if client != nil {
-		if tr, ok := client.Transport.(*http.Transport); ok {
-			a.dial = tr.DialContext
-		}
-	}
 	address := strings.TrimSpace(cfg.XMEndpoint)
 	if u, err := url.Parse(rtsp.source); err == nil {
 		if address == "" {
@@ -177,7 +175,7 @@ func (a *XMAdapter) Talk(ctx context.Context, on bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !on {
-		return a.stopTalkLocked()
+		return a.stopTalkLocked(true)
 	}
 	if a.talk != nil || a.move != nil {
 		return model.ErrConflict
@@ -214,16 +212,35 @@ func (a *XMAdapter) Talk(ctx context.Context, on bool) error {
 	return nil
 }
 
-func (a *XMAdapter) stopTalkLocked() error {
+const xmTalkSamples = 320 // 40 ms，8 kHz 单声道。
+
+func writeXMTalkBlock(ctx context.Context, s *xmSession, data []byte) error {
+	var block [8 + xmTalkSamples]byte
+	block[2], block[3], block[4], block[5] = 1, 0xfa, 14, 2
+	binary.LittleEndian.PutUint16(block[6:], xmTalkSamples)
+	n := copy(block[8:], data)
+	for i := 8 + n; i < len(block); i++ {
+		block[i] = 0xd5 // G.711 A-law 静音
+	}
+	return s.write(ctx, xmTalkAudio, block[:])
+}
+
+func (a *XMAdapter) stopTalkLocked(flush bool) error {
 	s := a.talk
 	if s == nil {
 		return nil
 	}
 	a.talk = nil
+	tail := a.pending
 	a.pending = nil
 	defer s.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	if flush && len(tail) > 0 {
+		if err := writeXMTalkBlock(ctx, s, tail); err != nil {
+			return err
+		}
+	}
 	return s.sendJSON(ctx, xmTalk, a.talkBody(s, "Stop"))
 }
 
@@ -239,27 +256,23 @@ func (a *XMAdapter) WriteTalkAudio(ctx context.Context, alaw []byte) error {
 	if a.talk == nil {
 		return model.ErrDisabled
 	}
-	const samples = 320 // 40 ms，8kHz，单声道。
 	a.pending = append(a.pending, alaw...)
-	var block [8 + samples]byte
-	block[2], block[3], block[4], block[5] = 1, 0xfa, 14, 2
-	binary.LittleEndian.PutUint16(block[6:], samples)
-	for len(a.pending) >= samples {
-		copy(block[8:], a.pending[:samples])
-		if err := a.talk.write(ctx, xmTalkAudio, block[:]); err != nil {
+	for len(a.pending) >= xmTalkSamples {
+		if err := writeXMTalkBlock(ctx, a.talk, a.pending[:xmTalkSamples]); err != nil {
 			a.talk.Close()
 			a.talk = nil
 			a.pending = nil
 			return err
 		}
-		a.pending = a.pending[samples:]
+		a.pending = a.pending[xmTalkSamples:]
 	}
 	return nil
 }
 
 func (a *XMAdapter) Close() error {
+	mediaErr := a.RTSPAdapter.Close()
 	a.cancel()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return errors.Join(a.stopMoveLocked(), a.stopTalkLocked())
+	return errors.Join(mediaErr, a.stopMoveLocked(), a.stopTalkLocked(false))
 }

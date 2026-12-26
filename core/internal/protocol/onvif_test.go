@@ -39,7 +39,7 @@ func TestSourceURLRequestsUnicastRTSP(t *testing.T) {
 		Protocol:      model.ProtocolONVIF,
 		ONVIFEndpoint: server.URL,
 		ONVIFProfile:  "profile-1",
-	}, server.Client(), nil)
+	}, loopbackClient(t), nil)
 	uri, err := adapter.SourceURL(context.Background())
 	if err != nil {
 		t.Fatalf("SourceURL() error = %v", err)
@@ -80,21 +80,11 @@ func respondONVIF(w http.ResponseWriter, body string) {
 }
 
 func TestONVIFServiceDiscoveryAndProfile(t *testing.T) {
-	var capabilities, profiles, streams, registered, moves, stops atomic.Int32
+	var capabilities, profiles, streams, resolved, moves, stops atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/streams" {
-			if r.Method != http.MethodPut || r.URL.Query().Get("name") != "camera1" {
-				t.Error("wrong go2rtc request")
-			}
-			u, err := url.Parse(r.URL.Query().Get("src"))
-			if err != nil || u.Host != "127.0.0.1:8554" || u.User.Username() != "cam&user" || u.RawQuery != "a=1&b=2" {
-				t.Error("incorrect RTSP registration")
-				return
-			}
-			if p, _ := u.User.Password(); p != "x@:#/?!" {
-				t.Error("bad userinfo escaping")
-			}
-			registered.Add(1)
+		if r.Method != http.MethodPost {
+			t.Error("unexpected relay registration")
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -148,14 +138,29 @@ func TestONVIFServiceDiscoveryAndProfile(t *testing.T) {
 	adapter := NewONVIFAdapter(model.DeviceConfig{
 		ID: "camera1", ONVIFEndpoint: server.URL + "/device", Username: "cam&user", Password: "x@:#/?!",
 		Capabilities: model.Capabilities{PTZ: true},
-	}, server.Client(), &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client()})
+	}, loopbackClient(t), &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client()})
+	defer adapter.Close()
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
 			stream, err := adapter.StreamURL(t.Context())
-			if err != nil || stream != server.URL+"/webrtc/camera1" {
-				t.Errorf("StreamURL failed: %v", err)
+			if err != nil || stream != "/api/v1/devices/"+adapter.Device().ID+"/webrtc?profile=main" {
+				t.Error("expected only the platform preview route")
 			}
+			raw, err := adapter.SourceURL(t.Context())
+			if err != nil {
+				t.Error("native source resolution failed")
+				return
+			}
+			u, err := url.Parse(raw)
+			if err != nil || u.Host != "127.0.0.1:8554" || u.User.Username() != "cam&user" || u.RawQuery != "a=1&b=2" {
+				t.Error("native source changed the selected host, user or query")
+				return
+			}
+			if p, _ := u.User.Password(); p != "x@:#/?!" {
+				t.Error("bad userinfo escaping")
+			}
+			resolved.Add(1)
 		})
 	}
 	for _, cmd := range []model.PTZCommand{
@@ -173,7 +178,7 @@ func TestONVIFServiceDiscoveryAndProfile(t *testing.T) {
 	if adapter.Device().StreamURL != "" {
 		t.Error("StreamURL modified shared device state")
 	}
-	if capabilities.Load() != 1 || profiles.Load() != 1 || streams.Load() != 4 || registered.Load() != 4 || moves.Load() != 2 || stops.Load() != 1 {
+	if capabilities.Load() != 1 || profiles.Load() != 1 || streams.Load() != 4 || resolved.Load() != 4 || moves.Load() != 2 || stops.Load() != 1 {
 		t.Error("unexpected service call counts")
 	}
 	if !errors.Is(adapter.Audio(t.Context(), true), model.ErrUnsupported) {
@@ -194,7 +199,7 @@ func TestONVIFGetServicesFallbackAndFault(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	adapter := NewONVIFAdapter(model.DeviceConfig{ONVIFEndpoint: server.URL}, server.Client(), nil)
+	adapter := NewONVIFAdapter(model.DeviceConfig{ONVIFEndpoint: server.URL}, loopbackClient(t), nil)
 	if _, err := adapter.SourceURL(t.Context()); !errors.Is(err, model.ErrInvalidCredentials) || strings.Contains(err.Error(), "secret-value") {
 		t.Errorf("unexpected fault %v", err)
 	}
@@ -209,7 +214,7 @@ func TestONVIFDoesNotForwardCredentials(t *testing.T) {
 		http.Redirect(w, r, "/redirect", http.StatusTemporaryRedirect)
 	}))
 	defer server.Close()
-	adapter := NewONVIFAdapter(model.DeviceConfig{ONVIFEndpoint: server.URL + "?secret=value", Username: "camera", Password: "test"}, server.Client(), nil)
+	adapter := NewONVIFAdapter(model.DeviceConfig{ONVIFEndpoint: server.URL + "?secret=value", Username: "camera", Password: "test"}, loopbackClient(t), nil)
 	if _, err := adapter.SourceURL(t.Context()); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Error("redirect must fail without exposing request URL")
 	}
@@ -269,7 +274,7 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	adapter := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFEndpoint: server.URL + "/device"}, server.Client(), nil)
+	adapter := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFEndpoint: server.URL + "/device"}, loopbackClient(t), nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	events, err := adapter.Events(ctx)
@@ -322,7 +327,7 @@ func TestONVIFUnsupportedTopicsStillReceivesEvents(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	a := NewONVIFAdapter(model.DeviceConfig{ID: "sample", ONVIFEndpoint: server.URL + "/device"}, server.Client(), nil)
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "sample", ONVIFEndpoint: server.URL + "/device"}, loopbackClient(t), nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	events, err := a.Events(ctx)

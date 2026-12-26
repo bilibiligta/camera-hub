@@ -1,202 +1,54 @@
-# 可嵌入摄像头卡片：接入 Home Assistant 与其它程序
+# 嵌入卡片与受限接口
 
-本文档说明如何把 camera-hub 的摄像头能力（实时画面、云台、对讲、录像回放、算法、告警）封装成卡片，供 Home Assistant 或其它前端程序调用，并**按需屏蔽功能**。
+在 Home Assistant 中使用[自定义集成与仪表板卡片](../custom_components/camera_hub/README.md)。集成在 HA 后端保管令牌。独立网页可使用下面的嵌入页或 Web Component，但浏览器能接触调用方提供的令牌，只适用于受信页面。
 
-> 平台是增强层：本卡片能力失效时，摄像头本体的厂商客户端与本地 RTSP 仍可用。
+## 创建和限制授权
 
----
+1. 管理员进入 Camera Hub「设置 → Home Assistant 接入」。填写核心实际看到的 HA 来源 IP 和设备 ID 列表，多台用英文逗号分隔。经反向代理时填直接连接核心的代理来源，并在代理限制访问。核心不信任转发头中的客户端地址。
+2. 网页默认授予 `live`，其余功能按需勾选。创建后只显示一次明文，直接填入 HA 集成配置，然后清除显示。平台保存加盐摘要。请保护 HA 配置和备份，切勿将令牌写入卡片 YAML、命令行、截图或日志。
+3. 在「管理令牌」撤销不用的授权。撤销后新请求会被拒绝，已有会话请另行关闭。更换令牌时先核对设备范围、静态图和所需操作。
 
-## 0. 一句话选择
+程序管理令牌使用管理员登录会话。`GET` 和 `POST /api/v1/embed/tokens` 分别列出和创建授权，`DELETE /api/v1/embed/tokens/{id}` 撤销。创建参数为 `name`、`features`、`ip_allowlist`、`device_ids` 和可选的 `ttl_seconds`。来源白名单必填，支持 IP 或 CIDR。API 的空设备列表代表所有设备，建议显式列出。未指定正有效期时授权长期有效。
 
-| 你的场景 | 用哪个形态 | 令牌谁保管 | 是否每次输入 |
-|---|---|---|---|
-| **Home Assistant**（推荐） | HA 原生集成 `custom_components/camera_hub` | HA 的 config entry | ❌ 配置一次，终身免输 |
-| HA 内想自定义卡片 | 集成自带的 Lovelace 卡片 `www/camera-hub-card.js` | HA 后端 | ❌ 不接触令牌 |
-| 脱离 HA 的独立页面 | iframe 页 `web/embed.html` | 调用方自己（URL 参数） | ⚠️ 配置一次 |
-| 任意前端框架 | Web Component `web/camera-hub-card.js` | 调用方自己（属性） | ⚠️ 配置一次 |
+## HA 的媒体通道
 
-**关键结论**：只要卡片跑在 HA 里，走"配置一次、直接调用"——令牌只在"添加集成"时填一次，存在 HA 后端，前端卡片通过 HA 的实体/服务调用，全程不碰令牌。只有脱离 HA 独立嵌入时，才由调用方自己保管令牌。
+- 复制 `custom_components/camera_hub/`，重启 HA 并添加集成。平台根地址无需 `/api` 后缀，连接验证需要 `live`。在仪表板添加 JavaScript 模块资源 `/camera_hub/camera-hub-card.js`。更新加载项后仍需独立更新集成。
+- 单路填 `device_id`，多路填 `device_ids`，`layout` 可选 1、2、4、8。空闲格按需显示 HA 相机静态图，点选才建立实时连接。「多路同看」允许逐路打开，其他格保持静音，共用控制区只操作当前设备。
+- [相机实体](../custom_components/camera_hub/camera.py) 通过后端请求 JPEG。核心[静态图缓存](../core/internal/api/embed_snapshot.go)按设备和适配器合并并发抓图，最多同时生成两张，成功结果在内存保留约 1 分钟。抓图仍需短暂读取主流并解码一帧，不建立 WebRTC 会话。静态图可能滞后。
+- 卡片的 `camera_hub/media` WebSocket 命令要求 HA 管理员且设备已配置。HA 后端转交 SDP 和对讲音频，浏览器通过 WebRTC 接收实时媒体。原生设备使用核心的 ICE 连接，小米实时预览另需 go2rtc。
+- `camera_hub.play_recordings` 刷新平台录像列表。`camera_hub_recordings_updated` 只带 `device_id`、`recordings`、`playing` 的元数据，不含播放地址、令牌或音频。点选文件后，卡片用文件名发起新的授权协商。核心直接读取已完成的 MP4，所有设备的录像回放都无需让 go2rtc 访问录像目录。
 
----
+## 独立嵌入
 
-## 1. 先在 camera-hub 生成嵌入令牌
+[嵌入页](../web/embed.html) 的查询参数和 [Web Component](../web/camera-hub-card.js) 的属性同名。独立页面加载 `/camera-hub-card.js`，使用 `camera-hub-card` 元素。保留同目录下的 `js/embed-core.js` 和 `js/webrtc-player.js`。HA 卡片使用不同脚本，两者不要在同一页面重复注册。
 
-无论哪种形态，都需要一个**嵌入令牌**（embed token）。它与管理员密码是两套凭据：嵌入令牌只能访问受限的 `/api/v1/embed/` 接口，且只开放你勾选的功能。
-
-**生成方式**（管理员会话）：
-
-```bash
-# 创建令牌：勾选你允许外部程序使用的功能
-curl -X POST http://<HA主机>:8020/api/v1/embed/tokens \
-  -H 'Authorization: Bearer <管理员会话token>' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name": "HA 集成用",
-    "features": ["live","ptz","talk","record","algo","alarm"],
-    "ip_allowlist": ["192.168.1.0/24"],
-    "device_ids": []
-  }'
-```
-
-- `features`：允许的功能，可选 `live`（实时画面/设备列表）、`ptz`（云台）、`talk`（对讲）、`record`（录像列表+回放）、`algo`（算法事件）、`alarm`（告警事件）
-- `ip_allowlist`：来源 IP 白名单（支持 CIDR）。**HA 集成场景下填 HA 主机的 IP**（请求由 HA 后端发出）。若 HA 经反向代理访问，填代理 IP（后端刻意不信任 `X-Forwarded-For`，防伪造绕过）
-- `device_ids`：留空 `[]` 表示允许全部设备；填 ID 列表则只允许这些设备
-- 返回的**明文令牌只显示这一次**，请立即复制保存。令牌只存 sha256+盐摘要（文件 0600），之后无法再取回明文
-
-> ⚠️ **必须一次性勾选全部需要的 features**：后端 `/devices` 接口需要 `live`、`/events` 需要 `algo` 或 `alarm`。若令牌没勾 `live`，HA 配置页验证连接会失败（403）。
-
-管理接口：
-- `GET /api/v1/embed/tokens` — 令牌列表（不含明文/摘要）
-- `DELETE /api/v1/embed/tokens/{id}` — 撤销令牌（立即生效）
-
----
-
-## 2. 形态一：Home Assistant 原生集成（推荐）
-
-### 2.1 安装
-
-把本仓库的 `custom_components/camera_hub/` 目录复制到 HA 配置目录：
-
-```
-<config>/custom_components/camera_hub/
-```
-
-或用 HACS：添加自定义仓库 → 分类选 Integration → 搜索 Camera Hub → 安装。重启 HA。
-
-### 2.2 配置（一次）
-
-**设置 → 设备与服务 → 添加集成 → 搜索 "Camera Hub"**：
-
-- **Host**：camera-hub 根地址，如 `http://192.168.1.10:8020`
-- **Embed token**：第 1 节生成的明文令牌
-- **Scan interval**：轮询间隔（分钟，默认 10）
-
-提交时 HA 会请求 `/api/v1/embed/devices` 验证地址与令牌。成功后令牌存入 config entry，前端不再接触。
-
-### 2.3 得到的实体与服务
-
-- **Camera 实体**：每台设备一个 `camera.<name>`，实时画面走 WebRTC
-- **Sensor 实体**：最近事件、事件总数
-- **Button 实体**：对讲开/关、云台六方向（按压式，单次 300ms）
-- **服务**：
-  - `camera_hub.ptz`（device_id, direction, duration_ms）
-  - `camera_hub.talk`（device_id, on）
-  - `camera_hub.play_recordings`（device_id, recording_id）
-
-### 2.4 在仪表盘加卡片
-
-集成自带 Lovelace 卡片 `<config>/custom_components/camera_hub/www/camera-hub-card.js`：
-
-1. HA → 设置 → 仪表盘 → 资源 → 添加资源：
-   - URL：`/local/camera-hub-card.js`（把 `www/camera-hub-card.js` 复制到 `<config>/www/`）
-   - 类型：JavaScript 模块
-2. 编辑仪表盘 → 添加卡片 → 手动 → 自定义 `camera-hub-card`：
-
-```yaml
-type: custom:camera-hub-card
-device: device-YOUR_YARD
-features:
-  - live
-  - ptz
-  - talk
-  - record
-  - algo
-  - alarm
-```
-
-卡片只渲染 `features` 里列出的功能块；未列出的不出现。它只通过 HA 的 `hass.callService` / `hass.states` 交互，**不接触令牌**。
-
----
-
-## 3. 形态二：iframe 独立嵌入页
-
-脱离 HA 的页面（或尚未装 HA 集成时）可直接用 iframe：
-
-```html
-<iframe
-  src="http://192.168.1.10:8020/embed.html?token=<embed-token>&device=device-YOUR_YARD&features=live,ptz,talk,record,algo,alarm&theme=auto"
-  style="width:100%;min-height:620px;border:0">
-</iframe>
-```
-
-**URL 参数**：
-
-| 参数 | 说明 |
+| 参数或属性 | 用途 |
 |---|---|
-| `token` | 嵌入令牌（明文）。独立嵌入时由调用方保管 |
-| `device` | 设备 ID |
-| `features` | 逗号分隔的功能列表；省略=全部，空串=不渲染任何块 |
-| `theme` | `auto` / `light` / `dark` |
-| `base` | API 基址，默认相对路径 |
+| `device` | Camera Hub 设备 ID，省略时尝试使用首台获授权设备 |
+| `features` | 用逗号分隔 `live`、`ptz`、`talk`、`record`、`algo`、`alarm`。省略显示全部，空串不显示功能块 |
+| `theme` | `auto`、`light` 或 `dark` |
+| `base` | API 根地址，同源部署留空。只允许受信目标 |
+| `token` | 独立调用方提供的嵌入令牌。查询参数可能留在浏览历史、代理日志和来源信息中，组件属性也可被页面脚本读取 |
 
-> v1.7.31 起移除 `demo` 参数：嵌入页一律请求真实后端，未连接时显示错误态而不是占位数据。
+优先让受信后端保管长期令牌。不要把长期凭据放进 iframe 地址。独立页面的 `features` 只控制显示，服务器仍校验权限。点选实时画面或录像会触发 WebRTC 协商。[独立页面的对讲按钮](../web/js/embed-core.js)当前只发送会话开关，完整的麦克风音频上行请使用平台预览或 HA 卡片。
 
-> ⚠️ token 走 URL 会留在浏览器历史/Referer。**在 HA 里请用形态一**，不要直接在 HA 的 iframe 卡片里带 token——HA 集成会由后端代理注入令牌，规避这个问题。
+## API 速查
 
----
+以下路径相对 `/api/v1/embed`。请求通过 `Authorization` 头使用 Bearer 认证。401 请查令牌、有效期和来源，403 请查设备范围和功能授权。接口以路径中的设备 ID 为准，列表按授权范围过滤。
 
-## 4. 形态三：Web Component（任意前端）
+| 方法和路径 | 权限 | 数据与用途 |
+|---|---|---|
+| `GET /devices` | `live` | 授权设备与能力。媒体入口字段不可用作 HA 连续流源 |
+| `GET /devices/{id}/snapshot` | `live` | 主码流单帧 JPEG |
+| `GET /devices/{id}/stream` | `live` | 预览入口信息，仍需认证并协商媒体 |
+| `POST /devices/{id}/webrtc` | `live` | 提交只接收媒体的 SDP，返回 SDP 应答。`profile` 可为 `main` 或 `sub` |
+| `POST /devices/{id}/ptz` | `ptz` | 方向、`duration_ms` 或 `stop`。按压 50–2000 毫秒 |
+| `POST /devices/{id}/talk` | `talk` | 开关可用布尔字段 `on`。发送音频需同一 `session` 下的 `start`、`audio`、`stop` |
+| `GET /devices/{id}/recordings` | `record` | 录像元数据，可能包含相对入口。HA 事件另行筛选字段 |
+| `GET /devices/{id}/recordings/{name}/play` | `record` | 返回回放协商入口，不能直接作为播放器媒体源 |
+| `POST /devices/{id}/recordings/{name}/webrtc` | `record` | 重新校验设备和文件，协商平台录像回放 |
+| `GET /events` | `alarm` 或 `algo` | 最近事件窗口内获授权的记录，最多 200 条 |
+| `GET / PUT /devices/{id}/record_control` | `record_control` | 读取录像状态或启停录像，需满足核心策略 |
+| `GET / PUT /devices/{id}/analysis_control` | `analysis_control` | 读取、暂停或恢复已为该设备选中的分析任务 |
 
-在任意前端页面引入一个 JS，即可用自定义标签：
-
-```html
-<script src="http://192.168.1.10:8020/camera-hub-card.js"></script>
-
-<camera-hub-card
-  device="device-YOUR_YARD"
-  features="live,ptz,talk,record"
-  token="<embed-token>"
-  theme="auto">
-</camera-hub-card>
-```
-
-**属性**：`device`、`features`、`token`、`base`、`theme`，语义与 iframe 参数一致。卡片用 Shadow DOM 封装样式，不污染宿主页面；支持 `--ch-*` CSS 变量覆盖主题。
-
-> v1.7.31 起移除 `demo` 属性与 `web/embed-demo.html` 演示页：组件只连真实后端。
-
----
-
-## 5. 受限 API 接口（供自定义程序直接调用）
-
-所有 `/api/v1/embed/` 接口用 `Authorization: Bearer <embed-token>` 鉴权，功能被屏蔽返回 403、令牌/IP 无效返回 401：
-
-| 方法 | 路径 | 需要的功能 | 返回 |
-|---|---|---|---|
-| GET | `/embed/devices` | `live` | 设备数组（含 id/name/protocol/stream_url/capabilities） |
-| GET | `/embed/devices/{id}/stream` | `live` | `{url, profile}`（go2rtc WebRTC 地址） |
-| POST | `/embed/devices/{id}/ptz` | `ptz` | body `{direction, duration_ms}`；direction 支持 up/down/left/right/zoom_in/zoom_out/stop |
-| POST | `/embed/devices/{id}/talk` | `talk` | body `{on}` 或 `{action:"start"\|"stop"}` |
-| GET | `/embed/devices/{id}/recordings` | `record` | 录像数组（含 play_url 相对路径） |
-| GET | `/embed/devices/{id}/recordings/{name}/play` | `record` | `{url, profile:"record", ...}`（可播放的 WebRTC 地址） |
-| GET | `/embed/events` | `algo` 或 `alarm` | 事件数组 |
-
-**执行器安全**：云台/对讲虽由 embed token 鉴权，但仍复用 core 的 `SafetyState`——一键安全停、时长硬上限（50~2000ms）、按压式语义都不可绕过。算法事件永不驱动执行器。
-
-**录像回放的环境依赖**：`/play` 会把本地 MP4 注册成 go2rtc 流，**要求 go2rtc 进程能访问录像目录**（同一文件系统或同一 volume）。HAOS 下若 go2rtc 看不到 camera-hub 的 `/data/recordings`，需部署层挂载共享目录；否则 `/play` 返回 502。
-
----
-
-## 6. 安全边界汇总
-
-- 嵌入令牌只存 sha256+盐摘要（文件 0600），明文仅创建时回显一次
-- 来源 IP 只取 TCP 对端，不信任代理头（防伪造绕过）
-- 功能门控：每个接口检查对应 feature，未授权功能返回 403
-- 设备范围：令牌可限定 device_ids，越权返回 403
-- 令牌不进 URL（HA 场景）、不进 localStorage、不进日志、不回显到前端
-- 录像回放有路径穿越防护（禁 `..` 与路径分隔符，校验仍在录像根目录内）
-- 执行器按压式 + 硬上限 + 安全停不可绕过
-
----
-
-## 7. 真机验证清单（HA 集成部分需在 HA 环境完成）
-
-1. 生成全 features 的 embed token，IP 白名单填 HA 主机 IP
-2. 复制 `custom_components/camera_hub/` 到 HA 配置目录，重启 HA
-3. 添加集成，填地址+令牌，验证通过
-4. 仪表盘加载 `camera-hub-card.js`，添加卡片
-5. 看实时画面是否出图
-6. 按压云台方向键 + 松开，确认转动与即停
-7. 对讲按住/松开，确认音频链路
-8. 点录像项，确认回放地址可播（注意 go2rtc 需能访问录像目录）
-9. 看告警/算法事件 sensor 是否更新
-10. 撤销令牌，确认所有功能立即失效（403 降级）
+两个控制接口写入时使用布尔字段 `enabled`。查看录像或事件不会授予控制权限。安全停用和设备能力限制仍然生效。请分别验证授权范围、静态图、实时画面、实际出声、松开停止和录像回放。接口细节见[嵌入处理器](../core/internal/api/embed_api.go)与[控制处理器](../core/internal/api/embed_control.go)。

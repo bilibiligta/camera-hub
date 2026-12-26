@@ -121,7 +121,7 @@ func main() {
 	}
 	var gbService *gb28181.Service
 	if cfg.GB28181.Enabled {
-		gbService, err = gb28181.NewService(cfg.GB28181, hub.Go2RTC(), hub)
+		gbService, err = gb28181.NewService(cfg.GB28181, nil, hub)
 		if err != nil {
 			log.Printf("初始化 GB28181 服务失败: %v", err)
 			gbService = nil

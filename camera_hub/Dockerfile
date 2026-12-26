@@ -26,7 +26,7 @@ FROM ${BUILD_FROM}
 COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 COPY --from=package /out/ /opt/camera-hub/bin/
 RUN set -eu; \
-    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng; \
+    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng python3 py3-opencv py3-numpy; \
     mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
       getent group abc >/dev/null || addgroup -S -g 1000 abc; \
@@ -36,6 +36,7 @@ RUN set -eu; \
 RUN set -eu; for voice in cmn en-us; do printf '你好 hello' | espeak-ng -v "$voice" -b 1 --stdin --stdout | ffmpeg -v error -i pipe:0 -f null -; done
 COPY relay-local.yaml /opt/camera-hub/relay-local.yaml
 COPY run.sh /opt/camera-hub/run.sh
+COPY vision/worker.py /opt/camera-hub/vision/worker.py
 COPY web/ /opt/camera-hub/web/
 RUN sed -i 's/\r$//' /opt/camera-hub/run.sh && chmod +x /opt/camera-hub/run.sh
 CMD ["/opt/camera-hub/run.sh"]

@@ -8,6 +8,9 @@
     { key: 'human', label: '人形识别', icon: 'human', level: 'alert', desc: '识别到人形轮廓' },
     { key: 'sound', label: '声音检测', icon: 'sound', level: 'normal', desc: '检测到异常音量' },
     { key: 'area_intrusion', label: '区域入侵', icon: 'intrusion', level: 'alert', desc: '进入自定义警戒区域' },
+    { key: 'video_tamper', label: '视频遮挡', icon: 'camera', level: 'alert', desc: '设备报告镜头或画面可能被遮挡' },
+    { key: 'face_recognized', label: '人脸识别', icon: 'bell', level: 'normal', desc: '与本地登记样本相似' },
+    { key: 'baby_face_covered', label: '婴儿面部遮挡', icon: 'baby', level: 'alert', desc: '疑似婴儿面部遮挡，请人工确认' },
     { key: 'baby_cry', label: '婴儿哭声', icon: 'baby', level: 'alert', desc: '疑似哭声提醒' },
     { key: 'line_cross', label: '越线侦测', icon: 'line', level: 'normal', desc: '跨越自定义警戒线' },
     { key: 'loiter', label: '逗留侦测', icon: 'loiter', level: 'normal', desc: '区域内停留超时' }

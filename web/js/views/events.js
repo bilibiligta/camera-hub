@@ -6,10 +6,13 @@
   var u = CH.ui;
   var typeFilter = 'all', deviceFilter = '', sourceFilter = '';
   var unsubscribe, unsubscribeStatus;
+  var historyRows = null, cursor = '', previous = [], requestId = 0;
 
   function localDetection(e) {
     var detector = e.Data && e.Data.detector;
     return (detector === 'local-cry' && e.Type === 'baby_cry') || (detector === 'local-motion' && e.Type === 'motion') ||
+      (detector === 'local-human' && e.Type === 'human') || (detector === 'local-face' && e.Type === 'face_recognized') ||
+      (detector === 'local-baby-cover' && e.Type === 'baby_face_covered') ||
       (detector === 'local-sound' && e.Type === 'sound');
   }
 
@@ -17,7 +20,8 @@
     var data = e.Data || {};
     var parts = [];
     if (localDetection(e)) {
-      parts.push(e.Type === 'baby_cry' ? '本地哭声分类 · 请人工查看确认' : e.Type === 'motion' ? '本地灰度帧差' : '本地音量检测');
+      parts.push({baby_cry:'本地哭声分类 · 请人工查看确认', motion:'本地灰度帧差', sound:'本地音量检测',
+        human:'本地人形侦测', face_recognized:'本地登记人脸匹配', baby_face_covered:'本地婴儿面部遮挡检测'}[e.Type]);
       if (Number.isFinite(data.score) && data.score >= 0 && data.score <= 1) {
         parts.push('检测得分 ' + Math.round(data.score * 100) + '%');
       }
@@ -45,7 +49,7 @@
   function eventItem(e) {
     var t = CH.store.eventType(e.Type) || {label: e.Type, icon: 'bell'};
     var device = CH.store.state.devices.find(function (d) { return d.ID === e.DeviceID; });
-    var title = e.Type === 'baby_cry' ? '疑似哭声提醒' : t.label;
+    var title = e.Type === 'baby_cry' ? '疑似哭声提醒' : e.Type === 'baby_face_covered' ? '疑似婴儿面部遮挡' : t.label;
     return '<div class="event-item' + (t.level === 'alert' ? ' is-alert' : '') + '">' +
       '<span class="event-icon">' + CH.icon(t.icon) + '</span>' +
       '<div class="event-main"><div class="event-title">' + u.esc(title) + ' · 请人工查看确认</div>' +
@@ -85,7 +89,7 @@
       if (native.size) parts.push('设备原生 ' + Array.from(native).join('、'));
       if (local.size) parts.push('本地分析 ' + Array.from(local).join('、'));
       var text = parts.length ? '已收到 ' + parts.join('；')
-        : device.Capabilities?.Events ? '已订阅，近期无上报' : '近期无上报';
+        : '近期无上报';
       return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + (declared.length ? '设备声明 ' + declared.join('、') + ' · ' : '') + text) + '</span></div>';
     }).join('');
   }
@@ -100,13 +104,72 @@
         option('', '全部设备', deviceFilter) + state.devices.map(function (d) { return option(d.ID, d.Name, deviceFilter); }).join('') + '</select>' : '') +
       '<select id="events-source" aria-label="按来源筛选" style="width:auto">' +
         [['','全部来源'],['native',ORIGIN_LABELS.native],['local',ORIGIN_LABELS.local],['unknown',ORIGIN_LABELS.unknown]].map(function (v) { return option(v[0], v[1], sourceFilter); }).join('') +
-      '</select></div>';
+      '</select></div>' +
+      '<div class="row event-time-range">' +
+        '<label>从 <input id="events-start" type="datetime-local" step="1"></label>' +
+        '<label>至 <input id="events-end" type="datetime-local" step="1"></label>' +
+        '<button class="button button-sm" type="button" id="events-search">查询历史</button>' +
+        '<button class="button button-sm" type="button" id="events-live">返回实时</button>' +
+      '</div>' +
+      '<div class="row event-time-range"><span class="small muted" role="status" id="events-summary">实时 · 最近 200 条</span>' +
+        '<button type="button" class="button button-sm" id="events-newer" hidden>上一页</button>' +
+        '<button type="button" class="button button-sm" id="events-older" hidden>下一页</button></div>';
   }
 
   function feed() {
-    var events = CH.store.state.events.filter(function (e) { return (typeFilter === 'all' || e.Type === typeFilter) &&
+    var events = historyRows !== null ? historyRows : CH.store.state.events.filter(function (e) { return (typeFilter === 'all' || e.Type === typeFilter) &&
       (!deviceFilter || e.DeviceID === deviceFilter) && (!sourceFilter || origin(e) === sourceFilter); });
-    return events.length ? events.map(eventItem).join('') : u.emptyState('没有匹配的事件', '新事件会自动出现在这里', 'bell');
+    return events.length ? events.map(eventItem).join('') : u.emptyState('没有匹配的事件', historyRows === null ? '新事件会自动出现在这里' : '请调整时间或筛选条件', 'bell');
+  }
+
+  function liveEvents(clearRange) {
+    requestId++;
+    historyRows = null; cursor = ''; previous = [];
+    if (clearRange) {
+      document.getElementById('events-start').value = '';
+      document.getElementById('events-end').value = '';
+    }
+    document.getElementById('events-summary').textContent = '实时 · 最近 200 条';
+    document.getElementById('events-newer').hidden = document.getElementById('events-older').hidden = true;
+    document.getElementById('events-search').disabled = false;
+    refresh();
+  }
+
+  async function historySearch(stack) {
+    var start = document.getElementById('events-start').value;
+    var end = document.getElementById('events-end').value;
+    var from = start && new Date(start), to = end && new Date(end);
+    if ((from && isNaN(+from)) || (to && isNaN(+to)) || (from && to && from > to)) {
+      u.toast('请检查时间范围，结束时间不能早于开始时间', 'warn');
+      return;
+    }
+    var id = ++requestId, token = CH.api.getToken();
+    var current = function () { return id === requestId && token === CH.api.getToken() && CH.router.currentView() === 'events'; };
+    var submit = document.getElementById('events-search');
+    var older = document.getElementById('events-older'), newer = document.getElementById('events-newer');
+    var summary = document.getElementById('events-summary');
+    submit.disabled = older.disabled = newer.disabled = true;
+    summary.textContent = '正在查询本机历史…';
+    try {
+      var result = await CH.api.loadEventHistory({
+        device_id: deviceFilter, source: sourceFilter, type: typeFilter === 'all' ? '' : typeFilter,
+        start: from && from.toISOString(), end: to && to.toISOString(), before: stack[stack.length - 1]
+      });
+      if (!current()) return;
+      if (!result || !Array.isArray(result.events)) throw new Error();
+      historyRows = result.events.map(CH.normalizeEvent);
+      cursor = result.next || ''; previous = stack;
+      older.hidden = !cursor; newer.hidden = !previous.length;
+      summary.textContent = '历史 · 第 ' + (previous.length + 1) + ' 页 · ' + historyRows.length + ' 条';
+      refresh();
+    } catch (_) {
+      if (current()) {
+        liveEvents(false);
+        u.toast('本机事件历史暂时不可用，已返回实时列表', 'warn');
+      }
+    } finally {
+      if (current()) submit.disabled = older.disabled = newer.disabled = false;
+    }
   }
 
   function refresh() {
@@ -129,7 +192,7 @@
       var rule = s.eventRules[t.key] || { enabled: true };
       return '<div class="event-rule"><span class="event-rule-name">' + CH.icon(t.icon) + t.label + '</span>' +
         u.switchHTML('rule-' + t.key, '允许提醒', rule.enabled,
-          t.key === 'motion' || t.key === 'human' ? '同时允许联动录像' : '', !isAdmin || stopped || s.rulesUnavailable) +
+          ['baby_cry','baby_face_covered','gb28181_alarm'].includes(t.key) ? '默认仅提醒，可在录像策略单独授权' : '按设备策略联动录像', !isAdmin || stopped || s.rulesUnavailable) +
         '</div>';
     }).join('');
     var eventOnly = CH.auth.state.role === 'event';
@@ -156,14 +219,25 @@
     unsubscribeStatus = CH.store.subscribe('settings', refresh);
     var deviceSelect = document.getElementById('events-device');
     var sourceSelect = document.getElementById('events-source');
-    if (deviceSelect) deviceSelect.addEventListener('change', function () { deviceFilter = deviceSelect.value; refresh(); });
-    if (sourceSelect) sourceSelect.addEventListener('change', function () { sourceFilter = sourceSelect.value; refresh(); });
+    function changeFilter() {
+      if (historyRows !== null || document.getElementById('events-search').disabled) return historySearch([]);
+      refresh();
+    }
+    if (deviceSelect) deviceSelect.addEventListener('change', function () { deviceFilter = deviceSelect.value; changeFilter(); });
+    if (sourceSelect) sourceSelect.addEventListener('change', function () { sourceFilter = sourceSelect.value; changeFilter(); });
+    document.getElementById('events-search').addEventListener('click', function () { return historySearch([]); });
+    document.getElementById('events-older').addEventListener('click', function () { if (cursor) return historySearch(previous.concat(cursor)); });
+    document.getElementById('events-newer').addEventListener('click', function () { if (previous.length) return historySearch(previous.slice(0, -1)); });
+    document.getElementById('events-live').addEventListener('click', function () { liveEvents(true); });
+    ['events-start', 'events-end'].forEach(function (name) {
+      document.getElementById(name).addEventListener('change', function () { liveEvents(false); });
+    });
     var buttons = document.querySelectorAll('[data-type]');
     buttons.forEach(function (btn) {
       btn.addEventListener('click', function () {
         typeFilter = btn.getAttribute('data-type');
         buttons.forEach(function (item) { item.setAttribute('aria-pressed', String(btn === item)); });
-        refresh();
+        changeFilter();
       });
     });
     var switches = document.querySelectorAll('[id^="rule-"]');
@@ -198,6 +272,8 @@
   }
 
   function unmount() {
+    requestId++;
+    historyRows = null; cursor = ''; previous = [];
     if (unsubscribe) unsubscribe();
     if (unsubscribeStatus) unsubscribeStatus();
     unsubscribeStatus = unsubscribe = null;

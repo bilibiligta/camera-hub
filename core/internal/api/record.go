@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 	"camera-hub/internal/record"
@@ -16,16 +18,21 @@ import (
 
 // 保留原有策略字段，附加定时时段和真实的进程状态。轻量轮询走 /record/status。
 type recordPolicyView struct {
-	Profile string `json:"profile"`
-	TemporaryAudio bool `json:"temporary_audio"`
-	EventRecording bool            `json:"event_recording"`
-	DeviceID       string          `json:"deviceId"`
-	Enabled        bool            `json:"enabled"`
-	Audio          bool            `json:"audio"`
-	RetentionDays  int             `json:"retention_days"`
-	MaxBytes       int64           `json:"max_bytes"`
-	UsedBytes      int64           `json:"used_bytes"`
-	Schedule       record.Schedule `json:"schedule"`
+	RecordReminders    bool            `json:"record_reminders"`
+	EventWindowEnabled bool            `json:"event_window_enabled"`
+	EventPreSeconds    int             `json:"event_pre_seconds"`
+	EventPostSeconds   int             `json:"event_post_seconds"`
+	SegmentMinutes     int             `json:"segment_minutes"`
+	Profile            string          `json:"profile"`
+	TemporaryAudio     bool            `json:"temporary_audio"`
+	EventRecording     bool            `json:"event_recording"`
+	DeviceID           string          `json:"deviceId"`
+	Enabled            bool            `json:"enabled"`
+	Audio              bool            `json:"audio"`
+	RetentionDays      int             `json:"retention_days"`
+	MaxBytes           int64           `json:"max_bytes"`
+	UsedBytes          int64           `json:"used_bytes"`
+	Schedule           record.Schedule `json:"schedule"`
 	record.Status
 }
 
@@ -33,22 +40,37 @@ func (h *Hub) recordSubSource(id string) string {
 	h.mu.RLock()
 	cfg := h.configs[id]
 	h.mu.RUnlock()
-	if !cfg.Enabled { return "" }
-	if cfg.ONVIFVideo == "rtsp" { return protocol.RTSPWithCredentials(cfg.SubStreamURL, "", "") }
+	if !cfg.Enabled {
+		return ""
+	}
+	if cfg.ONVIFVideo == "rtsp" {
+		return protocol.RTSPWithCredentials(cfg.SubStreamURL, "", "")
+	}
 	return protocol.RTSPWithCredentials(cfg.SubStreamURL, cfg.Username, cfg.Password)
 }
 
 func (s *Server) policyView(plan model.RecordingPlan) recordPolicyView {
 	recorder := s.hub.Recorder()
 	cfg := recorder.Config()
+	plan = plan.DefaultEventWindow()
+	if plan.SegmentMinutes == 0 {
+		plan.SegmentMinutes = min(60, max(1, cfg.SegmentSeconds/60))
+		if cfg.SegmentSeconds <= 0 {
+			plan.SegmentMinutes = 5
+		}
+	}
 	if plan.RetentionDays <= 0 {
 		plan.RetentionDays = cfg.Days
 	}
 	if plan.MaxBytes <= 0 {
 		plan.MaxBytes = int64(cfg.MaxGB) * 1024 * 1024 * 1024
 	}
-	if plan.Profile == "" { plan.Profile = "main" }
-	return recordPolicyView{Profile:plan.Profile, TemporaryAudio:plan.TemporaryAudio, EventRecording: !plan.DisableEvents, DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
+	if plan.Profile == "" {
+		plan.Profile = "main"
+	}
+	return recordPolicyView{EventPreSeconds: plan.EventPreSeconds, EventPostSeconds: plan.EventPostSeconds,
+		EventWindowEnabled: plan.EventWindowEnabled, SegmentMinutes: plan.SegmentMinutes, RecordReminders: plan.RecordReminders,
+		Profile: plan.Profile, TemporaryAudio: plan.TemporaryAudio, EventRecording: !plan.DisableEvents, DeviceID: plan.DeviceID, Enabled: plan.Enabled, Audio: plan.Audio,
 		RetentionDays: plan.RetentionDays, MaxBytes: plan.MaxBytes, UsedBytes: recorder.DeviceUsage(plan.DeviceID).UsedBytes,
 		Schedule: recorder.Schedule(plan.DeviceID), Status: recorder.Status(plan.DeviceID)}
 }
@@ -64,14 +86,19 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	var body struct {
-		Enabled        *bool            `json:"enabled"`
-		RetentionDays  int              `json:"retention_days"`
-		MaxBytes       int64            `json:"max_bytes"`
-		EventRecording *bool            `json:"event_recording"`
-		Audio          *bool            `json:"audio"`
-		TemporaryAudio bool `json:"temporary_audio"`
-		Profile *string `json:"profile"`
-		Schedule       *record.Schedule `json:"schedule"`
+		Enabled            *bool            `json:"enabled"`
+		RetentionDays      int              `json:"retention_days"`
+		MaxBytes           int64            `json:"max_bytes"`
+		EventRecording     *bool            `json:"event_recording"`
+		RecordReminders    *bool            `json:"record_reminders"`
+		EventWindowEnabled *bool            `json:"event_window_enabled"`
+		EventPreSeconds    *int             `json:"event_pre_seconds"`
+		EventPostSeconds   *int             `json:"event_post_seconds"`
+		SegmentMinutes     json.RawMessage  `json:"segment_minutes"`
+		Audio              *bool            `json:"audio"`
+		TemporaryAudio     bool             `json:"temporary_audio"`
+		Profile            *string          `json:"profile"`
+		Schedule           *record.Schedule `json:"schedule"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -93,6 +120,32 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 	if body.EventRecording != nil {
 		plan.DisableEvents = !*body.EventRecording
 	}
+	if body.RecordReminders != nil {
+		plan.RecordReminders = *body.RecordReminders
+	}
+	plan = plan.DefaultEventWindow()
+	if body.EventWindowEnabled != nil {
+		plan.EventWindowEnabled = *body.EventWindowEnabled
+	}
+	if body.EventPreSeconds != nil {
+		plan.EventPreSeconds = *body.EventPreSeconds
+	}
+	if body.EventPostSeconds != nil {
+		plan.EventPostSeconds = *body.EventPostSeconds
+	}
+	if body.SegmentMinutes != nil {
+		var minutes int
+		if json.Unmarshal(body.SegmentMinutes, &minutes) != nil || minutes < 1 || minutes > 60 {
+			writeError(w, http.StatusBadRequest, errors.New("录像分段须为 1 至 60 的整数分钟"))
+			return
+		}
+		plan.SegmentMinutes = minutes
+	}
+	if !plan.ValidTimes() || plan.EventPostSeconds == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("预录须为 0 至 3600 秒，延录为 1 至 3600 秒"))
+		return
+	}
+
 	if body.Audio != nil {
 		plan.Audio = *body.Audio
 		plan.TemporaryAudio = plan.Audio && body.TemporaryAudio && !s.hub.Recorder().Config().Audio
@@ -100,7 +153,7 @@ func (s *Server) saveRecordPolicy(w http.ResponseWriter, r *http.Request, id str
 	if body.Profile != nil {
 		plan.Profile = *body.Profile
 		if plan.Profile == "sub" && s.hub.recordSubSource(id) == "" {
-			writeError(w,http.StatusBadRequest,errors.New("请先为设备配置有效的 RTSP 子码流"))
+			writeError(w, http.StatusBadRequest, errors.New("请先为设备配置有效的 RTSP 子码流"))
 			return
 		}
 	}
@@ -171,9 +224,9 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		var body struct {
-			Audio      bool  `json:"audio"`
-			Profile string `json:"profile"`
-			DurationMS int64 `json:"duration_ms"`
+			Audio      bool   `json:"audio"`
+			Profile    string `json:"profile"`
+			DurationMS int64  `json:"duration_ms"`
 		}
 		if err := decodeJSON(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, err)
@@ -183,7 +236,7 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, errors.New("录像时长无效"))
 			return
 		}
-		options := record.RecordOptions{Profile:body.Profile, Audio: body.Audio, Duration: time.Duration(body.DurationMS) * time.Millisecond}
+		options := record.RecordOptions{Profile: body.Profile, Audio: body.Audio, Duration: time.Duration(body.DurationMS) * time.Millisecond}
 		if err := recorder.Start(r.Context(), path, options); err != nil {
 			handleError(w, err)
 			return
@@ -215,12 +268,26 @@ func (s *Server) handleRecordings(w http.ResponseWriter, r *http.Request) {
 	ready := files[:0]
 	deviceFilter := strings.TrimSpace(r.URL.Query().Get("device_id"))
 	from, to := time.Time{}, time.Time{}
-	if raw := strings.TrimSpace(r.URL.Query().Get("from")); raw != "" { if t, err := time.Parse(time.RFC3339, raw); err == nil { from = t } }
-	if raw := strings.TrimSpace(r.URL.Query().Get("to")); raw != "" { if t, err := time.Parse(time.RFC3339, raw); err == nil { to = t } }
+	if raw := strings.TrimSpace(r.URL.Query().Get("from")); raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			from = t
+		}
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("to")); raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			to = t
+		}
+	}
 	for _, f := range files {
-		if deviceFilter != "" && f.DeviceID != deviceFilter { continue }
-		if !from.IsZero() && f.ModifiedAt.Before(from) { continue }
-		if !to.IsZero() && f.ModifiedAt.After(to) { continue }
+		if deviceFilter != "" && f.DeviceID != deviceFilter {
+			continue
+		}
+		if !from.IsZero() && f.ModifiedAt.Before(from) {
+			continue
+		}
+		if !to.IsZero() && f.ModifiedAt.After(to) {
+			continue
+		}
 		if !recorder.IsWriting(dir, f.DeviceID, f.Name) {
 			ready = append(ready, f)
 		}
@@ -268,6 +335,8 @@ func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 		mode := "inline"
 		if r.URL.Query().Get("download") == "1" {
 			mode = "attachment"
+		} else if r.Method == http.MethodGet && (r.Header.Get("Range") == "" || strings.HasPrefix(r.Header.Get("Range"), "bytes=0-")) {
+			diagnostics.RecordAction(diagnostics.ActionPlayback)
 		}
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType(mode, map[string]string{"filename": name}))

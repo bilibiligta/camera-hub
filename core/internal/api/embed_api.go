@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"camera-hub/internal/control"
+	"camera-hub/internal/diagnostics"
+	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/record"
 )
@@ -218,6 +220,15 @@ func (s *Server) handleEmbedDevice(w http.ResponseWriter, r *http.Request) {
 	id := parts[0]
 	if len(parts) == 2 {
 		switch parts[1] {
+		case "snapshot":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
+				return
+			}
+			if _, ok := s.authorizeEmbed(w, r, []string{EmbedFeatureLive}, id); ok {
+				s.handleEmbedSnapshot(w, r, id)
+			}
+			return
 		case "record_control", "analysis_control":
 			s.embedControl(w, r, id, parts[1])
 			return
@@ -234,7 +245,7 @@ func (s *Server) handleEmbedDevice(w http.ResponseWriter, r *http.Request) {
 			if _, ok := s.authorizeEmbed(w, r, []string{EmbedFeatureLive}, id); !ok {
 				return
 			}
-			// 复用主接口逻辑：返回 {url, profile}，url 为 go2rtc WebRTC 播放地址。
+			// 和主接口共享播放器入口，信令请求另行验证授权。
 			s.handleStream(w, r, id)
 			return
 		case "ptz":
@@ -518,67 +529,64 @@ func resolveEmbedRecordingPath(root, deviceID, name string) (string, error) {
 	return target, nil
 }
 
-// embedRecordingStreamName 为每段录像生成确定性的 go2rtc 流名。
-// 用 sha256(id + name) 派生，既避免文件名中的特殊字符污染流名，
-// 又保证同一录像重复点播复用同一条流（EnsureStream 幂等），不会无限累积流。
+// embedRecordingStreamName 是客户端可见的稳定录像标识。
 func embedRecordingStreamName(deviceID, name string) string {
 	sum := sha256.Sum256([]byte(deviceID + "\x00" + name))
 	return "rec-" + hex.EncodeToString(sum[:])[:20]
 }
 
-// handleEmbedRecordingPlay 提供 GET /api/v1/embed/devices/{id}/recordings/{name}/play。
-// 把本地 MP4 注册为 go2rtc 流并返回 WebRTC 播放地址，卡片/HA 可直接播放，
-// 且无需把嵌入令牌暴露给浏览器（令牌只在调用本接口时经 Bearer 校验一次）。
-//
-// 安全边界：
-//   - 已由 authorizeEmbed 校验 record 功能 + 设备范围 + 来源 IP + 令牌；
-//   - 文件名解析严格防 ../ 穿越，只允许读取录像根目录下的文件；
-//   - go2rtc 注册复用注入的白名单 HTTP 客户端，不引入任何新的出站访问路径；
-//   - 不驱动任何执行器，不受安全停影响（纯只读回放）。
+// handleEmbedRecordingPlay 在 record 授权范围内打开已完成的普通录像。
+// GET 只返回相对信令入口。POST 用已打开的本机文件建立单独回放，不向媒体服务注册文件。
 func (s *Server) handleEmbedRecordingPlay(w http.ResponseWriter, r *http.Request, deviceID, name, tokenID string) {
 	scope := s.embedTokens.deviceScope(tokenID)
 	if !deviceAllowed(scope, deviceID) {
 		writeError(w, http.StatusForbidden, errors.New(embedResultMessage(embedCheckDeviceDenied)))
 		return
 	}
-	target, err := resolveEmbedRecordingPath(s.hub.RecordDir(), deviceID, name)
+	dir := s.hub.RecordDir()
+	if s.hub.Recorder().IsWriting(dir, deviceID, name) {
+		handleError(w, model.ErrConflict)
+		return
+	}
+	file, err := record.OpenRecording(dir, deviceID, name)
 	if err != nil {
 		handleError(w, err)
 		return
 	}
-	if s.hub.go2rtc == nil {
-		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("go2rtc 未配置，无法提供录像回放"))
-		return
-	}
-	streamName := embedRecordingStreamName(deviceID, name)
-	// go2rtc 从本地文件读流；绝对路径由录像根目录与已校验的文件名拼装而来。
-	// 使用 ffmpeg 源并 -re 语义由 go2rtc 内部处理，仅复制视频/音频编码，不另起平台侧 ffmpeg 进程。
-	source := "ffmpeg:" + filepath.ToSlash(target)
 	if r.Method == http.MethodPost {
-		if strings.ContainsAny(source, "#\r\n") || !strings.EqualFold(filepath.Ext(target), ".mp4") {
-			handleError(w, model.ErrUnsupported)
+		offer := readPreviewOffer(w, r)
+		if offer == nil {
+			_ = file.Close()
 			return
 		}
-		source += "#video=copy#audio=opus"
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	if err := s.hub.go2rtc.EnsureStream(ctx, streamName, source); err != nil {
-		// 错误信息不含源地址，避免本地路径/凭据进入日志。
-		writeError(w, http.StatusBadGateway, fmt.Errorf("注册录像回放流失败: %w", err))
+		s.hub.detectorMu.Lock()
+		life := s.hub.runCtx
+		s.hub.detectorMu.Unlock()
+		if life == nil || life.Err() != nil {
+			_ = file.Close()
+			handleError(w, model.ErrDisabled)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		response, err := media.Replay(ctx, life, file, offer, s.hub.transcodeLimiter)
+		if errors.Is(err, media.ErrBudget) {
+			writeError(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if err != nil || len(response) == 0 || len(response) > maxSDP {
+			writeError(w, http.StatusBadGateway, errors.New("录像回放协商失败，请检查录像编码与文件完整性"))
+			return
+		}
+		diagnostics.RecordAction(diagnostics.ActionPlayback)
+		writePreviewAnswer(w, response)
 		return
 	}
-	if r.Method == http.MethodPost {
-		s.signalStream(w, r, streamName)
-		return
-	}
+	_ = file.Close()
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"url":         s.hub.go2rtc.StreamURL(streamName),
-		"profile":     "record",
-		"stream_name": streamName,
-		"container":   "mp4",
-		"device_id":   deviceID,
-		"name":        name,
+		"url":     "/api/v1/embed/devices/" + url.PathEscape(deviceID) + "/recordings/" + url.PathEscape(name) + "/webrtc",
+		"profile": "record", "stream_name": embedRecordingStreamName(deviceID, name), "container": "mp4", "device_id": deviceID, "name": name,
 	})
 }
 

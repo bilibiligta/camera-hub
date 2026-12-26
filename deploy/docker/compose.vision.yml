@@ -1,0 +1,29 @@
+services:
+  camera-vision:
+    build: ../../camera_hub/vision
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-B", "/worker.py", "health"]
+      interval: 60s
+      timeout: 8s
+      start_period: 20s
+      retries: 3
+    volumes:
+      - vision:/vision
+      - "${CAMERA_HUB_MODELS_PATH:-./models}:/models:ro"
+  camera-hub:
+    environment:
+      CAMERA_HUB_VISION_SOCKET: /vision/vision.sock
+    volumes:
+      - type: volume
+        source: vision
+        target: /vision
+        read_only: true
+        volume:
+          nocopy: true
+volumes:
+  vision:

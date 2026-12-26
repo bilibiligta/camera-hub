@@ -1,0 +1,220 @@
+package record
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"camera-hub/internal/model"
+)
+
+func TestWindowIsExplicitAndTemporary(t *testing.T) {
+	r, a, admin := testRecorder(t)
+	if err := r.safety.SetAutomation(admin, true); err != nil {
+		t.Fatal(err)
+	}
+	a.latency = time.Minute
+	p, _ := r.Plan("test")
+	r.reconcile(t.Context(), time.Now())
+	buffering := func() bool {
+		data, _ := json.Marshal(r.Status("test"))
+		return bytes.Contains(data, []byte(`"buffering":true`))
+	}
+	if buffering() {
+		t.Fatal("old plan started continuous capture")
+	}
+	p.EventWindowEnabled = true
+	if err := r.SavePlan(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(t.Context(), time.Now())
+	if !buffering() {
+		t.Fatal("explicit event plan did not start a ring")
+	}
+	if r.Status("test").Active {
+		t.Fatal("temporary buffer counted as an archived recording")
+	}
+	p.DisableEvents = true
+	if err := r.SavePlan(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	if buffering() {
+		t.Fatal("disabled event plan still collecting")
+	}
+	p.DisableEvents = false
+	p.EventPostSeconds = 300
+	p.EventPreSeconds = 0
+	if err := r.SavePlan(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(t.Context(), time.Now())
+	if buffering() {
+		t.Fatal("zero pre-roll should never open a stream")
+	}
+	p.EventPreSeconds = 150
+	if err := r.SavePlan(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(t.Context(), time.Now())
+	if err := r.safety.SetAutomation(admin, false); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(t.Context(), time.Now())
+	if buffering() {
+		t.Fatal("automation off must synchronously cancel private capture")
+	}
+}
+
+func TestEventWindowMedia(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires ffmpeg")
+	}
+	r, a, admin := testRecorder(t)
+	r.config.Audio = true
+	if err := r.safety.SetAutomation(admin, true); err != nil {
+		t.Fatal(err)
+	}
+	pre, post := 4, 3
+	if os.Getenv("CAMERA_HUB_TEST_FULL_WINDOW") == "1" {
+		pre, post = 150, 150
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Duration(pre+post+24)*time.Second)
+	defer cancel()
+	// The pre-trigger interval is dark, remaining frames bright. Audio is always present.
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		cmd := exec.CommandContext(req.Context(), "ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i",
+			fmt.Sprintf("color=black:size=160x90:rate=10,drawbox=color=white:t=fill:enable='gte(t,%d)'", pre),
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-t", fmt.Sprint(pre+post+15),
+			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10", "-c:a", "aac", "-f", "mpegts", "-flush_packets", "1", "pipe:1")
+		cmd.Env = recordEnv()
+		cmd.Stdout = w
+		_ = cmd.Run()
+	}))
+	defer source.Close()
+	defer r.ForceStopAll()
+	a.source = source.URL
+	p, _ := r.Plan("test")
+	p.Audio = true
+	p.EventWindowEnabled = true
+	if pre != 150 {
+		p.EventPreSeconds = pre
+		p.EventPostSeconds = post
+	}
+	if err := r.SavePlan(p, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(ctx, time.Now())
+	events := make(chan model.Event, 3)
+	go NewMotionRecordSupervisor(r, r.safety, r.config).Run(ctx, events)
+	wait := func(check func() bool) {
+		t.Helper()
+		for !check() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("waiting for ring or clip: %+v", r.Status("test"))
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	wait(func() bool {
+		b, _ := json.Marshal(r.Status("test"))
+		var status struct {
+			Seconds int `json:"buffered_seconds"`
+		}
+		_ = json.Unmarshal(b, &status)
+		return status.Seconds >= pre
+	})
+	if list, _ := ListRecordings(r.config.Dir); len(list) != 0 {
+		t.Fatal("temporary media visible before trigger")
+	}
+	events <- model.Event{DeviceID: "test", Type: model.EventAreaIntrusion, Timestamp: time.Now()}
+	events <- model.Event{DeviceID: "test", Type: model.EventMotion, Timestamp: time.Now()}
+	var records []RecordingInfo
+	wait(func() bool { records, _ = ListRecordings(r.config.Dir); return len(records) > 0 })
+	if warning := r.Status("test").AudioWarning; warning != "" {
+		t.Fatalf("incorrect audio warning for AAC source: %s", warning)
+	}
+	r.ForceStopAll()
+	if len(records) != 1 {
+		t.Fatalf("duplicate trigger clips: %d", len(records))
+	}
+	path := filepath.Join(r.config.Dir, "test", records[0].Name)
+	read := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "ffmpeg", append([]string{"-v", "error", "-i", path}, args...)...)
+		cmd.Env = recordEnv()
+		data, err := cmd.Output()
+		if err != nil {
+			t.Fatal("cannot decode archived clip")
+		}
+		return data
+	}
+	frames := read("-map", "0:v:0", "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "pipe:1")
+	audio := read("-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1")
+	expected := (pre + post) * 10
+	t.Logf("selected %ds + %ds, decoded video %.1fs, audio %.3fs", pre, post, float64(len(frames))/10, float64(len(audio))/16000)
+	if len(frames) < expected-13 || len(frames) > expected+8 || frames[0] > 70 || frames[len(frames)-1] < 180 {
+		t.Fatalf("pre/post evidence or duration invalid: %d video frames", len(frames))
+	}
+	if frames[(pre-2)*10] > 70 || frames[(pre+1)*10] < 180 {
+		t.Fatal("trigger transition not near its expected position")
+	}
+	if diff := len(audio)/1600 - len(frames); diff < -5 || diff > 5 {
+		t.Fatalf("audio/video duration mismatch: %d tenths", diff)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".event-") {
+			t.Fatal("private buffer not removed")
+		}
+	}
+}
+
+func TestInterruptedSilentWindow(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires ffmpeg")
+	}
+	r, adapter, admin := testRecorder(t)
+	r.config.Audio = true
+	if err := r.safety.SetAutomation(admin, true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		cmd := exec.CommandContext(req.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+			"testsrc2=size=80x64:rate=4", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-g", "4", "-f", "mpegts", "pipe:1")
+		cmd.Stdout, cmd.Env = w, recordEnv()
+		_ = cmd.Run()
+	}))
+	defer source.Close()
+	defer r.ForceStopAll()
+	adapter.source = source.URL
+	p, _ := r.Plan("test")
+	p.Audio, p.EventWindowEnabled = true, true
+	r.SetPlan(p)
+	r.triggerWindow(ctx, "test", time.Now())
+	for r.Status("test").Buffering {
+		select {
+		case <-ctx.Done():
+			t.Fatal("buffer still active after source ended")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if s := r.Status("test"); s.AudioWarning != audioMissing || s.Failure == "" {
+		t.Fatalf("missing audio or interrupted buffer not reported: %+v", s)
+	}
+	if list, err := ListRecordings(r.config.Dir); err != nil || len(list) != 0 {
+		t.Fatal("incomplete pre-roll was published as a complete event")
+	}
+}

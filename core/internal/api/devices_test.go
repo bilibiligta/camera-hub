@@ -133,9 +133,9 @@ func TestDeviceCRUDAndPersistence(t *testing.T) {
 	if updated.Name != "前门摄像头-改名" {
 		t.Fatalf("设备名称未更新: %+v", updated)
 	}
-	// 替代适配器注册流失败时仍保留更新后的设备，不能因网络离线而丢失配置。
-	if updated.StreamReady || updated.StreamError == "" {
-		t.Fatalf("不可达 RTSP 源应明确标记流未就绪: %+v", updated)
+	// 按需设备离线也可保存。尚未实际取流时，既不能宣布已连接，也不能伪报网络故障。
+	if updated.StreamReady || updated.StreamError != "" || !strings.HasPrefix(updated.StreamURL, "/api/v1/devices/") {
+		t.Fatal("native device was not in demand mode after edit")
 	}
 	stored, err := server.hub.deviceStore.load()
 	if err != nil || len(stored) != 1 {

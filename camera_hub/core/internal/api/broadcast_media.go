@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,8 +25,7 @@ import (
 //   - 只存文件与元数据，不存任何凭据；文件名由服务端生成，用户提供的名字只作展示。
 //   - 上传和删除都要真人管理员会话；下载走同一鉴权。
 //   - 容量有硬上限，避免把 HAOS/NAS 磁盘写满。
-//   - 音频在播放时仍然由浏览器解码成 G.711 A-law 后走既有 /api/v1/talk/{id}/audio
-//     通道，因此这里不会成为新的执行器入口。
+//   - 播送任务按 ID 引用本地文件，服务端使用 FFmpeg 解码。
 const (
 	broadcastMediaMaxFileBytes = 10 << 20  // 单文件 10 MiB
 	broadcastMediaMaxTotal     = 200 << 20 // 库总量 200 MiB
@@ -33,8 +33,7 @@ const (
 	broadcastMediaMaxNameLen   = 120
 )
 
-// broadcastMediaExts 是允许的扩展名。播放依赖浏览器 decodeAudioData，
-// 这里只做第一道过滤，真正的解码失败由前端提示。
+// 扩展名是上传时的第一道过滤，转码时只允许读取输入管道。
 var broadcastMediaExts = map[string]bool{
 	".wav": true, ".mp3": true, ".m4a": true, ".aac": true, ".ogg": true, ".flac": true, ".webm": true,
 }
@@ -94,6 +93,13 @@ func (m *broadcastMediaStore) load() (broadcastMediaIndex, error) {
 	var index broadcastMediaIndex
 	if err := json.Unmarshal(data, &index); err != nil {
 		return broadcastMediaIndex{}, fmt.Errorf("解析媒体库索引失败: %w", err)
+	}
+	for i := range index.Items {
+		item := &index.Items[i]
+		if m.mediaPath(item.ID, item.Ext) == "" {
+			return broadcastMediaIndex{}, errors.New("媒体库索引无效")
+		}
+		item.URL = "/api/v1/broadcast/media/" + item.ID
 	}
 	return index, nil
 }
@@ -176,17 +182,19 @@ func sanitizeMediaName(name, ext string) string {
 	return name
 }
 
+type broadcastMediaValidationError struct{ error }
+
 // save 校验并落盘一个上传文件。调用方已完成鉴权与请求体上限保护。
 func (m *broadcastMediaStore) save(filename string, data []byte) (broadcastMediaItem, error) {
 	ext := strings.ToLower(filepath.Ext(filename))
 	if !broadcastMediaExts[ext] {
-		return broadcastMediaItem{}, errors.New("不支持的音频格式")
+		return broadcastMediaItem{}, broadcastMediaValidationError{errors.New("不支持的音频格式")}
 	}
 	if len(data) == 0 {
-		return broadcastMediaItem{}, errors.New("音频内容为空")
+		return broadcastMediaItem{}, broadcastMediaValidationError{errors.New("音频内容为空")}
 	}
 	if int64(len(data)) > broadcastMediaMaxFileBytes {
-		return broadcastMediaItem{}, fmt.Errorf("单个音频不能超过 %d MB", broadcastMediaMaxFileBytes>>20)
+		return broadcastMediaItem{}, broadcastMediaValidationError{fmt.Errorf("单个音频不能超过 %d MB", broadcastMediaMaxFileBytes>>20)}
 	}
 
 	m.mu.Lock()
@@ -196,10 +204,10 @@ func (m *broadcastMediaStore) save(filename string, data []byte) (broadcastMedia
 		return broadcastMediaItem{}, err
 	}
 	if totalBytes(index.Items)+int64(len(data)) > broadcastMediaMaxTotal {
-		return broadcastMediaItem{}, fmt.Errorf("媒体库总容量不能超过 %d MB，请先删除旧音频", broadcastMediaMaxTotal>>20)
+		return broadcastMediaItem{}, broadcastMediaValidationError{fmt.Errorf("媒体库总容量不能超过 %d MB，请先删除旧音频", broadcastMediaMaxTotal>>20)}
 	}
 	if len(index.Items) >= broadcastMediaMaxCount {
-		return broadcastMediaItem{}, fmt.Errorf("媒体库最多 %d 个音频，请先删除旧音频", broadcastMediaMaxCount)
+		return broadcastMediaItem{}, broadcastMediaValidationError{fmt.Errorf("媒体库最多 %d 个音频，请先删除旧音频", broadcastMediaMaxCount)}
 	}
 
 	id, err := newBroadcastMediaID()
@@ -274,7 +282,7 @@ func (m *broadcastMediaStore) open(id string) (*os.File, broadcastMediaItem, err
 	return nil, broadcastMediaItem{}, model.ErrNotFound
 }
 
-// remove 删除文件与索引条目。
+// rename 只改展示名，文件路径和任务引用保持不变。
 func (m *broadcastMediaStore) rename(id, name string) (broadcastMediaItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -319,11 +327,12 @@ func (m *broadcastMediaStore) remove(id string) error {
 // --- HTTP 处理器 ---
 
 func (s *Server) handleBroadcastMedia(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	switch r.Method {
 	case http.MethodGet:
 		items, total, err := s.broadcastMedia.list()
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -334,7 +343,7 @@ func (s *Server) handleBroadcastMedia(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		s.uploadBroadcastMedia(w, r)
@@ -360,49 +369,44 @@ func (s *Server) uploadBroadcastMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	data := make([]byte, 0, 64<<10)
-	buffer := make([]byte, 64<<10)
-	var total int64
-	for {
-		n, readErr := file.Read(buffer)
-		if n > 0 {
-			total += int64(n)
-			if total > broadcastMediaMaxFileBytes {
-				writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("单个音频不能超过 %d MB", broadcastMediaMaxFileBytes>>20))
-				return
-			}
-			data = append(data, buffer[:n]...)
-		}
-		if readErr != nil {
-			break
-		}
+	if header.Size > broadcastMediaMaxFileBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("单个音频不能超过 %d MB", broadcastMediaMaxFileBytes>>20))
+		return
 	}
-	name := ""
-	if header != nil {
-		name = header.Filename
+	data := make([]byte, header.Size)
+	if _, err := io.ReadFull(file, data); err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("音频读取不完整，请重新上传"))
+		return
 	}
-	item, err := s.broadcastMedia.save(name, data)
+	item, err := s.broadcastMedia.save(header.Filename, data)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		// 只返回已知校验提示，磁盘/索引错误不能包含内部路径。
+		var invalid broadcastMediaValidationError
+		if errors.As(err, &invalid) {
+			writeError(w, http.StatusBadRequest, invalid)
+		} else {
+			writeBroadcastError(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]interface{}{"item": item})
 }
 
 func (s *Server) handleBroadcastMediaItem(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/broadcast/media/")
 	id = strings.Trim(id, "/")
 	switch r.Method {
 	case http.MethodGet:
 		file, item, err := s.broadcastMedia.open(id)
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		defer file.Close()
 		info, statErr := file.Stat()
 		if statErr != nil {
-			handleError(w, statErr)
+			writeBroadcastError(w, statErr)
 			return
 		}
 		w.Header().Set("Content-Type", "audio/*")
@@ -411,7 +415,7 @@ func (s *Server) handleBroadcastMediaItem(w http.ResponseWriter, r *http.Request
 		http.ServeContent(w, r, item.Name+item.Ext, info.ModTime(), file)
 	case http.MethodPatch:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		var body struct {
@@ -423,20 +427,20 @@ func (s *Server) handleBroadcastMediaItem(w http.ResponseWriter, r *http.Request
 		}
 		item, err := s.broadcastMedia.rename(id, body.Name)
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"item": item})
 	case http.MethodDelete:
 		if err := requireAdmin(r); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		s.broadcastTasks.refs.Lock()
 		defer s.broadcastTasks.refs.Unlock()
 		tasks, err := s.broadcastTasks.list(0)
 		if err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		for _, task := range tasks {
@@ -446,7 +450,7 @@ func (s *Server) handleBroadcastMediaItem(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if err := s.broadcastMedia.remove(id); err != nil {
-			handleError(w, err)
+			writeBroadcastError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

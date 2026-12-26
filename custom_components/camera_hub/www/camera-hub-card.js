@@ -15,41 +15,64 @@ const CH_PTZ = [
   ['→', 'right'], ['＋', 'zoom_in'], ['－', 'zoom_out']
 ];
 
+const CH_LAYOUTS = [1, 2, 4, 8];
+
+function cardDevices(config) {
+  const ids = Array.isArray(config.device_ids) && config.device_ids.length
+    ? config.device_ids : [config.device_id];
+  return [...new Set(ids.map(id => String(id ?? '').trim()).filter(Boolean))];
+}
+
+function cardLayout(config, ids) {
+  return config.layout == null ? CH_LAYOUTS.find(n => n >= ids.length) : Number(config.layout);
+}
+
+function mediaSession() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+}
+
 class CameraHubCard extends HTMLElement {
   constructor() {
     super();
-    this._hass = null;
-    this._config = null;
     this._features = [];
-    this._content = null;
-    this._talking = false;
-    this._unsubEvents = null;
     this._recordings = [];
-    this._playing = null;
+    this._tiles = new Map();
+    this._onBlur = () => { this._stopPtz(); this._stopTalk(); };
+    this._onVisibility = () => this._update();
+    this._pageHide = () => { this._pageHidden = true; this._update(); };
+    this._pageShow = () => { this._pageHidden = false; this._update(); };
   }
 
   set hass(hass) {
+    if (this._hass?.connection !== hass?.connection) {
+      this._unsubscribe();
+      if (this._hass) this._releaseMedia();
+    }
     this._hass = hass;
-    if (!this._content) this._build();
-    this._ensureSubscribed();
     this._update();
   }
 
   setConfig(config) {
-    if (!config || !config.device_id) {
-      throw new Error('camera-hub-card 必须配置 device_id');
+    const ids = cardDevices(config || {});
+    if (!ids.length) throw new Error('请配置 device_id 或 device_ids');
+    const layout = cardLayout(config, ids);
+    if (!CH_LAYOUTS.includes(layout) || ids.length > layout) {
+      throw new Error('请选择可容纳全部摄像头的布局（1、2、4 或 8 路）');
     }
+    this._unsubscribe();
     this._releaseMedia();
-    this._recordings = [];
-    this._config = config;
+    this._tiles.clear();
+    this._ids = ids;
+    this._layout = layout;
+    // 仅在卡片的工作副本中保存当前操作目标。原始配置和画面顺序保持不变。
+    this._config = {...config, device_id:null};
     this._features = Array.isArray(config.features) ? config.features : CH_DEFAULT_FEATURES;
-    this._content = null;
     this._build();
-    if (this._hass) this._update();
+    this._update();
   }
 
   getCardSize() {
-    return 6;
+    return this._layout >= 4 ? 9 : 6;
   }
 
   static getConfigElement() {
@@ -60,33 +83,71 @@ class CameraHubCard extends HTMLElement {
     return { device_id: 'cam-01', name: '摄像头', features: CH_DEFAULT_FEATURES.slice() };
   }
 
+  static get observedAttributes() { return ['hidden']; }
+
+  attributeChangedCallback() { this._update(); }
+
   connectedCallback() {
-    this._connectMedia();
-    this._ensureSubscribed();
+    this._outside = this._pageHidden = false;
+    window.addEventListener('blur', this._onBlur);
+    window.addEventListener('pagehide', this._pageHide);
+    window.addEventListener('pageshow', this._pageShow);
+    document.addEventListener('visibilitychange', this._onVisibility);
+    if (typeof IntersectionObserver === 'function') {
+      const observer = this._observer = new IntersectionObserver(entries => {
+        if (this._observer !== observer || !entries.length) return;
+        this._outside = !entries[entries.length - 1].isIntersecting;
+        this._update();
+      });
+      observer.observe(this);
+    }
+    this._update();
   }
 
   disconnectedCallback() {
+    this._observer?.disconnect();
+    this._observer = null;
+    window.removeEventListener('blur', this._onBlur);
+    window.removeEventListener('pagehide', this._pageHide);
+    window.removeEventListener('pageshow', this._pageShow);
+    document.removeEventListener('visibilitychange', this._onVisibility);
     this._releaseMedia();
-    if (this._unsubEvents) {
-      try { this._unsubEvents(); } catch (err) { /* 忽略取消订阅异常 */ }
-      this._unsubEvents = null;
-    }
+    this._unsubscribe();
+  }
+
+  _visible() {
+    return this.isConnected && !this.hidden && !document.hidden && !this._outside && !this._pageHidden;
+  }
+
+  _unsubscribe() {
+    const sub = this._subscription;
+    this._subscription = null;
+    sub?.stop?.();
   }
 
   _ensureSubscribed() {
-    if (this._unsubEvents || !this._hass || !this._hass.connection) return;
-    this._hass.connection
-      .subscribeEvents((event) => this._onRecordings(event), CH_RECORDINGS_EVENT)
-      .then((unsub) => { this._unsubEvents = unsub; })
-      .catch(() => { /* 订阅失败不影响其他功能 */ });
+    if (!this._has('record') || this._subscription || !this._hass.connection?.subscribeEvents) return;
+    const sub = this._subscription = {};
+    this._hass.connection.subscribeEvents(event => {
+      if (this._subscription === sub) this._onRecordings(event);
+    }, CH_RECORDINGS_EVENT).then(stop => {
+      if (this._subscription === sub) sub.stop = stop;
+      else stop();
+    }).catch(() => {
+      if (this._subscription === sub) this._subscription = null;
+    });
   }
 
   _onRecordings(event) {
-    const data = event && event.data;
-    if (!data || String(data.device_id) !== String(this._config.device_id)) return;
-    this._recordings = Array.isArray(data.recordings) ? data.recordings : [];
-    this._playing = data.playing || null;
+    const data = event?.data;
+    if (!this._canControl('record') || String(data?.device_id) !== this._config.device_id) return;
+    this._recordings = Array.isArray(data.recordings)
+      ? data.recordings.filter(rec => rec && (!rec.device_id || String(rec.device_id) === this._config.device_id)) : [];
     this._renderRecordings();
+  }
+
+  _canControl(feature) {
+    return this._visible() && this._hass && this._config?.device_id && this._has(feature);
   }
 
   _has(feature) {
@@ -108,6 +169,21 @@ class CameraHubCard extends HTMLElement {
       '.ch-title{font-size:1.05em;font-weight:600;color:var(--primary-text-color)}',
       '.ch-status{font-size:0.85em;color:var(--secondary-text-color)}',
       '.ch-live video{width:100%;border-radius:8px;display:block;background:#000;aspect-ratio:16/9;object-fit:cover}',
+      '.ch-root [hidden]{display:none!important}',
+      '.ch-grid{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:6px;container-type:inline-size}',
+      '.ch-tile{position:relative;display:grid;place-items:center;padding:0;min-width:0;overflow:hidden;aspect-ratio:16/9;background:#18212c;color:#fff;border:2px solid transparent;border-radius:9px;cursor:pointer;font:inherit}',
+      '.ch-tile[aria-pressed=true]{border-color:var(--primary-color,#03a9f4)}',
+      '.ch-tile img,.ch-tile canvas,.ch-tile .ch-player,.ch-tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}',
+      '.ch-tile .player-status,.ch-tile .ch-placeholder{position:absolute;inset:0;display:grid;place-items:center;padding:4px 4px 24px;font-size:.8em;overflow:auto;background:#18212c}',
+      '.ch-tile .player-status.is-live{display:none}',
+      '.ch-caption{position:absolute;bottom:0;left:0;right:0;padding:4px 6px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:#0009;font-size:.83em}',
+      '.ch-tile:fullscreen{width:100%;height:100%;border:none}',
+      '.ch-toolbar{margin:8px 0}.ch-toolbar>*{font:inherit;color:inherit;border:1px solid var(--divider-color);padding:6px 9px;border-radius:8px;background:var(--secondary-background-color);cursor:pointer}',
+      '.ch-toolbar [aria-pressed=true]{background:var(--primary-color);color:var(--text-primary-color,#fff)}',
+      '.ch-toolbar :disabled{cursor:default;opacity:.65}',
+      '.ch-stats{font-variant-numeric:tabular-nums;font-size:.88em}',
+      '.ch-root{container-type:inline-size}',
+      '@container (max-width:560px){.ch-grid.ch-eight{--cols:2!important}}',
       '.ch-section{margin-top:12px}',
       '.ch-label{font-size:0.8em;color:var(--secondary-text-color);margin-bottom:6px;letter-spacing:.04em}',
       '.ch-ptz{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;max-width:220px;margin:0 auto}',
@@ -126,29 +202,129 @@ class CameraHubCard extends HTMLElement {
       '</style>',
       '<div class="ch-root">',
       '<div class="ch-head"><span class="ch-title" data-role="title"></span><span class="ch-status" data-role="status"></span></div>',
-      '<div class="ch-live" data-role="live"' + show('live') + '><div data-role="player"></div><button class="ch-ptz-btn" data-action="sound">开启声音</button></div><div role="status" data-role="media-error"></div>',
+      '<div class="ch-grid' + (this._layout === 8 ? ' ch-eight' : '') + '" data-role="grid" style="--cols:' + (this._layout === 8 ? 4 : Math.min(2,this._layout)) + '"></div>',
+      '<div class="ch-row ch-toolbar"><button data-action="multi" aria-pressed="false" title="开启后逐个点选画面，保留已打开的静音预览">多路同看</button><button data-action="stop-all">全部停止</button></div>',
+      '<div data-role="hint" class="ch-label"></div>',
+      '<div data-role="controls" hidden>',
+      '<strong data-role="selected"></strong>',
+      '<div class="ch-row ch-toolbar" data-role="live"' + show('live') + '>',
+      '<button data-action="sound">开启声音</button><button data-action="stats">查看统计</button>',
+      '<select data-action="profile" aria-label="切换码流"><option value="main">主码流</option><option value="sub">子码流</option></select>',
+      '<button data-action="fullscreen">全屏</button></div>',
+      '<div data-role="stats" class="ch-stats"></div><div role="status" data-role="media-error"></div>',
       '<div class="ch-section" data-role="ptz"' + show('ptz') + '><div class="ch-label">云台（按压）</div><div class="ch-ptz">' + ptzButtons + '</div></div>',
       '<div class="ch-section" data-role="talk"' + show('talk') + '><div class="ch-label">对讲</div><button class="ch-talk-btn" data-action="talk">按住说话，松开结束</button></div>',
       '<div class="ch-section" data-role="record"' + show('record') + '><div class="ch-label">录像</div><div class="ch-row"><button class="ch-ptz-btn" data-action="refresh-recordings" style="max-width:140px">刷新录像</button><button data-control="record_control" hidden></button></div><div class="ch-rec" data-role="rec-list"></div><div class="ch-live" data-role="replay"></div><button data-action="close-replay" hidden>结束回放</button><div class="ch-play-msg" data-role="play-msg" hidden></div></div>',
       '<div class="ch-section" data-role="algo"' + show('algo') + '><div class="ch-label">算法事件</div><button data-control="analysis_control" hidden></button><div class="ch-row"><span class="ch-pill" data-role="algo-type">—</span><span class="ch-pill" data-role="algo-time"></span></div></div>',
       '<div class="ch-section" data-role="alarm"' + show('alarm') + '><div class="ch-label">告警</div><div class="ch-row"><span class="ch-alert" data-role="alarm-count"></span></div></div>',
-      '</div>'
+      '</div></div>'
     ].join('');
 
     while (this.firstChild) this.removeChild(this.firstChild);
     this.appendChild(root);
     this._content = root;
+    const grid = root.querySelector('[data-role="grid"]');
+    for (let i = 0; i < this._layout; i++) {
+      const id = this._ids[i];
+      if (!id) {
+        const empty = document.createElement('span');
+        empty.className = 'ch-tile';
+        empty.textContent = '未配置';
+        grid.appendChild(empty);
+        continue;
+      }
+      const button = document.createElement('button');
+      button.className = 'ch-tile';
+      button.type = 'button';
+      button.setAttribute('data-action','select');
+      button.setAttribute('aria-pressed','false');
+      const placeholder = document.createElement('span');
+      placeholder.className = 'ch-placeholder';
+      button.appendChild(placeholder);
+      let image, still;
+      if (this._has('live')) {
+        image = document.createElement('img');
+        image.alt = '';
+        image.loading = 'lazy';
+        image.referrerPolicy = 'no-referrer';
+        image.hidden = true;
+        image.onerror = () => { image.hidden = true; };
+        still = document.createElement('canvas');
+        still.hidden = true;
+        button.append(image, still);
+      }
+      const playerBox = document.createElement('span');
+      playerBox.className = 'ch-player';
+      const caption = document.createElement('span');
+      caption.className = 'ch-caption';
+      caption.setAttribute('data-role','caption');
+      button.append(playerBox, caption);
+      grid.appendChild(button);
+      this._tiles.set(id, {button, image, still, placeholder, playerBox, caption, profile:'main'});
+      button.onclick = () => {
+        if (root === this._content && this._visible() && this._hass) this._select(id);
+      };
+    }
     this._bindEvents();
-    if (this._recordings.length) this._renderRecordings();
+  }
+
+  _action(name) {
+    return this._content.querySelector('[data-action="' + name + '"]');
   }
 
   _bindEvents() {
+    const multi = this._action('multi');
+    multi.hidden = this._ids.length < 2 || !this._has('live');
+    multi.onclick = () => {
+      this._multi = !this._multi;
+      if (!this._multi) {
+        for (const [id, tile] of this._tiles) if (id !== this._config.device_id) this._closeTile(tile);
+      }
+      this._update();
+    };
+    this._action('stop-all').onclick = () => { this._releaseMedia(); this._update(); };
+    this._action('sound').onclick = () => {
+      if (!this._canControl('live') || !this._livePlayer) return;
+      this._sound = this._livePlayer.setAudioEnabled?.(!this._sound);
+      this._action('sound').textContent = this._sound ? '关闭声音' : '开启声音';
+    };
+    this._action('stats').onclick = async () => {
+      const player = this._livePlayer;
+      if (!player?.mediaInfo) return;
+      const info = await player.mediaInfo().catch(() => '');
+      if (player === this._livePlayer) this._setText('[data-role="stats"]', info || '暂无统计，请在出图后重试');
+    };
+    this._action('fullscreen').onclick = async () => {
+      const tile = this._tiles.get(this._config.device_id);
+      if (!tile || !this._livePlayer) return;
+      try {
+        if (tile.button.requestFullscreen) await tile.button.requestFullscreen();
+        else tile.playerBox.querySelector('video').webkitEnterFullscreen();
+      } catch {
+        if (tile === this._tiles.get(this._config.device_id)) this._setText('[data-role="media-error"]','当前浏览器无法全屏');
+      }
+    };
+    const profile = this._action('profile');
+    profile.onchange = () => {
+      const tile = this._tiles.get(this._config.device_id);
+      if (!tile || !this._livePlayer || profile.disabled || !['main','sub'].includes(profile.value) || profile.value === tile.profile) return;
+      this._stopTalk();
+      this._closeTile(tile);
+      tile.profile = profile.value;
+      this._connectMedia();
+      this._update();
+    };
     const ptzWrap = this._content.querySelector('[data-role="ptz"]');
     if (ptzWrap) {
       ptzWrap.querySelectorAll('button[data-direction]').forEach((btn) => {
         btn.addEventListener('pointerdown', (ev) => {
           ev.preventDefault();
-          this._pressPtz(btn.getAttribute('data-direction'));
+          if (ev.button !== 0 || ev.isPrimary === false) return;
+          btn.setPointerCapture?.(ev.pointerId);
+          this._pressPtz(btn.getAttribute('data-direction'), ev.pointerId);
+        });
+        ['pointerup','pointercancel','lostpointercapture','pointerleave'].forEach(type=>{
+          btn.addEventListener(type,ev=>this._stopPtz(ev.pointerId));
         });
       });
     }
@@ -168,9 +344,24 @@ class CameraHubCard extends HTMLElement {
     if (refresh) refresh.addEventListener('click', () => this._refreshRecordings());
   }
 
-  _pressPtz(direction) {
-    if (!this._hass || !this._config) return;
+  _stopPtz(pointerId) {
+    const active = this._ptzAction;
+    if (!active || (pointerId !== undefined && active.pointerId !== pointerId)) return;
+    this._ptzAction = null;
+    clearTimeout(active.timer);
+    active.hass.callService(CH_DOMAIN, 'ptz', {
+      device_id: active.device, direction: 'stop', duration_ms: 50
+    }).catch(() => {});
+  }
+
+  _pressPtz(direction, pointerId) {
+    if (!this._canControl('ptz') || this._content.querySelector('[data-role="ptz"]').hidden) return;
+    this._stopPtz();
     const duration = Math.min(2000, Math.max(50, Number(this._config.duration_ms) || 300));
+    const active = this._ptzAction = {hass:this._hass, device:this._config.device_id, pointerId};
+    active.timer = setTimeout(() => {
+      if (this._ptzAction === active) this._ptzAction = null;
+    }, duration);
     this._hass.callService(CH_DOMAIN, 'ptz', {
       device_id: this._config.device_id,
       direction: direction,
@@ -178,57 +369,124 @@ class CameraHubCard extends HTMLElement {
     }).catch(() => { /* 错误由 HA 侧记录，卡片不暴露后端内部信息 */ });
   }
 
-  _releaseMedia() {
-    this._stopTalk();
+  _closeTile(tile) {
+    if (!tile?.media) return;
+    // 原生设备可能没有可用的 HA 单帧图。只在关闭已有预览时保存一帧，不额外取流。
+    const video = tile.playerBox.querySelector('video');
+    if (this._visible() && video?.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      const ratio = Math.min(1, 400 / video.videoWidth, 300 / video.videoHeight);
+      const still = tile.still;
+      still.width = Math.max(1, Math.round(video.videoWidth * ratio));
+      still.height = Math.max(1, Math.round(video.videoHeight * ratio));
+      try {
+        still.getContext('2d').drawImage(video,0,0,still.width,still.height);
+        still.hidden = false;
+      } catch { still.hidden = true; }
+    }
+    if (document.fullscreenElement === tile.button) document.exitFullscreen?.().catch(() => {});
+    tile.media.WebRTCPlayer.dispose();
+    tile.playerBox.replaceChildren();
+    tile.media = tile.player = null;
+    tile.phase = '';
+    tile.profile = 'main';
+  }
+
+  _closeReplay() {
     this._replay?.dispose();
-    this._replayMedia?.WebRTCPlayer.dispose();
-    this._media?.WebRTCPlayer.dispose();
-    this._livePlayer = null;
-    this._media = null;
-    window.removeEventListener('blur', this._releaseHold);
-    document.removeEventListener('visibilitychange', this._releaseHold);
+    this._replay = null;
+    if (!this._content || !this._tiles.size) return;
+    this._content.querySelector('[data-role="replay"]').replaceChildren();
+    this._action('close-replay').hidden = true;
+  }
+
+  _clearSelection() {
+    this._stopPtz();
+    this._stopTalk();
+    this._closeReplay();
+    this._livePlayer?.setAudioEnabled?.(false);
+    this._media = this._livePlayer = null;
+    this._recordings = [];
+    if (this._config) this._config.device_id = null;
+    if (!this._tiles.size) return;
+    this._sound = false;
+    this._action('sound').textContent = '开启声音';
+    this._content.querySelector('[data-role="controls"]').hidden = true;
+    this._setText('[data-role="stats"]','');
+    this._setText('[data-role="media-error"]','');
+    this._renderRecordings();
+  }
+
+  _releaseMedia() {
+    this._clearSelection();
+    for (const tile of this._tiles.values()) {
+      this._closeTile(tile);
+      tile.button.setAttribute('aria-pressed','false');
+    }
+    this._multi = false;
+  }
+
+  _select(id) {
+    const previous = this._config.device_id;
+    this._clearSelection();
+    if (previous && (!this._multi || previous === id)) this._closeTile(this._tiles.get(previous));
+    if (previous !== id) {
+      this._config.device_id = id;
+      this._connectMedia();
+    }
+    this._update();
   }
 
   _connectMedia() {
-    if (this._media || !this.isConnected || !this._hass || !this._content || !this._config) return;
-    const device = this._config.device_id;
-    const session = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
-    const call = (action, payload = '') => this._hass.callWS({
-      type: 'camera_hub/media', device_id: device, action, session, payload
+    const device = this._config?.device_id;
+    if (!device || !this._visible() || !this._hass || !this._content) return;
+    const tile = this._tiles.get(device);
+    if (tile?.media) {
+      this._media = tile.media;
+      this._livePlayer = tile.player;
+      return;
+    }
+    const camera = this._findCameraEntity(device);
+    if (this._hass.user?.is_admin === false || (tile && !this._available(camera))) return;
+    if (!this._has('live') && !this._has('talk')) return;
+    const session = mediaSession();
+    // 松手后迟到的启动确认仍需用原连接和原会话停止。
+    const hass = this._hass;
+    const call = (action, payload = '', extra) => hass.callWS({
+      type: 'camera_hub/media', device_id: device, action, session, payload, ...extra
     });
-    const toast = msg => this._setText('[data-role="media-error"]', msg);
-    this._media = createCardMedia({
-      ui: { toast },
+    const media = this._media = createCardMedia({
+      ui: { toast: msg => {
+        if (this._media === media) this._setText('[data-role="media-error"]', msg);
+      } },
       api: {
-        webrtcSignal: (_, offer) => call('offer', offer),
+        // 旧集成的命令 schema 拒绝额外字段。默认码流继续沿用原始 offer。
+        webrtcSignal: (_, offer, channel, profile) => call('offer', offer, profile === 'sub' ? {profile} : {}),
         talk: async (_, action) => {
           try { await call(action); return {ok:true}; }
-          catch (err) { return {ok:false, status:err.code ? 403 : 0, error:err.message || '对讲请求失败'}; }
+          catch (err) { return {ok:false, status:err.code ? 403 : 0, error:'对讲请求失败，请检查设备和授权'}; }
         },
         sendAudio: (_, packet) => call('audio', btoa(String.fromCharCode(...packet)))
       }
     });
-    this._releaseHold = () => this._stopTalk();
-    window.addEventListener('blur', this._releaseHold);
-    document.addEventListener('visibilitychange', this._releaseHold);
-    if (!this._features.includes('live')) return;
-    const container = this._content.querySelector('[data-role="player"]');
-    const protocol = this._findCameraEntity()?.attributes?.protocol;
-    const player = this._livePlayer = this._media.WebRTCPlayer.attach({
-      container, deviceId:device, autoRecover:['xiaomi','gb28181'].includes(protocol)
-    });
-    const button = this._content.querySelector('[data-action="sound"]');
-    button.onclick = () => {
-      this._sound = !this._sound;
-      player.setAudioEnabled?.(this._sound);
-      button.textContent = this._sound ? '关闭声音' : '开启声音';
-    };
+    if (!tile) return;
+    tile.media = media;
+    if (!this._has('live')) return;
     this._sound = false;
-    button.textContent = '开启声音';
+    this._action('sound').textContent = '开启声音';
+    this._setText('[data-role="stats"]','');
+    this._livePlayer = tile.player = media.WebRTCPlayer.attach({
+      container:tile.playerBox, deviceId:device, profile:tile.profile,
+      autoRecover:true,
+      onStatus:phase => {
+        if (tile.media !== media || phase === 'closed' || phase === tile.phase) return;
+        tile.phase = phase;
+        if (tile.player) this._updateStatus();
+      }
+    });
   }
 
   _startTalk() {
-    if (this._talking || !this._media) return;
+    if (this._talking || !this._media || !this._canControl('talk') || this._content.querySelector('[data-role="talk"]')?.hidden) return;
     const btn = this._content.querySelector('[data-action="talk"]');
     const fail = message => {
       if (this._talking !== handle) return;
@@ -258,7 +516,7 @@ class CameraHubCard extends HTMLElement {
   }
 
   _refreshRecordings() {
-    if (!this._hass || !this._config) return;
+    if (!this._canControl('record')) return;
     this._hass.callService(CH_DOMAIN, 'play_recordings', {
       device_id: this._config.device_id
     }).catch(() => {});
@@ -284,6 +542,7 @@ class CameraHubCard extends HTMLElement {
       const size = sizeText(rec.size);
       item.textContent = String(label) + (size ? ' · ' + size : '') + (when ? ' · ' + when : '');
       item.addEventListener('click', () => {
+        if (this._recordings[idx] !== rec) return;
         this._playRecording(String(rec.name || rec.id || label));
       });
       list.appendChild(item);
@@ -291,57 +550,57 @@ class CameraHubCard extends HTMLElement {
   }
 
   _playRecording(recording) {
-    this._replay?.dispose();
-    const container = this._content.querySelector('[data-role="replay"]');
-    const close = this._content.querySelector('[data-action="close-replay"]');
+    if (!this._canControl('record') || this._hass.user?.is_admin === false) return;
     const device = this._config.device_id;
-    const session = crypto.randomUUID().replaceAll('-', '');
-    this._replay?.dispose();
-    this._replayMedia?.WebRTCPlayer.dispose();
+    const tile = this._tiles.get(device);
+    this._stopTalk();
+    this._closeReplay();
+    this._closeTile(tile);
+    this._media = this._livePlayer = null;
+    this._setText('[data-role="stats"]','');
+    const container = this._content.querySelector('[data-role="replay"]');
+    const close = this._action('close-replay');
+    const session = mediaSession();
     const media = createCardMedia({api:{
       webrtcSignal: (_, payload) => this._hass.callWS({
         type:'camera_hub/media', action:'offer', device_id:device, payload, session, recording
       })
     }});
-    this._replayMedia = media;
     this._replay = media.WebRTCPlayer.attach({container, deviceId:device});
     const video = container.querySelector('video');
     if (video) video.controls = true;
     close.hidden = false;
     close.onclick = () => {
-      this._replay.dispose();
-      container.replaceChildren();
-      close.hidden = true;
+      if (!this._replay || this._config.device_id !== device) return;
+      this._clearSelection();
+      this._update();
     };
+    this._update();
   }
 
   _updateSwitches() {
     for (const button of this._content.querySelectorAll('[data-control]')) {
       const kind = button.dataset.control;
-      const entity = Object.values(this._hass.states).find(s =>
-        s.entity_id.startsWith('switch.') && s.attributes.camera_hub_kind === kind &&
+      const entity = Object.values(this._hass.states || {}).find(s =>
+        s.entity_id?.startsWith('switch.') && s.attributes.camera_hub_kind === kind &&
         s.attributes.device_id === this._config.device_id);
       button.hidden = !entity || !['on','off'].includes(entity.state);
-      if (button.hidden) continue;
+      if (button.hidden) { button.onclick = null; continue; }
       const on = entity.state === 'on';
       button.textContent = (on ? '停止' : '开启') + (kind === 'record_control' ? '录像' : '本地分析');
-      button.onclick = () => this._hass.callService('switch', on ? 'turn_off' : 'turn_on',
-        {entity_id:entity.entity_id}).catch(() => this._setText('[data-role="media-error"]','操作失败，请检查总开关与授权'));
+      button.onclick = () => {
+        if (!this._canControl(kind === 'record_control' ? 'record' : 'algo') ||
+            entity.attributes.device_id !== this._config.device_id) return;
+        this._hass.callService('switch', on ? 'turn_off' : 'turn_on', {entity_id:entity.entity_id})
+          .catch(() => {
+            if (entity.attributes.device_id === this._config.device_id) this._setText('[data-role="media-error"]','操作失败，请检查总开关与授权');
+          });
+      };
     }
   }
 
-  _findCameraEntity() {
-    if (!this._hass || !this._config) return null;
-    const target = String(this._config.device_id);
-    const states = this._hass.states || {};
-    for (const id of Object.keys(states)) {
-      if (id.indexOf('camera.') !== 0) continue;
-      const state = states[id];
-      if (state.attributes && String(state.attributes.device_id) === target) {
-        return { entity_id: id, attributes: state.attributes };
-      }
-    }
-    return null;
+  _findCameraEntity(device) {
+    return this._cameras?.get(device);
   }
 
   _findHubSensor(kind) {
@@ -361,17 +620,101 @@ class CameraHubCard extends HTMLElement {
     if (el && el.textContent !== String(text)) el.textContent = String(text);
   }
 
+  _available(camera) {
+    return camera && camera.state !== 'unavailable' && camera.attributes.online !== false &&
+      camera.attributes.enabled !== false;
+  }
+
+  _updateStatus() {
+    let live = 0, opening = 0, active = 0;
+    for (const [id,tile] of this._tiles) {
+      const selected = id === this._config.device_id;
+      const phase = tile.phase;
+      if (phase === 'live') live++;
+      if (phase === 'connecting') opening++;
+      if (tile.player) active++;
+      const status = !tile.available ? '不可用' : phase === 'live' ? '实时' : phase === 'error' ? '连接失败'
+        : phase === 'connecting' ? '连接中' : selected && this._replay ? '回放中' : '';
+      const caption = (selected ? '✓ ' : '') + tile.name + (status ? ' · ' + status : '');
+      if (tile.caption.textContent !== caption) tile.caption.textContent = caption;
+    }
+    this._action('stop-all').hidden = !active || !this._multi;
+    this._setText('[data-role="status"]',live ? live + ' 路实时' : opening ? '连接中' : this._replay ? '录像回放' : '');
+  }
+
+  _updateTile(id, tile, camera) {
+    const available = !!this._available(camera);
+    const selected = id === this._config.device_id;
+    if ((!available || this._hass.user?.is_admin === false) && (tile.media || (selected && this._replay))) {
+      if (selected) this._clearSelection();
+      this._closeTile(tile);
+    }
+    const attrs = camera?.attributes || {};
+    tile.name = attrs.friendly_name || id;
+    tile.button.setAttribute('aria-pressed', String(id === this._config.device_id));
+    tile.available = available;
+    tile.placeholder.textContent = !available ? '设备不可用' : tile.image ? '暂无静态图' : '点击选择';
+
+    // 只加载 HA 为该实体提供的单帧图片。避免因状态刷新、临时签名轮换或图片失败反复抓图。
+    if (!tile.image || !available || tile.player || !tile.still.hidden || tile.pictureEntity === camera.entity_id) return;
+    const picture = attrs.entity_picture;
+    if (typeof picture !== 'string' || picture.split('?')[0] !== '/api/camera_proxy/' + camera.entity_id) return;
+    tile.pictureEntity = camera.entity_id;
+    tile.image.hidden = false;
+    tile.image.src = picture;
+  }
+
   _update() {
-    if (!this._hass || !this._content || !this._config) return;
-    this._setText('[data-role="title"]', this._config.name || this._config.device_id);
-
+    if (!this._content || !this._config) return;
+    if (!this._visible() || !this._hass) {
+      this._releaseMedia();
+      this._unsubscribe();
+      return;
+    }
+    this._ensureSubscribed();
+    // HA 的状态集可能很大。每次更新只为当前布局中的摄像头建一次索引。
+    this._cameras = new Map();
+    const states = this._hass.states || {};
+    for (const id of Object.keys(states)) {
+      if (!id.startsWith('camera.')) continue;
+      const state = states[id];
+      const device = String(state.attributes?.device_id);
+      if (this._tiles.has(device)) this._cameras.set(device, {entity_id:id, state:state.state, attributes:state.attributes});
+    }
+    for (const [id,tile] of this._tiles) {
+      this._updateTile(id, tile, this._findCameraEntity(id));
+    }
+    this._action('multi').setAttribute('aria-pressed',String(!!this._multi));
+    this._updateStatus();
+    this._setText('[data-role="title"]',this._config.name || (this._ids.length === 1 ? this._tiles.get(this._ids[0]).name : '摄像头'));
+    const target = this._tiles.get(this._config.device_id);
+    this._setText('[data-role="hint"]', this._multi ? '点选画面加入同看，声音和控制跟随选中画面。再点一次关闭该路。'
+      : target ? '再点选中画面可取消选择' : this._has('live') ? '点击画面开始预览并显示控制区' : '点击选择设备');
+    this._content.querySelector('[data-role="controls"]').hidden = !target;
+    if (!target) return;
+    const camera = this._findCameraEntity(this._config.device_id);
+    const attrs = camera?.attributes || {};
+    const supports = key => !Array.isArray(attrs.capabilities) || attrs.capabilities.includes(key);
+    this._setText('[data-role="selected"]',target.name);
+    if (this._hass.user?.is_admin === false && ['live','talk','record'].some(f => this._has(f))) {
+      this._setText('[data-role="media-error"]','当前集成仅允许管理员使用实时音视频和回放');
+    }
+    if (!supports('talk') && this._talking) this._stopTalk();
+    if (!supports('ptz') || !this._available(camera) || !this._has('ptz')) this._stopPtz();
+    if (!supports('audio') && this._sound) {
+      this._livePlayer?.setAudioEnabled?.(false);
+      this._sound = false;
+      this._action('sound').textContent = '开启声音';
+    }
     this._updateSwitches();
-    const camera = this._findCameraEntity();
-    const attrs = camera ? camera.attributes : {};
-    const online = camera ? attrs.online !== false : false;
-    this._setText('[data-role="status"]', online ? '● 在线' : '○ 离线');
-
-    this._connectMedia();
+    this._content.querySelector('[data-role="ptz"]').hidden = !this._has('ptz') || !this._available(camera) || !supports('ptz');
+    this._content.querySelector('[data-role="talk"]').hidden = !this._has('talk') || !this._media || !supports('talk');
+    this._content.querySelector('[data-role="live"]').hidden = !this._livePlayer;
+    this._action('sound').disabled = !supports('audio');
+    const profile = this._action('profile');
+    profile.value = target.profile;
+    profile.disabled = !Array.isArray(attrs.stream_profiles) || !attrs.stream_profiles.includes('sub');
+    profile.title = profile.disabled ? '当前集成或设备未提供子码流切换' : '切换码流';
 
     const last = this._findHubSensor('device_last_event');
     const lastAttrs = last && last.state !== 'unavailable' ? (last.attributes || {}) : {};
@@ -416,13 +759,40 @@ class CameraHubCardEditor extends HTMLElement {
       this.append(row);
     };
     const devices = this._devices || [];
-    const selector = document.createElement('select');
-    selector.append(new Option('选择已接入的摄像头',''));
-    for (const [id,name] of devices) selector.append(new Option(name,id));
-    if (cfg.device_id && !devices.some(([id]) => id === cfg.device_id)) selector.append(new Option(cfg.device_id,cfg.device_id));
-    selector.value = cfg.device_id || '';
-    selector.onchange = () => { if (selector.value) this._change('device_id',selector.value); };
-    field('摄像头',selector);
+    const ids = cardDevices(cfg);
+    const layout = cardLayout(cfg, ids);
+    const save = (list, size) => {
+      const next = {...this._config, device_id:list[0], layout:size};
+      if (size === 1) delete next.device_ids;
+      else next.device_ids = list;
+      this._config = next;
+      this._render();
+      this.dispatchEvent(new CustomEvent('config-changed',{detail:{config:next},bubbles:true,composed:true}));
+    };
+    for (let i = 0; i < layout; i++) {
+      const selector = document.createElement('select');
+      selector.setAttribute?.('data-field','device-' + (i+1));
+      selector.append(new Option('选择已接入的摄像头',''));
+      for (const [id,name] of devices) {
+        if (!ids.includes(id) || id === ids[i]) selector.append(new Option(name,id));
+      }
+      if (ids[i] && !devices.some(([id]) => id === ids[i])) selector.append(new Option(ids[i],ids[i]));
+      selector.value = ids[i] || '';
+      selector.onchange = () => {
+        const list = ids.slice();
+        list[i] = selector.value;
+        const selected = list.filter(Boolean);
+        if (selected.length) save(selected,layout);
+        else selector.value = ids[i] || '';
+      };
+      field(layout === 1 ? '摄像头' : '摄像头 ' + (i+1),selector);
+    }
+    const sizes = document.createElement('select');
+    sizes.setAttribute?.('data-field','layout');
+    for (const size of CH_LAYOUTS) sizes.append(new Option(size + ' 路',String(size)));
+    sizes.value = String(layout);
+    sizes.onchange = () => save(ids.slice(0,Number(sizes.value)),Number(sizes.value));
+    field('画面布局',sizes);
     for (const [key,label,def,max] of [['name','显示名称',''],['talk_volume','对讲音量 (%)',50],['talk_timeout','对讲秒数 (0 不限)',0,3600]]) {
       const input = document.createElement('input');
       const numeric = typeof def === 'number';
@@ -461,12 +831,7 @@ function createCardMedia(CH) {
 const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream: globalThis.MediaStream, isSecureContext: globalThis.isSecureContext, AudioWorkletNode: globalThis.AudioWorkletNode, AudioContext: globalThis.AudioContext};
 /* WebRTC 播放器：浏览器原生 RTCPeerConnection + camera-hub SDP 信令代理。
  *
- * 架构：浏览器无法直连 go2rtc 在服务器本机的地址（127.0.0.1:1984），
- * 因此 SDP offer/answer 经本平台 /api/v1/devices/{id}/webrtc 代理转发，
- * 媒体流（RTP/ICE）仍是浏览器 ↔ go2rtc 的 WebRTC 直连。
- *
- * 采用 non-trickle：本地 offer 等 ICE 收集完成后一次性发送，answer 一次性应用，
- * 避免实现 PATCH candidate 通道。go2rtc 的 WHEP 同步端点支持此模式。
+ * 后端按协议选择原生媒体服务或小米中继。ICE 候选收集完成后一次交换 SDP。
  *
  * 安全：播放器默认静音（muted + playsinline），不自动外放声音；
  * 只做视频接入，不驱动任何执行器；切换设备/离开页面时务必 dispose() 释放资源。
@@ -576,12 +941,13 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       var state = CH.store && CH.store.state;
       if (!state) return true;
       if (opts.gbChannel) return !state.gb28181 || state.gb28181.enabled;
+      if (opts.archiveIndex) return true;
       if (state.selectedDeviceId && state.selectedDeviceId !== deviceId) return false;
       if (opts.profile && state.streamProfile && opts.profile !== state.streamProfile) return false;
       return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
     }
 
-    // 小米会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
+    // 实时会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
     function scheduleRetry() {
       if (playBlocked || !stillSelected()) return false;
       if (opts.autoRecover ? retries >= 5 : retries || everPlayed) return false;
@@ -890,17 +1256,17 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
         if (retries && !stillSelected()) { dispose(); return; }
         var sdp = peer.localDescription && peer.localDescription.sdp;
         if (!sdp) throw new Error('本地 SDP 为空');
-        setStatus('connecting', '正在与 go2rtc 协商…');
+        setStatus('connecting', '正在协商音视频…');
         if (!active()) return;
         signalController = typeof AbortController === 'function' ? new AbortController() : null;
-        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal);
+        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal, opts.archiveIndex, opts.archiveStart);
         signaling = true;
         var answerSDP = await pending;
         signaling = false;
         if (!active()) return;
         signalController = null;
         if (retries && !stillSelected()) { dispose(); return; }
-        if (!answerSDP) throw new Error('go2rtc 未返回 SDP answer');
+        if (!answerSDP) throw new Error('媒体服务未返回 SDP answer');
         await peer.setRemoteDescription({type: 'answer', sdp: answerSDP});
         if (!active()) return;
         negotiated = true;
@@ -910,6 +1276,20 @@ const window = {CH, RTCPeerConnection: globalThis.RTCPeerConnection, MediaStream
       } catch (err) {
         if (!active()) return;
         closePeer();
+        if (signaling && err && ['device_auth','transcode_busy','media_format'].includes(err.mediaCode)) {
+          setStatus('error', {
+            device_auth:'摄像头认证失败，请检查设备账号和权限',
+            transcode_busy:'兼容转码已满，请尝试子码流或稍后重试',
+            media_format:'设备媒体格式无法播放，请检查编码设置'
+          }[err.mediaCode]);
+          return;
+        }
+        if (signaling && opts.archiveIndex) {
+          setStatus('error', opts.archiveStart && err?.status === 404 ? '所选时刻没有可用录像，请更换时间'
+            : opts.archiveStart && err?.status === 400 ? '设备不支持此回放起点，请更换时间或留空'
+            : '设备录像回放失败，请检查录像服务和编码');
+          return;
+        }
         if (signaling && temporarySignalError(err) && scheduleRetry()) {
           setStatus('connecting', '实时画面连接失败，正在重试一次…');
           return;

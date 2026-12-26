@@ -140,6 +140,19 @@ function browser(opts = {}) {
   return s;
 }
 
+test('手动停止后重新播放仍启用断流恢复，停止期间不重建连接', () => {
+  const b = browser();
+  assert.equal(b.players[0].autoRecover,true);
+  b.el('preview-toggle').fire('click');
+  b.advance(60000);
+  assert.equal(b.players.length,1);
+  assert.equal(b.players[0].closed,1);
+  b.el('preview-toggle').fire('click');
+  assert.equal(b.players.length,2);
+  assert.equal(b.players[1].autoRecover,true);
+  b.leave();
+});
+
 test('首帧前和只读会话不启动执行器，开关声音与音量刷新不重建播放器', async () => {
   const b = browser();
   b.el('up').fire('pointerdown');

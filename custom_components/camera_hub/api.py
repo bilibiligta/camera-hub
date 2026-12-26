@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import asyncio
-import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -19,21 +19,23 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
-    API_PREFIX,
     DEFAULT_TIMEOUT,
     ENDPOINT_DEVICES,
     ENDPOINT_EVENTS,
     MAX_PTZ_DURATION_MS,
+    MAX_SDP_BYTES,
+    MAX_SNAPSHOT_BYTES,
     MIN_PTZ_DURATION_MS,
     PTZ_DIRECTIONS,
+    STREAM_PROFILES,
     endpoint_play,
     endpoint_ptz,
     endpoint_recordings,
+    endpoint_snapshot,
     endpoint_stream,
     endpoint_talk,
+    endpoint_webrtc,
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class CameraHubApiError(Exception):
@@ -49,7 +51,35 @@ class CameraHubConnectionError(CameraHubApiError):
 
 
 class CameraHubPlaybackError(CameraHubApiError):
-    """回放暂不可用（后端 502/503/400：go2rtc 未配置/注册失败/文件名非法）。"""
+    """旧版回放接口暂不可用。"""
+
+
+def _check_media_id(device_id: str) -> None:
+    """保持与 WebSocket 长度限制一致，排除无法编码成普通路径段的点目录。"""
+    if (
+        not isinstance(device_id, str)
+        or not device_id.strip()
+        or not device_id.isprintable()
+        or len(device_id) > 128
+        or device_id in (".", "..")
+    ):
+        raise CameraHubApiError("设备标识无效")
+
+
+async def _read_media(response: aiohttp.ClientResponse, mime: str, limit: int) -> bytes:
+    """按实际字节数限制响应，兼容无 Content-Length 的分块传输。"""
+    if response.status != 200 or response.content_type != mime:
+        raise CameraHubApiError("媒体响应格式不正确")
+    if response.content_length is not None and response.content_length > limit:
+        raise CameraHubApiError("媒体响应超出上限")
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > limit:
+            raise CameraHubApiError("媒体响应超出上限")
+        data.extend(chunk)
+    if response.content_length is not None and len(data) != response.content_length:
+        raise CameraHubApiError("媒体响应不完整")
+    return bytes(data)
 
 
 class CameraHubApi:
@@ -79,6 +109,7 @@ class CameraHubApi:
         json_body: dict[str, Any] | None = None,
         playback: bool = False,
         offer: str | None = None,
+        snapshot: bool = False,
     ) -> Any:
         """发起一次带令牌的请求，统一处理鉴权/超时/非 2xx。
 
@@ -86,6 +117,16 @@ class CameraHubApi:
         """
         session = async_get_clientsession(self._hass)
         headers = {"Accept": "application/json"}
+        timeout = self._timeout
+        if snapshot:
+            headers["Accept"] = "image/jpeg"
+            # 后端允许冷启动和排队合计 12 秒。
+            timeout = aiohttp.ClientTimeout(total=15)
+        elif offer is not None:
+            headers["Accept"] = headers["Content-Type"] = "application/sdp"
+            timeout = aiohttp.ClientTimeout(total=25)
+        if snapshot or offer is not None:
+            headers["Accept-Encoding"] = "identity"
         # SEC：令牌只在此处注入 header，不参与任何日志/状态拼接
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
@@ -98,7 +139,8 @@ class CameraHubApi:
                 json=json_body,
                 data=offer,
                 allow_redirects=False,
-                timeout=self._timeout if offer is None else aiohttp.ClientTimeout(total=25),
+                auto_decompress=not snapshot and offer is None,
+                timeout=timeout,
             ) as resp:
                 if resp.status in (401, 403):
                     # 不打印响应正文，避免泄露后端内部信息；不重试。
@@ -106,24 +148,29 @@ class CameraHubApi:
                         f"camera-hub 拒绝访问（HTTP {resp.status}），功能可能被屏蔽"
                     )
                 if playback and resp.status in (400, 502, 503):
-                    # 回放依赖 go2rtc：400 文件名非法、502 注册流失败、503 未配置
                     raise CameraHubPlaybackError(f"录像回放暂不可用（HTTP {resp.status}）")
+                if not 200 <= resp.status < 300:
+                    # 错误正文和连接异常可能包含后端地址，不能转发给 HA。
+                    raise CameraHubApiError(f"camera-hub 返回 HTTP {resp.status}")
+                if snapshot:
+                    image = await _read_media(resp, "image/jpeg", MAX_SNAPSHOT_BYTES)
+                    if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
+                        raise CameraHubApiError("静态图格式不正确")
+                    return image
+                if offer is not None:
+                    answer = await _read_media(resp, "application/sdp", MAX_SDP_BYTES)
+                    if not answer.startswith((b"v=0\r\n", b"v=0\n")):
+                        raise CameraHubApiError("媒体协商响应无效")
+                    return answer.decode("utf-8")
                 if resp.status == 204:
                     return None
-                if not 200 <= resp.status < 300:
-                    text = await resp.text()
-                    raise CameraHubApiError(
-                        f"camera-hub 返回 HTTP {resp.status}: {text[:200]}"
-                    )
-                if offer is not None:
-                    return await resp.text()
                 try:
                     return await resp.json(content_type=None)
                 except (ValueError, aiohttp.ContentTypeError):
                     # 容错：后端偶尔返回纯文本/空体，按文本兜底
                     return (await resp.text()) or None
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise CameraHubConnectionError(f"无法连接 camera-hub: {err}") from err
+        except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError):
+            raise CameraHubConnectionError("无法获取 camera-hub 响应") from None
 
     @staticmethod
     def _as_list(data: Any, *keys: str) -> list[Any]:
@@ -150,6 +197,11 @@ class CameraHubApi:
         """获取事件列表。"""
         data = await self._request("GET", ENDPOINT_EVENTS)
         return [e for e in self._as_list(data, "events", "items", "data") if isinstance(e, dict)]
+
+    async def async_get_snapshot(self, device_id: str) -> bytes:
+        """仅通过已鉴权的后端请求取得 JPEG，不解析流地址。"""
+        _check_media_id(device_id)
+        return await self._request("GET", endpoint_snapshot(device_id), snapshot=True)
 
     async def async_get_stream(self, device_id: str) -> dict[str, Any]:
         """获取设备流地址。返回 {url, profile} 的规范化字典。"""
@@ -184,15 +236,40 @@ class CameraHubApi:
         )
         return data["enabled"]
 
-    async def async_media(self, device_id: str, action: str, payload: str, session: str, recording: str = "") -> Any:
+    async def async_media(
+        self, device_id: str, action: str, payload: str, session: str,
+        recording: str = "", profile: str = "main",
+    ) -> Any:
+        """只有实时预览的子码流请求需要附加 profile。"""
+        _check_media_id(device_id)
+        if profile not in STREAM_PROFILES or action not in ("offer", "start", "audio", "stop"):
+            raise CameraHubApiError("媒体操作或码流无效")
+        if not isinstance(payload, str) or len(payload) > MAX_SDP_BYTES:
+            raise CameraHubApiError("媒体请求无效")
         if action == "offer":
-            path = endpoint_stream(device_id).removesuffix("/stream") + "/webrtc"
-            if recording:
-                from urllib.parse import quote
-                path = endpoint_stream(device_id).removesuffix("/stream") + "/recordings/" + quote(recording, safe="") + "/webrtc"
+            try:
+                size = len(payload) if payload.isascii() else len(payload.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise CameraHubApiError("媒体协商请求无效") from None
+            if size > MAX_SDP_BYTES or not payload.strip():
+                raise CameraHubApiError("媒体协商请求无效")
+            if (
+                not isinstance(recording, str)
+                or len(recording) > 255
+                or not recording.isprintable()
+                or recording in (".", "..")
+            ):
+                raise CameraHubApiError("录像名称无效")
+            path = endpoint_webrtc(device_id, recording)
+            if not recording and profile == "sub":
+                path += "?profile=sub"
             return await self._request("POST", path, offer=payload)
+        if not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session):
+            raise CameraHubApiError("对讲会话无效")
         body = {"action": action, "session": session}
         if action == "audio":
+            if not payload or len(payload) > 2136:
+                raise CameraHubApiError("对讲音频长度无效")
             body["audio"] = payload
         return await self._request("POST", endpoint_talk(device_id), json_body=body)
 
@@ -210,7 +287,7 @@ class CameraHubApi:
         return [r for r in self._as_list(data, "recordings", "items", "data") if isinstance(r, dict)]
 
     async def async_play_recording(self, device_id: str, name: str) -> dict[str, Any]:
-        """换取录像的可播放地址（令牌只在后端使用，url 返回给前端）。
+        """兼容旧版后端查询。返回值不能直接传递至 HA 事件或卡片。
 
         返回 {url, profile, stream_name, container, device_id, name}。
         403 → CameraHubAuthError；400/502/503 → CameraHubPlaybackError（优雅降级）。

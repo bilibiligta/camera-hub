@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -45,8 +46,8 @@ func TestRelayTalkRoundTrip(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	adapter := NewONVIFAdapter(model.DeviceConfig{ID: "camera&1"}, server.Client(), &Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL})
-	defer adapter.Close()
+	adapter := NewRelayTalk(&Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL}, "camera&1")
+	defer adapter.Talk(context.Background(), false)
 	input := bytes.Repeat([]byte{0xd5, 0x55, 0xaa, 0x2a, 0xff, 0x7f}, 200)
 	want := bytes.Repeat([]byte{0xfe, 0x7e, 0x80, 0x00, 0xd1, 0x51}, 200)
 	if !errors.Is(adapter.WriteTalkAudio(t.Context(), input), model.ErrDisabled) {
@@ -179,70 +180,63 @@ func TestSeparateONVIFTalk(t *testing.T) {
 	}
 }
 func separateTalk(t *testing.T, mode string) {
-	created, removed := make(chan string, 1), make(chan string, 1)
-	reader := make(chan *http.Response, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if mode == model.TalkAuto && (q.Get("src") == "cam" || q.Get("dst") == "cam") {
-			w.WriteHeader(400)
-			return
-		}
-		switch r.Method {
-		case "PATCH":
-			if !strings.HasPrefix(q.Get("name"), ".camera-hub-talk-") || q.Get("src") != "rtsp://192.0.2.50/main" {
-				t.Error("wrong temporary stream")
-			}
-			created <- q.Get("name")
-		case "GET":
-			name := <-created
-			if q.Get("src") != name {
-				t.Error("probed preview")
-			}
-			created <- name
-			io.WriteString(w, `{"producers":[{"medias":["audio, sendonly, PCMA/8000"]}]}`)
-		case "POST":
-			name := <-created
-			if q.Get("dst") != name {
-				t.Error("used preview")
-			}
-			created <- name
-			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(q.Get("src"))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			reader <- resp
-		case "DELETE":
-			removed <- q.Get("src")
-		default:
-			t.Error("unexpected request")
-		}
-	}))
-	defer server.Close()
-	a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFVideo: "rtsp", RTSPURL: "rtsp://192.0.2.50/main"}, server.Client(), &Go2RTCClient{HTTP: server.Client(), BaseURL: server.URL})
-	ctx := context.WithValue(t.Context(), model.TalkModeKey{}, mode)
-	if err := a.Talk(ctx, true); err != nil {
-		t.Fatal(err)
+	camera, err := net.Listen("tcp", net.JoinHostPort(net.IPv4(127, 0, 0, 1).String(), "0"))
+	if err != nil {
+		t.Fatal("test camera unavailable")
 	}
-	resp := <-reader
-	defer resp.Body.Close()
+	defer camera.Close()
+	received := make(chan []byte, 1)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		if c, err := camera.Accept(); err == nil {
+			handleTalkCodec(c, received, 8)
+		}
+	}()
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unexpected relay request")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer relay.Close()
+	src := url.URL{Scheme: "rtsp", Host: camera.Addr().String(), Path: "/test"}
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFVideo: "rtsp", RTSPURL: src.String()}, loopbackClient(t), &Go2RTCClient{HTTP: relay.Client(), BaseURL: relay.URL})
+	defer a.Close()
+	ctx := context.WithValue(t.Context(), model.TalkModeKey{}, mode)
+	start, cancel := context.WithTimeout(ctx, 3*time.Second)
+	err = a.Talk(start, true)
+	cancel()
+	if err != nil {
+		t.Fatal("native negotiation failed")
+	}
+	if !errors.Is(a.Talk(ctx, true), model.ErrConflict) {
+		t.Fatal("duplicate talk accepted")
+	}
+	for _, invalid := range [][]byte{nil, make([]byte, 8001)} {
+		if a.WriteTalkAudio(ctx, invalid) == nil {
+			t.Fatal("invalid frame accepted")
+		}
+	}
 	voice := bytes.Repeat([]byte{0xd5}, 320)
 	if err := a.WriteTalkAudio(ctx, voice); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 364)
-	if _, err := io.ReadFull(resp.Body, buf); err != nil || !bytes.Equal(buf[44:], voice) {
-		t.Fatal("bad audio")
-	}
-	if err := a.Talk(ctx, false); err != nil {
-		t.Fatal(err)
+		t.Fatal("native write failed")
 	}
 	select {
-	case name := <-removed:
-		if name != <-created {
-			t.Fatal("deleted wrong stream")
+	case data := <-received:
+		if !bytes.Equal(data, voice) {
+			t.Fatal("native PCMA samples changed")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("alias not removed")
+		t.Fatal("missing PCMA packet")
+	}
+	if err := a.Talk(start, false); err != nil {
+		t.Fatal("stop failed")
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("talk connection leaked")
+	}
+	if !errors.Is(a.WriteTalkAudio(ctx, voice), model.ErrDisabled) {
+		t.Fatal("write accepted after stop")
 	}
 }

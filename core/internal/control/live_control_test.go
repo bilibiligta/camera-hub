@@ -149,9 +149,15 @@ func TestTalkPendingAndTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for a.ends.Load() < 2 && time.Now().Before(deadline) {
+	// The adapter increments ends before the timeout handler has finished
+	// recording the stop and releasing the shared PTZ/talk control lock.
+	for !talk.control.TryAcquire() {
+		if time.Now().After(deadline) {
+			t.Fatal("session timeout did not release control")
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	talk.control.Release()
 	if talk.Status("test").Active || a.ends.Load() != 2 {
 		t.Fatal("session timeout did not close audio")
 	}

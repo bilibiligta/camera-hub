@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -906,6 +908,87 @@ func TestScheduledBroadcastRechecksBeforeClaim(t *testing.T) {
 			t.Fatalf("已取消的任务不得建链或发送：opens=%d frames=%d", adapter.opens.Load(), adapter.frames.Load())
 		}
 	})
+}
+
+// 连接关闭后不再发任何请求，由后台执行器独立认领并发送全部音频帧。
+func TestScheduledBroadcastAfterDisconnect(t *testing.T) {
+	t.Run("frames", func(t *testing.T) { checkDisconnectedBroadcast(t, false) })
+	t.Run("media", func(t *testing.T) {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("缺少本地 FFmpeg")
+		}
+		checkDisconnectedBroadcast(t, true)
+	})
+}
+
+func checkDisconnectedBroadcast(t *testing.T, media bool) {
+	t.Helper()
+	server, auth, _ := newTestServer(t)
+	adapter := newExecFakeAdapter("cam-gate")
+	execAttachAdapter(t, server, adapter)
+	header := adminHeader(t, auth)
+	content := `"text":"测试"`
+	opts := execOpts(make([]byte, 480), time.Millisecond)
+	wantFrames := 3
+	capture := &broadcastCapture{execFakeAdapter: adapter}
+	if media {
+		server.hub.adapters["cam-gate"] = capture
+		rec := uploadMedia(t, server, header, "tail.wav", broadcastSyntheticWave(t))
+		var uploaded struct{ Item broadcastMediaItem }
+		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &uploaded) != nil || uploaded.Item.ID == "" {
+			t.Fatal("合成音频上传失败")
+		}
+		content = `"media_ids":["` + uploaded.Item.ID + `"]`
+		opts = broadcastExecOptions{}
+		wantFrames = 62 // 两帧音频（含尾音），另加 60 帧排空静音。
+	}
+	httpServer := httptest.NewServer(server.Handler())
+	defer httpServer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.broadcastLoop(ctx, opts)
+	}()
+	defer func() { cancel(); <-done }()
+	at := time.Now().Truncate(time.Second).Add(2 * time.Second)
+	body := `{"device_ids":["cam-gate"],` + content + `,"scheduled_at":"` + at.UTC().Format(time.RFC3339) + `"}`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpServer.URL+"/api/v1/broadcast/tasks", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", header)
+	req.Header.Set("Content-Type", "application/json")
+	req.Close = true
+	res, err := httpServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct{ Item broadcastTask }
+	err = json.NewDecoder(res.Body).Decode(&created)
+	res.Body.Close()
+	httpServer.CloseClientConnections()
+	if err != nil || res.StatusCode != http.StatusCreated || created.Item.Status != "scheduled" || !time.Now().Before(at) {
+		t.Fatalf("未能在预约时间前断开，HTTP %d", res.StatusCode)
+	}
+	for time.Now().Before(at.Add(4 * time.Second)) {
+		task := execTaskByID(t, server, created.Item.ID)
+		if task.Status == "done" {
+			times := adapter.times()
+			if len(times) != wantFrames || times[0].Before(at) || adapter.opens.Load() != 1 || adapter.ends.Load() != 1 {
+				t.Fatalf("断开后播送时间或帧数异常，收到 %d 帧", len(times))
+			}
+			if media {
+				audio := capture.audio.Bytes()
+				if len(audio) != wantFrames*160 || audio[160] != 0xaa || !bytes.Equal(audio[161:], bytes.Repeat([]byte{0xd5}, len(audio)-161)) {
+					t.Fatal("断开后音频尾样本或静音异常")
+				}
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("断开后任务未完成")
 }
 
 func TestBroadcastImmediateServerExecution(t *testing.T) {

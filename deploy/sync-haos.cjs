@@ -151,6 +151,19 @@ function differences(stage, inputs) {
   return [...dirty]
 }
 
+// Windows can briefly hold a directory open after a build. Keep the CLI
+// synchronous and retry only lock-like errors, for at most 750 ms per move.
+function renamePackageEntry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.renameSync(from, to)
+    } catch (err) {
+      if (attempt >= 4 || !['EPERM', 'EBUSY'].includes(err.code)) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * 2 ** attempt)
+    }
+  }
+}
+
 // Keep the original files, including legacy tests, under the private staging directory.
 function publish(stage, keys) {
   const backup = mkdir(path.join(stage, 'previous'))
@@ -163,14 +176,14 @@ function publish(stage, keys) {
       const prior = path.join(backup, key)
       const next = path.join(stage, key)
       if (stat(dest)) {
-        fs.renameSync(dest, prior)
+        renamePackageEntry(dest, prior)
         undo.push([prior, dest])
       }
-      fs.renameSync(next, dest)
+      renamePackageEntry(next, dest)
       undo.push([dest, next])
     }
   } catch (error) {
-    for (const [from, to] of undo.reverse()) fs.renameSync(from, to)
+    for (const [from, to] of undo.reverse()) renamePackageEntry(from, to)
     throw error
   }
 }

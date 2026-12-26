@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,7 @@ func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 			if a.runSubscription(ctx, channel, attempt) {
 				delay = time.Second
 			}
+			attempt.epoch.Add(1)
 			attempt.phase.Store(retrying)
 			select {
 			case <-ctx.Done():
@@ -75,7 +77,12 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 	if err != nil {
 		return false
 	}
-	manager, err := a.deviceURL(subscription.Reference, false)
+	// 相对引用以已校验的事件服务为基准，它的端口和目录可能与设备服务不同。
+	eventService, err := url.Parse(services.events)
+	if err != nil {
+		return false
+	}
+	manager, err := resolveONVIFURL(eventService, subscription.Reference, false)
 	if err != nil {
 		return false
 	}
@@ -100,7 +107,13 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 			renewAt = nextRenewal(result)
 		}
 		started := time.Now()
-		response, err := a.soap(ctx, endpoint, pullMessages, pullBody, params...)
+		body := pullBody
+		// 短租约或临近续订时，空闲设备也必须在续订时间前结束长轮询。
+		if remaining := renewAt.Sub(started); remaining < 5*time.Second {
+			seconds := max(time.Millisecond, remaining.Truncate(time.Millisecond)).Seconds()
+			body = strings.Replace(pullBody, "PT5S", "PT"+strconv.FormatFloat(seconds, 'f', -1, 64)+"S", 1)
+		}
+		response, err := a.soap(ctx, endpoint, pullMessages, body, params...)
 		if err != nil {
 			return pulled
 		}
@@ -125,7 +138,7 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 			}
 		}
 		// 固件若提前返回空结果，不可在局域网内高速轮询。
-		if wait := 250*time.Millisecond - time.Since(started); wait > 0 {
+		if wait := min(250*time.Millisecond-time.Since(started), time.Until(renewAt)); wait > 0 {
 			select {
 			case <-ctx.Done():
 				return pulled
@@ -158,7 +171,11 @@ func nextRenewal(response *onvifResponse) time.Time {
 // 初始化、删除和解除状态都不是新告警。只接受来自 Data 的状态，忽略 Source 中的设备标识。
 func (n onvifNotification) event(id string) (model.Event, bool) {
 	kind := mapONVIFTopic(n.Topic)
-	if kind == "" {
+	// TP 的汇总主题本身不能证明哪类告警生效，只接受已知的阳性分类字段。
+	topic := strings.ToLower(strings.TrimSpace(n.Topic))
+	smart := strings.HasSuffix(topic, "/cellmotiondetector/tpsmartevent") ||
+		strings.HasSuffix(topic, "/tpsmarteventdetector/tpsmartevent")
+	if kind == "" && !smart {
 		return model.Event{}, false
 	}
 	switch strings.ToLower(strings.TrimSpace(n.Message.Operation)) {
@@ -168,34 +185,45 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 	// 部分设备把人员/徘徊/声音/越线结果作为通用 Motion 主题的 Data 字段。
 	// 仅对明确阳性字段细化已经识别的主题，避免把未知主题误升级为告警。
 	var specificKind model.EventType
+	motionActive := false
+	cleared := make(map[model.EventType]bool)
 	for _, item := range n.Message.Data {
 		name := strings.ToLower(strings.TrimSpace(item.Name))
-		active := false
-		switch strings.ToLower(strings.TrimSpace(item.Value)) {
-		case "true", "1", "active", "on", "yes", "detected":
-			active = true
-		}
+		var category model.EventType
 		switch name {
+		case "ishuman", "ispeople":
+			category = model.EventHuman
+		case "isintrusion":
+			category = model.EventAreaIntrusion
+		case "isloitering":
+			category = model.EventLoiter
+		case "issounddetected":
+			category = model.EventSound
+		case "islinecrossed", "islinecross":
+			category = model.EventLineCross
 		case "ismotion", "state", "ismotiondetected", "isactive", "active", "alarm", "logicalstate",
-			"isinside", "isdetected", "detected", "ishuman", "issounddetected", "isloitering", "islinecrossed":
-			switch strings.ToLower(strings.TrimSpace(item.Value)) {
-			case "false", "0", "inactive", "off", "no", "cleared", "idle":
-				return model.Event{}, false
-			}
-		}
-		if !active || specificKind != "" {
+			"isinside", "isdetected", "detected", "isvideoblind", "iscovered", "ismasked", "isblocked", "istampered":
+		default:
 			continue
 		}
-		switch name {
-		case "ishuman":
-			specificKind = model.EventHuman
-		case "isloitering":
-			specificKind = model.EventLoiter
-		case "issounddetected":
-			specificKind = model.EventSound
-		case "islinecrossed":
-			specificKind = model.EventLineCross
+		switch strings.ToLower(strings.TrimSpace(item.Value)) {
+		case "true", "1", "active", "on", "yes", "detected":
+			if name == "ismotion" || name == "ismotiondetected" {
+				motionActive = true
+			}
+			if specificKind == "" {
+				specificKind = category
+			}
+		case "false", "0", "inactive", "off", "no", "cleared", "idle":
+			// 通用移动主题可携带多个分类。未识别人形不等于没有移动。
+			if (kind != model.EventMotion && !smart) || category == "" {
+				return model.Event{}, false
+			}
+			cleared[category] = true
 		}
+	}
+	if cleared[specificKind] || (specificKind == "" && (smart || (len(cleared) != 0 && !motionActive))) {
+		return model.Event{}, false
 	}
 	if specificKind != "" {
 		kind = specificKind
@@ -219,7 +247,19 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 }
 
 func mapONVIFTopic(topic string) model.EventType {
-	value := strings.ToLower(topic)
+	value := strings.ToLower(strings.TrimSpace(topic))
+	// CellMotionDetector 也是厂商放置人形、越线等主题的容器，其名字不能代表子主题。
+	if _, child, ok := strings.Cut(value, "cellmotiondetector/"); ok {
+		value = child
+	}
+	// 只认明确的镜头遮挡主题。隐私遮罩配置、失焦、面部遮挡属于不同语义。
+	leaf := value[strings.LastIndexAny(value, "/:")+1:]
+	switch leaf {
+	case "people", "peopledetect":
+		return model.EventHuman
+	case "videoblind", "videoblinddetect", "videomask", "lenscovered", "videocover", "lensblocked":
+		return model.EventVideoTamper
+	}
 	switch {
 	case strings.Contains(value, "human"), strings.Contains(value, "person"):
 		return model.EventHuman

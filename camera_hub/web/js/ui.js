@@ -201,13 +201,21 @@
 
   function statusBadge(device) {
     if (!device.Enabled) return '<span class="badge">已停用</span>';
-    if (device.StreamError) return '<span class="badge badge-danger">注册失败</span>' +
-      infoHint(esc(device.StreamError), 'warn', '流注册失败');
-    if (device.StreamReady) return '<span class="badge badge-info">流已注册</span>';
-    return '<span class="badge">待连接</span>';
+    if (device.StreamError) return '<span class="badge badge-danger">连接失败</span>' +
+      infoHint(esc(device.StreamError), 'warn', '媒体连接失败');
+    if (device.Protocol === 'xiaomi') return device.StreamReady ?
+      '<span class="badge badge-info">中继已注册</span>' : '<span class="badge">等待中继</span>';
+    if (device.StreamReady) return '<span class="badge badge-info">正在收流</span>';
+    return '<span class="badge">' + (device.MediaInputs ? '等待视频' : '按需待机') + '</span>';
+  }
+
+  function mediaSummary(device) {
+    if (device.Protocol === 'xiaomi') return '小米中继';
+    return (device.MediaInputs || 0) + ' 路取流 · ' + (device.MediaReaders || 0) + ' 个读取端';
   }
 
   CH.ui = {
+    mediaSummary: mediaSummary,
     esc: esc,
     fmtTime: fmtTime,
     fmtDateTime: fmtDateTime,

@@ -1,6 +1,7 @@
 package gb28181
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -22,9 +23,11 @@ const mediaIdleGrace = 20 * time.Second
 type broadcaster struct {
 	mu                   sync.Mutex
 	closed               bool
-	subscribers          map[chan mediaFrame]struct{}
+	subscribers          map[chan mediaFrame]chan struct{}
 	idleSince            time.Time
+	lastVideo            time.Time
 	videoType, audioType byte
+	audioConfig          []byte
 	audioReady           chan struct{}
 	keyframe             mediaFrame
 	params               [][]byte
@@ -32,7 +35,7 @@ type broadcaster struct {
 
 func newBroadcaster() *broadcaster {
 	return &broadcaster{
-		subscribers: make(map[chan mediaFrame]struct{}),
+		subscribers: make(map[chan mediaFrame]chan struct{}),
 		idleSince:   time.Now(),
 		audioReady:  make(chan struct{}),
 	}
@@ -65,11 +68,15 @@ func (b *broadcaster) video(au [][]byte, pts int64, key, hevc bool) {
 	if b.closed || len(au) == 0 {
 		return
 	}
+	b.lastVideo = time.Now()
 	kind := byte(tsAVC)
 	if hevc {
 		kind = tsHEVC
 	}
 	if b.videoType != kind {
+		if b.videoType != 0 {
+			b.dropReadersLocked()
+		}
 		b.videoType = kind
 		b.params = nil
 		b.keyframe = mediaFrame{}
@@ -108,8 +115,13 @@ func (b *broadcaster) audio(codec string, data, config []byte, pts int64, _ int)
 	}
 	if b.audioType == 0 {
 		close(b.audioReady)
+	} else if b.audioType != kind || (kind == tsAAC && !bytes.Equal(b.audioConfig, config)) {
+		b.dropReadersLocked()
 	}
 	b.audioType = kind
+	if kind == tsAAC && len(config) >= 2 && len(config) <= 64 {
+		b.audioConfig = append(b.audioConfig[:0], config...)
+	}
 	b.publishLocked(mediaFrame{data: payload, pts: pts, audio: true})
 }
 
@@ -129,21 +141,30 @@ func (b *broadcaster) publishLocked(f mediaFrame) {
 }
 
 func (b *broadcaster) subscribe() (<-chan mediaFrame, func()) {
+	ch, _, cancel := b.subscribeFrames()
+	return ch, cancel
+}
+
+// A closed buffered frame channel can still yield old packets. Signal the
+// end separately so native readers can stop without draining the queue.
+func (b *broadcaster) subscribeFrames() (<-chan mediaFrame, <-chan struct{}, func()) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return nil, nil
+		return nil, nil, nil
 	}
 	ch := make(chan mediaFrame, 64)
 	if b.keyframe.key {
 		ch <- b.keyframe
 	}
-	b.subscribers[ch] = struct{}{}
+	done := make(chan struct{})
+	b.subscribers[ch] = done
 	b.mu.Unlock()
-	return ch, func() {
+	return ch, done, func() {
 		b.mu.Lock()
 		if _, ok := b.subscribers[ch]; ok {
 			delete(b.subscribers, ch)
+			close(done)
 			close(ch)
 			if len(b.subscribers) == 0 {
 				b.idleSince = time.Now()
@@ -157,8 +178,18 @@ func (b *broadcaster) close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.closed = true
-	for ch := range b.subscribers {
+	b.dropReadersLocked()
+}
+
+// 已交给下游的 SDP 和 RTP 打包器不能就地切换编码。只断开旧读者，
+// 保留同一个国标接收器，新读者使用最新轨道重建媒体描述。
+func (b *broadcaster) dropReadersLocked() {
+	if len(b.subscribers) != 0 {
+		b.idleSince = time.Now()
+	}
+	for ch, done := range b.subscribers {
 		delete(b.subscribers, ch)
+		close(done)
 		close(ch)
 	}
 }

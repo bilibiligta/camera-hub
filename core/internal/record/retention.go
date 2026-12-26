@@ -123,7 +123,7 @@ type RecordingInfo struct {
 	ModifiedAt time.Time `json:"modified_at"`
 }
 
-func segments(root *os.Root, id string) ([]RecordingInfo, error) {
+func segments(root *os.Root, id string, visitBuffer func(string)) ([]RecordingInfo, error) {
 	files, err := root.Open(".")
 	if err != nil {
 		return nil, err
@@ -135,6 +135,10 @@ func segments(root *os.Root, id string) ([]RecordingInfo, error) {
 	}
 	var out []RecordingInfo
 	for _, e := range entries {
+		if visitBuffer != nil && e.IsDir() && eventDirName(e.Name()) {
+			visitBuffer(e.Name())
+			continue
+		}
 		if !segmentName.MatchString(e.Name()) || !e.Type().IsRegular() {
 			continue
 		}
@@ -167,7 +171,7 @@ func ListRecordings(dir string) ([]RecordingInfo, error) {
 		if err != nil {
 			continue
 		}
-		files, err := segments(child, d.Name())
+		files, err := segments(child, d.Name(), nil)
 		child.Close()
 		if err != nil {
 			return nil, errors.New("读取设备录像目录失败")
@@ -261,6 +265,10 @@ func ApplyRetention(dir string, days int, maxBytes int64) error {
 }
 
 func applyRetention(dir string, days int, maxBytes int64, writing func(string) bool) error {
+	return maintainDirectory(dir, days, maxBytes, writing, nil)
+}
+
+func maintainDirectory(dir string, days int, maxBytes int64, writing func(string) bool, enabled func() bool) error {
 	if dir == "" {
 		return nil
 	}
@@ -276,7 +284,17 @@ func applyRetention(dir string, days int, maxBytes int64, writing func(string) b
 		return err
 	}
 	defer root.Close()
-	files, err := segments(root, filepath.Base(dir))
+	removed := false
+	var visitBuffer func(string)
+	if enabled != nil {
+		before := time.Now().Add(-orphanAge)
+		visitBuffer = func(name string) {
+			if enabled() && removeEventDir(root, name, before, nil) {
+				removed = true
+			}
+		}
+	}
+	files, err := segments(root, filepath.Base(dir), visitBuffer)
 	if err != nil {
 		return err
 	}
@@ -286,7 +304,6 @@ func applyRetention(dir string, days int, maxBytes int64, writing func(string) b
 		total += f.Size
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
-	removed := false
 	var failure error
 	for _, f := range files {
 		if (days <= 0 || !f.ModifiedAt.Before(cutoff)) && (maxBytes <= 0 || total <= maxBytes) {
@@ -327,9 +344,9 @@ func (r *Recorder) cleanup() {
 		if maxBytes <= 0 {
 			maxBytes = int64(config.MaxGB) * 1024 * 1024 * 1024
 		}
-		_ = applyRetention(filepath.Join(config.Dir, plan.DeviceID), days, maxBytes, func(name string) bool {
+		_ = maintainDirectory(filepath.Join(config.Dir, plan.DeviceID), days, maxBytes, func(name string) bool {
 			return !r.safety.RecordEnabled() || r.IsWriting(config.Dir, plan.DeviceID, name)
-		})
+		}, r.safety.RecordEnabled)
 	}
 }
 
@@ -363,7 +380,7 @@ func NewMotionRecordSupervisor(recorder *Recorder, safety *control.SafetyState, 
 	return &MotionRecordSupervisor{recorder, safety, duration}
 }
 
-// Run 只在启动成功后开始冷却，且不接受仅提醒类事件。
+// Run 只在启动成功后开始冷却。特殊提醒必须由用户对该设备单独允许本地录像。
 func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Event) {
 	type completion struct {
 		id      string
@@ -387,24 +404,31 @@ func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Ev
 			if !ok {
 				return
 			}
-			if event.Type != model.EventMotion && event.Type != model.EventHuman {
-				continue
-			}
 			if !m.safety.AutomationEnabled() || !m.safety.RecordEnabled() {
 				continue
 			}
 			id := event.DeviceID
-			if pending[id] || time.Since(lastAt[id]) < m.duration {
+			plan, exists := m.recorder.Plan(id)
+			if !exists || !plan.AllowsEventRecording(event.Type) {
 				continue
 			}
-			plan, exists := m.recorder.Plan(id)
-			if !exists || !plan.Enabled {
+			duration := m.duration
+			if plan.EventWindowEnabled {
+				plan = plan.DefaultEventWindow()
+				now := time.Now()
+				if plan.EventPreSeconds > 0 {
+					m.recorder.triggerWindow(ctx, id, now)
+					continue
+				}
+				duration = time.Duration(plan.EventPostSeconds) * time.Second
+			}
+			if m.recorder.extendMotion(id, duration) || pending[id] || time.Since(lastAt[id]) < duration {
 				continue
 			}
 			// 每台设备至多有一个启动任务，离线设备等待首帧期间其他设备仍可响应。
 			pending[id] = true
 			go func() {
-				err := m.recorder.StartInternal(workers, id, RecordOptions{Duration: m.duration})
+				err := m.recorder.StartInternal(workers, id, RecordOptions{Duration: duration})
 				select {
 				case completed <- completion{id, err == nil}:
 				case <-workers.Done():

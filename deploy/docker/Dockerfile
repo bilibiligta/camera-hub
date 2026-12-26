@@ -43,6 +43,8 @@ ENTRYPOINT ["/usr/local/bin/go2rtc", "-c", "/config/go2rtc.yaml", "-c", "/etc/ca
 
 # 单独执行 docker build 时，默认产物仍为核心镜像。
 FROM base AS runtime
+ARG INTEL_VIDEO=0
+RUN if [ "$INTEL_VIDEO" = 1 ]; then apk add --no-cache intel-media-driver libva-utils; fi
 RUN apk add --no-cache espeak-ng
 RUN set -eu; for voice in cmn en-us; do printf '你好 hello' | espeak-ng -v "$voice" -b 1 --stdin --stdout | ffmpeg -v error -i pipe:0 -f null -; done
 WORKDIR /app

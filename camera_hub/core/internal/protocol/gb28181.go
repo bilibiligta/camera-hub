@@ -22,6 +22,7 @@ type GBPlatform interface {
 }
 
 type GB28181Adapter struct {
+	*nativeMedia
 	mu       sync.RWMutex
 	platform GBPlatform
 	device   *model.Device
@@ -31,25 +32,30 @@ type GB28181Adapter struct {
 	baseURL  string
 	playPath string
 	http     *http.Client
-	go2rtc   *Go2RTCClient
 }
 
 // NewGB28181Adapter 构造 GB28181 适配器。
-func NewGB28181Adapter(cfg model.DeviceConfig, client *http.Client, go2rtc *Go2RTCClient) *GB28181Adapter {
+func NewGB28181Adapter(cfg model.DeviceConfig, client *http.Client, _ *Go2RTCClient) *GB28181Adapter {
+	return newGB28181Adapter(cfg, nativeOptions{client: client})
+}
+
+func newGB28181Adapter(cfg model.DeviceConfig, opts nativeOptions) *GB28181Adapter {
 	playPath := cfg.MediaServerPlayPath
 	if strings.TrimSpace(playPath) == "" {
 		playPath = "/api/play"
 	}
-	return &GB28181Adapter{
+	a := &GB28181Adapter{
 		device:   newDevice(cfg),
 		channel:  cfg.GB28181Channel,
 		deviceID: cfg.GB28181DeviceID,
 		password: cfg.GB28181Password,
 		baseURL:  strings.TrimRight(cfg.MediaServerURL, "/"),
 		playPath: playPath,
-		http:     client,
-		go2rtc:   go2rtc,
+		http:     opts.deviceHTTP(),
 	}
+	a.nativeMedia = newNativeMedia(cfg, opts, a.source)
+	a.nativeMedia.gb = a
+	return a
 }
 
 // Device 返回统一设备模型。
@@ -78,6 +84,9 @@ func (a *GB28181Adapter) source(ctx context.Context) (string, error) {
 			return p.SourceURL(ctx, a.channel)
 		}
 		return "", fmt.Errorf("国标平台未启用或未就绪")
+	}
+	if a.http == nil {
+		return "", model.ErrDisabled
 	}
 	if strings.TrimSpace(a.channel) == "" {
 		return "", fmt.Errorf("GB28181 通道标识未配置")
@@ -122,31 +131,19 @@ func (a *GB28181Adapter) source(ctx context.Context) (string, error) {
 	return source, nil
 }
 
-func (a *GB28181Adapter) StreamURL(ctx context.Context) (string, error) {
-	src, err := a.source(ctx)
-	if err != nil {
-		return "", err
-	}
-	if err = a.go2rtc.EnsureStream(ctx, a.device.ID, src); err != nil {
-		return "", err
-	}
-	return a.go2rtc.StreamURL(a.device.ID), nil
+func (a *GB28181Adapter) StreamURL(context.Context) (string, error) {
+	return a.PreviewURL("main")
 }
 
-// RecordingSource 仅在无声录像时直读内置 TS。GB 私有 G.711 流类型需要中继解包。
-func (a *GB28181Adapter) RecordingSource(ctx context.Context, audio bool) (string, error) {
-	if p := a.local(); p != nil && !audio {
-		return p.SourceURL(ctx, a.channel)
-	}
+// RecordingSource 复用原生输入，由录像器选择是否保留音轨。
+func (a *GB28181Adapter) RecordingSource(ctx context.Context, _ bool) (string, error) {
 	return a.SourceURL(ctx)
 }
 
 func (a *GB28181Adapter) SourceURL(ctx context.Context) (string, error) {
-	if _, err := a.StreamURL(ctx); err != nil {
-		return "", err
-	}
-	return a.go2rtc.RelayURL(a.device.ID)
+	return a.MediaInput(ctx, "main")
 }
+
 func (a *GB28181Adapter) PTZ(ctx context.Context, cmd model.PTZCommand) error {
 	if p := a.local(); p != nil {
 		return p.PTZ(ctx, a.channel, cmd)

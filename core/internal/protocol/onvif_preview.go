@@ -121,54 +121,27 @@ func selectONVIFProfiles(profiles []onvifProfile, configured string, ptz, separa
 	return s
 }
 
-func onvifLowStreamName(id string) string { return ".camera-hub-onvif-low-" + id }
+// 只在实际协商时查询低清配置。录像、分析和控制仍可独立使用主配置。
+func (a *ONVIFAdapter) StreamURL(context.Context) (string, error) {
+	return a.PreviewURL("main")
+}
 
-// 每次协商重新登记内存流，确保中继重启后原始对讲通道和低清预览都能恢复。
-// 无独立低清配置或摄像头不支持其 URI 时继续预览原通道。
-func (a *ONVIFAdapter) StreamURL(ctx context.Context) (string, error) {
-	a.previewMu.Lock()
-	defer a.previewMu.Unlock()
-	if a.closed {
-		return "", model.ErrDisabled
+func (a *ONVIFAdapter) lowSource(ctx context.Context) (string, error) {
+	if a.override != "" || !a.device.ONVIFLowPreview {
+		return "", model.ErrUnsupported
 	}
-	if _, err := a.RawStreamURL(ctx); err != nil {
-		return "", err
-	}
-	low := false
-	if a.override == "" && a.device.ONVIFLowPreview {
-		services, err := a.resolveServices(ctx)
-		if err != nil {
-			return "", err
-		}
-		s, err := a.profiles(ctx, services.media, true)
-		if err != nil {
-			return "", err
-		}
-		if s.preview != s.main {
-			uri, err := a.sourceForProfile(ctx, services.media, s.preview)
-			if err == nil {
-				if err = a.go2rtc.EnsureStream(ctx, onvifLowStreamName(a.device.ID), uri); err != nil {
-					return "", err
-				}
-				a.lowRegistered, low = true, true
-			} else if !errors.Is(err, model.ErrUnsupported) {
-				return "", err
-			}
-		}
-	}
-	name, err := a.limiter.preview(ctx, a.go2rtc, a.device.ID, low, a.device.PreviewBitrate)
+	services, err := a.resolveServices(ctx)
 	if err != nil {
 		return "", err
 	}
-	a.preview = name
-	return a.go2rtc.StreamURL(name), nil
+	selection, err := a.profiles(ctx, services.media, true)
+	if err != nil {
+		return "", err
+	}
+	if selection.preview == "" || selection.preview == selection.main {
+		return "", model.ErrUnsupported
+	}
+	return a.sourceForProfile(ctx, services.media, selection.preview)
 }
 
-func (a *ONVIFAdapter) PreviewStreamName() string {
-	a.previewMu.Lock()
-	defer a.previewMu.Unlock()
-	if a.preview == "" {
-		return a.device.ID
-	}
-	return a.preview
-}
+func (a *ONVIFAdapter) PreviewStreamName() string { return a.device.ID }

@@ -88,14 +88,33 @@
 
     var diagnostics = isAdmin ?
       '<section class="card" id="diagnostics-card">' +
-        '<div class="card-head"><h2>运行日志</h2><div class="row"><button class="button" type="button" id="diagnostics-refresh">刷新</button><button class="button" type="button" id="diagnostics-export">导出</button><button class="button" type="button" id="diagnostics-clear">清空</button></div></div>' +
-        '<div class="card-pad"><p class="small muted">仅保留最近 300 条本机诊断摘要，不记录账号、密码、地址、SDP 或音频内容。</p>' +
-        '<div id="diagnostics-list" class="diagnostics-list"><span class="muted">正在加载…</span></div></div>' +
+        '<div class="card-head"><h2>日志</h2><select id="diagnostics-category" aria-label="日志类别">' +
+          '<option value="runtime">运行日志</option><option value="operations">操作日志</option></select></div>' +
+        '<div class="card-pad"><div class="row">' +
+          '<label>从 <input id="diagnostics-start" type="datetime-local" step="1"></label>' +
+          '<label>至 <input id="diagnostics-end" type="datetime-local" step="1"></label>' +
+          '<button class="button" type="button" id="diagnostics-refresh">筛选 / 刷新</button></div>' +
+          '<p class="small muted">按本地时间筛选，包含起止秒。留空表示不限。只保留脱敏摘要，重启后日志和限额会重置。</p>' +
+          '<div class="row"><span class="small muted" role="status" id="diagnostics-usage"></span>' +
+            '<button class="button" type="button" id="diagnostics-export" disabled>下载结果</button>' +
+            '<button class="button" type="button" id="diagnostics-clear" disabled>删除结果</button></div>' +
+          '<div id="diagnostics-list" class="diagnostics-list"></div>' +
+          '<details class="mt-3"><summary>本类日志容量</summary><div class="row mt-3">' +
+            '<label>上限（KiB） <input id="diagnostics-limit" type="number" min="1" max="64" step="1" disabled></label>' +
+            '<button class="button" type="button" id="diagnostics-save-limit" disabled>保存上限</button></div>' +
+            '<p class="small muted">每类可设 1–64 KiB，按记录的 JSON 字节计。容量或条数达到上限时移除最早的记录。</p>' +
+          '</details></div>' +
       '</section>' : '';
 
     return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
       '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + diagnostics + grants + auth +
-      (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad"><p class="small muted">导出文件不包含密码、令牌或其他敏感凭据。导入后敏感凭据保持不变。</p><div class="row"><button class="button" type="button" id="config-export">导出配置</button><button class="button" type="button" id="config-import">导入配置</button><input id="config-import-file" type="file" accept="application/json" hidden></div></div></section>' : '') +
+      (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad">' +
+        '<p class="small muted">备份本机偏好、录像参数、设备预览与对讲选项、逐台检测项和阈值。设备按列表顺序编号，请另记对应关系，妥善保管含录像时段的文件。</p>' +
+        '<p class="small muted">' + backupHelp + '</p>' +
+        '<div class="row"><button class="button" type="button" id="config-export">导出配置</button>' +
+        '<button class="button" type="button" id="config-import">导入配置</button>' +
+        '<input id="config-import-file" type="file" accept="application/json,.json" hidden></div>' +
+        '<div id="config-mapping" class="small muted" role="status"></div></div></section>' : '') +
       '<div class="card card-foot">当前会话：' + CH.auth.roleLabel(CH.auth.state.role) +
       ' · ' + (s.backendError ? '后端连接失败' : CH.auth.state.unlocked ? '已登录' : '尚未登录') +
       '</div></div>';
@@ -216,20 +235,148 @@
     form.querySelector('[data-reset]').onclick = function () { if (window.confirm('移除网页覆盖项，下次启动改用部署配置？')) save(null); };
   }
 
-  async function loadDiagnostics() {
-    var list = document.getElementById('diagnostics-list');
-    if (!list) return;
-    try {
-      var data = await CH.api.loadDiagnostics();
-      var rows = data && Array.isArray(data.entries) ? data.entries.slice().reverse() : [];
-      if (!rows.length) { list.innerHTML = '<span class="muted">暂无诊断记录</span>'; return; }
-      list.innerHTML = rows.map(function (row) {
-        var tone = row.level === 'error' ? 'badge-danger' : row.level === 'warn' ? 'badge-warn' : 'badge-ok';
-        return '<div class="diagnostic-row"><time>' + u.esc(row.time || '') + '</time><span class="badge ' + tone + '">' + u.esc(row.area || 'system') + '</span><span>' + u.esc(row.error || '') + '</span></div>';
-      }).join('');
-    } catch (_) {
-      list.innerHTML = '<span class="muted">无法读取运行日志，请检查管理员权限</span>';
+  function mountDiagnostics() {
+    function field(name) { return document.getElementById('diagnostics-' + name); }
+    var list = field('list');
+    if (!list || !CH.auth.isAdmin()) return;
+    var category = field('category'), start = field('start'), end = field('end');
+    var usage = field('usage'), download = field('export'), clear = field('clear');
+    var limit = field('limit'), save = field('save-limit');
+    if (!CH.api || !CH.api.ENDPOINTS || !CH.api.ENDPOINTS.diagnostics || typeof CH.api.request !== 'function') {
+      usage.textContent = '日志接口不可用，请更新页面后重试。';
+      field('refresh').disabled = true;
+      return;
     }
+    var endpoint = CH.api.ENDPOINTS.diagnostics + '?';
+    var revision = 0, page = null;
+
+    function label() { return category.value === 'operations' ? '操作日志' : '运行日志'; }
+    function query() {
+      var params = new URLSearchParams({category: category.value});
+      for (var input of [start, end]) {
+        if (input.validity && (input.validity.badInput || input.validity.valid === false)) return null;
+        if (!input.value) continue;
+        var stamp = new Date(input.value);
+        if (isNaN(stamp.getTime())) return null;
+        params.set(input === start ? 'start' : 'end', stamp.toISOString());
+      }
+      if (params.has('start') && params.has('end') && params.get('start') > params.get('end')) return null;
+      return params.toString();
+    }
+    function active(id) {
+      return id === revision && list.isConnected && CH.auth.isAdmin();
+    }
+    function invalidate(message) {
+      revision++;
+      page = null;
+      download.disabled = clear.disabled = save.disabled = limit.disabled = true;
+      limit.value = '';
+      usage.textContent = message;
+      list.innerHTML = '';
+    }
+    // Older servers return only entries and ignore filters. Never render,
+    // download or delete when we cannot verify support for scoped requests.
+    function records(data) {
+      if (!data || data.category !== category.value || !Array.isArray(data.entries) ||
+          typeof data.through !== 'string' || !/^\d+$/.test(data.through) ||
+          (data.entries.length && data.through === '0') || !Number.isInteger(data.limit_bytes) ||
+          !Number.isInteger(data.used_bytes) || !Number.isInteger(data.total) || !Number.isInteger(data.max_entries)) {
+        throw Error('日志格式不兼容');
+      }
+      return data.entries.map(function (row) {
+        if (typeof row.time !== 'string' || typeof row.area !== 'string' || typeof row.level !== 'string' ||
+            typeof (data.category === 'operations' ? row.action : row.error) !== 'string') {
+          throw Error('日志记录格式不兼容');
+        }
+        var item = {time: row.time, area: row.area, level: row.level};
+        if (data.category === 'operations') item.action = row.action;
+        else item.error = row.error;
+        return item;
+      });
+    }
+    async function refresh() {
+      if (!CH.auth.isAdmin()) return;
+      var filter = query();
+      if (!filter) { invalidate('请检查起止时间，结束时间不能早于开始时间。'); return; }
+      invalidate('正在读取…');
+      var id = revision;
+      try {
+        var data = await CH.api.request('GET', endpoint + filter);
+        if (!active(id) || filter !== query()) return;
+        var rows = records(data);
+        list.innerHTML = rows.reverse().map(function (row) {
+          var tone = row.level === 'error' ? 'badge-danger' : row.level === 'warn' ? 'badge-warn' : 'badge-ok';
+          var time = new Date(row.time).toLocaleString('zh-CN', {hour12: false});
+          return '<div class="diagnostic-row"><time>' + u.esc(time) + '</time><span class="badge ' + tone + '">' +
+            u.esc(row.area) + '</span><span>' + u.esc(row.action || row.error || '') + '</span></div>';
+        }).join('') || '<span class="muted">暂无符合条件的记录</span>';
+        page = {filter: filter, through: data.through, count: rows.length, kib: data.limit_bytes / 1024};
+        usage.textContent = '匹配 ' + rows.length + ' 条 · 本类 ' + data.total + ' / ' + data.max_entries + ' 条 · ' +
+          (data.used_bytes / 1024).toFixed(2) + ' / ' + page.kib + ' KiB';
+        limit.value = page.kib;
+        save.disabled = limit.disabled = false;
+        download.disabled = clear.disabled = !rows.length;
+      } catch (_) {
+        if (active(id)) invalidate('无法读取日志，请检查管理员权限和服务版本。');
+      }
+    }
+    function selected() {
+      if (!page || !active(revision) || page.filter !== query()) return null;
+      return page.filter + '&through=' + page.through;
+    }
+    download.addEventListener('click', async function () {
+      var scope = selected(), id = revision;
+      if (!scope || !page.count || !CH.auth.requireAdmin('下载日志')) return;
+      download.disabled = true;
+      try {
+        var data = await CH.api.request('GET', endpoint + scope + '&download=1');
+        if (!active(id) || scope !== selected()) return;
+        var rows = records(data);
+        if (data.through !== page.through || rows.length !== page.count) { u.toast('记录已变化，请刷新后下载', 'warn'); return; }
+        var blob = new Blob([JSON.stringify({category: data.category, entries: rows}, null, 2)], {type: 'application/json'});
+        var link = document.createElement('a');
+        link.download = 'camera-hub-' + data.category + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+        link.href = URL.createObjectURL(blob);
+        try { link.click(); } finally { URL.revokeObjectURL(link.href); }
+      } catch (_) {
+        if (active(id)) u.toast('下载日志失败', 'warn');
+      } finally {
+        if (active(id)) download.disabled = false;
+      }
+    });
+    async function change(method, params) {
+      invalidate('正在更新…');
+      var id = revision;
+      try {
+        var result = await CH.api.request(method, endpoint + params);
+        if (active(id)) u.toast(method === 'DELETE' ? '已删除 ' + result.removed + ' 条记录' : '已保存容量上限', 'ok');
+      } catch (_) {
+        if (active(id)) u.toast('日志更新失败，请刷新重试', 'warn');
+      }
+      if (active(id)) await refresh();
+    }
+    clear.addEventListener('click', function () {
+      var scope = selected();
+      if (!scope || !page.count || !CH.auth.requireAdmin('删除日志')) return;
+      var range = (start.value || '最早') + ' 至 ' + (end.value || '最新');
+      if (window.confirm('删除' + label() + '中当前匹配的 ' + page.count + ' 条记录？\n' + range + '，删除后无法恢复。')) {
+        return change('DELETE', scope);
+      }
+    });
+    save.addEventListener('click', function () {
+      if (!selected() || !CH.auth.requireAdmin('调整日志容量')) return;
+      var n = Number(limit.value);
+      if (!Number.isInteger(n) || n < 1 || n > 64) { u.toast('请输入 1 到 64 的整数', 'warn'); return; }
+      if (n < page.kib && !window.confirm('缩小' + label() + '容量可能删除本类最早的记录，包括筛选范围外的记录。继续？')) return;
+      return change('PATCH', 'category=' + category.value + '&limit_kib=' + n);
+    });
+    [start, end].forEach(function (input) {
+      input.addEventListener('input', function () { invalidate('请刷新筛选结果'); });
+      input.addEventListener('change', refresh);
+    });
+    category.addEventListener('change', refresh);
+    field('refresh').addEventListener('click', refresh);
+    refresh();
   }
 
   function mount() {
@@ -269,40 +416,486 @@
       try { var data = await CH.api.gbConfig(); if (panel.isConnected && data) gbPanel(data, panel); }
       catch (_) { CH.ui.toast('无法加载国标配置，请检查管理权限', 'warn'); }
     };
-    var diagnosticRefresh = document.getElementById('diagnostics-refresh');
-    if (diagnosticRefresh) diagnosticRefresh.addEventListener('click', loadDiagnostics);
-    var diagnosticExport = document.getElementById('diagnostics-export');
-    if (diagnosticExport) diagnosticExport.addEventListener('click', async function () {
-      if (!CH.auth.requireAdmin('导出运行日志')) return;
-      try {
-        var data = await CH.api.loadDiagnostics();
-        var blob = new Blob([JSON.stringify(data || {entries: []}, null, 2)], {type: 'application/json'});
-        var link = document.createElement('a'); link.href = URL.createObjectURL(blob);
-        link.download = 'camera-hub-diagnostics-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
-        link.click(); URL.revokeObjectURL(link.href); u.toast('诊断日志已导出', 'ok');
-      } catch (_) { u.toast('导出诊断日志失败', 'warn'); }
-    });
-    var diagnosticClear = document.getElementById('diagnostics-clear');
-    if (diagnosticClear) diagnosticClear.addEventListener('click', async function () {
-      if (!CH.auth.requireAdmin('清空运行日志')) return;
-      var result = await CH.api.clearDiagnostics();
-      if (!result.ok) { u.toast(result.error || '清空日志失败', 'warn'); return; }
-      u.toast('运行日志已清空', 'ok');
-      loadDiagnostics();
-    });
-    loadDiagnostics();
+    mountDiagnostics();
+
     document.getElementById('save-talk-limits')?.addEventListener('click', saveLimits);
     var recordingPathBtn = document.getElementById('recording-path-save');
     if (recordingPathBtn) recordingPathBtn.addEventListener('click', savePath);
 
     var restoreBtn = document.getElementById('settings-restore');
     if (restoreBtn) restoreBtn.addEventListener('click', CH.safety.restore);
-    var exportBtn = document.getElementById('config-export'); var importBtn = document.getElementById('config-import'); var importFile = document.getElementById('config-import-file');
-    if (exportBtn) exportBtn.onclick = function () { var st = CH.store.state.settings || {}; var safeDevices = (CH.store.state.devices || []).map(function(d){ return {id:d.ID,name:d.Name,protocol:d.Protocol,enabled:d.Enabled,stream_url:d.StreamURL,sub_stream_url:d.SubStreamURL,talk_protocol:d.TalkProtocol,capabilities:d.Capabilities}; }); var payload={format:'camera-hub-config',version:1,exported_at:new Date().toISOString(),settings:{talkTimeoutSec:st.talkTimeoutSec,nightDND:st.nightDND,nightStart:st.nightStart,nightEnd:st.nightEnd,recordingPath:st.recordingPath,retentionDays:st.retentionDays,storageQuotaGB:st.storageQuotaGB},devices:safeDevices}; var blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}); var a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='camera-hub-config.json'; a.click(); URL.revokeObjectURL(a.href); };
-    if (importBtn && importFile) { importBtn.onclick=function(){importFile.click();}; importFile.onchange=async function(){var file=importFile.files&&importFile.files[0]; if(!file)return; try{var data=JSON.parse(await file.text()); if(data.format!=='camera-hub-config'||data.version!==1)throw Error('格式不支持'); if(data.settings){var r=await CH.api.saveSettings(data.settings); if(!r.ok)throw Error(r.error||'设置保存失败'); CH.store.updateSettings(data.settings);} var current=CH.store.state.devices||[]; var imported=Array.isArray(data.devices)?data.devices:[]; var updated=0; for(var i=0;i<imported.length;i++){var item=imported[i]||{}; var id=String(item.id||'').trim(); if(!id||!current.some(function(d){return d.ID===id;}))continue; var patch={name:item.name,protocol:item.protocol,enabled:item.enabled,stream_url:item.stream_url||'',sub_stream_url:item.sub_stream_url||'',talk_protocol:item.talk_protocol||'',capabilities:item.capabilities||{}}; var result=await CH.api.updateDevice(id,patch); if(!result.ok)throw Error(result.error||('设备 '+id+' 保存失败')); updated++;} u.toast('配置已导入，已更新 '+updated+' 台设备，敏感凭据保持不变','ok'); await CH.store.loadDevices(); CH.router.render();}catch(e){u.toast('配置导入失败：'+e.message,'error');}finally{importFile.value='';}}; }
+    mountBackup();
     document.getElementById('auth-open').addEventListener('click', function () { CH.auth.openModal('login'); });
     var setup = document.getElementById('auth-setup');
     if (setup) setup.addEventListener('click', function () { CH.auth.openModal('setup'); });
+  }
+
+  // 配置备份。v2 使用文件内的顺序编号，避免将设备名称、国标通道号或其他自由文本写入文件。
+  var backupHelp = '已有地址和凭据保持不变。迁移时请先添加设备，重新填写设备名称、账号、密码、主子流地址、服务地址、通道和录像目录，重新授权小米及 HA，另行配置本地模型和样本。';
+  var backupLimit = 1024 * 1024;
+  var backupModels = ['local-motion', 'local-human', 'local-cry', 'local-face', 'local-baby-cover', 'local-sound'];
+  var backupProtocols = ['rtsp', 'onvif', 'gb28181', 'xm', 'xiaomi'];
+
+  function checkBackup(valid) {
+    if (!valid) throw new Error('无效的配置备份');
+  }
+
+  function backupObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function backupKeys(value, keys) {
+    checkBackup(backupObject(value) && Object.keys(value).every(function (key) { return keys.includes(key); }));
+  }
+
+  function backupInteger(min, max) {
+    return function (n) { return Number.isSafeInteger(n) && n >= min && n <= max; };
+  }
+
+  function backupTime(value) {
+    return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+  }
+
+  function backupBool(value) { return typeof value === 'boolean'; }
+  function backupConfidence(n) { return Number.isFinite(n) && n > 0 && n <= 1; }
+  function backupID(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$/.test(id) &&
+      !['__proto__', 'prototype', 'constructor'].includes(id);
+  }
+
+  // 同一张白名单用于导出投影和导入校验。导入遇到未知键或不合法的值，整份拒绝。
+  function backupFields(source, rules, strict) {
+    var out = {};
+    if (strict) backupKeys(source, Object.keys(rules));
+    Object.keys(rules).forEach(function (key) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) return;
+      if (rules[key](source[key])) out[key] = source[key];
+      else checkBackup(!strict);
+    });
+    return out;
+  }
+
+  var backupPrefs = {
+    talkTimeoutSec: backupInteger(0, 3600), talkVolume: backupInteger(0, 300),
+    nightDND: backupBool, nightStart: backupTime, nightEnd: backupTime,
+    retentionDays: backupInteger(1, 365), storageQuotaGB: backupInteger(1, Math.floor(Number.MAX_SAFE_INTEGER / 1073741824))
+  };
+  var backupRecording = {
+    retentionDays: backupInteger(1, 365), quotaMB: backupInteger(1, Math.floor(Number.MAX_SAFE_INTEGER / 1048576)),
+    segmentMinutes: backupInteger(1, 60), eventPreSeconds: backupInteger(0, 3600), eventPostSeconds: backupInteger(1, 3600),
+    profile: function (v) { return v === 'main' || v === 'sub'; }
+  };
+
+  function backupOptions(protocol) {
+    var rules = {
+      preview_bitrate: function (v) { return typeof v === 'string' && /^(auto|[1-8])$/.test(v); },
+      transcode_h264: backupBool
+    };
+    if (protocol !== 'gb28181') rules.preview_mode = function (v) { return v === 'demand' || v === 'balanced'; };
+    if (protocol === 'rtsp' || protocol === 'onvif') {
+      rules.talk_protocol = function (v) { return v === 'rtsp' || v === 'multitrans'; };
+    }
+    if (protocol === 'onvif') rules.onvif_low_preview = backupBool;
+    if (protocol === 'xiaomi') rules.xiaomi_subtype = function (v) { return typeof v === 'string' && /^(auto|[0-5])$/.test(v); };
+    return rules;
+  }
+
+  function backupPeriods(rows, strict) {
+    checkBackup(Array.isArray(rows) && rows.length > 0 && rows.length <= 128);
+    return rows.map(function (p) {
+      if (strict) backupKeys(p, ['days', 'start', 'end']);
+      checkBackup(backupTime(p.start) && backupTime(p.end) && Array.isArray(p.days) && p.days.length > 0 &&
+        p.days.length <= 7 && p.days.every(backupInteger(0, 6)) && new Set(p.days).size === p.days.length);
+      return {days: p.days.slice(), start: p.start, end: p.end};
+    });
+  }
+
+  function validBackupModels(names) {
+    return Array.isArray(names) && names.length > 0 && names.length <= backupModels.length &&
+      names.every(function (name) { return backupModels.includes(name); }) && new Set(names).size === names.length;
+  }
+
+  function makeBackup(state) {
+    var s = state.settings || {}, policies = new Map((state.recordPolicies || []).map(function (p) { return [p.deviceId, p]; }));
+    var data = {format: 'camera-hub-config', version: 2, exported_at: new Date().toISOString(),
+      settings: backupFields(s, backupPrefs), devices: []};
+    if (!s.algorithmUnavailable && backupConfidence(s.algorithmConfidence)) data.algorithms = {confidence: s.algorithmConfidence};
+    (state.devices || []).forEach(function (d) {
+      checkBackup(backupProtocols.includes(d.Protocol));
+      var row = {protocol: d.Protocol, options: backupFields({
+        preview_mode: d.PreviewMode, preview_bitrate: d.PreviewBitrate, transcode_h264: d.TranscodeH264,
+        talk_protocol: d.TalkProtocol, onvif_low_preview: d.ONVIFLowPreview, xiaomi_subtype: d.XiaomiSubtype
+      }, backupOptions(d.Protocol))};
+      var p = policies.get(d.ID);
+      if (p) {
+        row.recording = backupFields(p, backupRecording);
+        var schedule = p.schedule || {};
+        var periods = schedule.periods || (schedule.days?.length ? [schedule] : []);
+        if (periods.length) row.recording.periods = backupPeriods(periods, false);
+      }
+      // 不复制模型输入、设备清单或全局模型字符串。旧配置只接受明确点选的设备。
+      var names = s.algorithmTargets?.[d.ID];
+      if (!s.algorithmTargets && typeof s.algorithmDevices === 'string' && s.algorithmDevices.split(',').includes(d.ID) &&
+          typeof s.algorithmModel === 'string') names = s.algorithmModel.split(',');
+      if (!s.algorithmUnavailable && Array.isArray(names)) {
+        var models = backupModels.filter(function (name) { return names.includes(name); });
+        if (models.length) row.models = models;
+      }
+      data.devices.push(row);
+    });
+    return data;
+  }
+
+  // 旧格式只迁移已知偏好和回传协议。设备标识仅用于匹配，不显示或回写文件中的任何自由文本。
+  function legacyBackup(data) {
+    backupKeys(data, ['format', 'version', 'exported_at', 'settings', 'devices']);
+    var settings = data.settings, ids = new Set();
+    backupKeys(settings, Object.keys(backupPrefs).concat('recordingPath'));
+    if ('recordingPath' in settings) checkBackup(typeof settings.recordingPath === 'string');
+    delete settings.recordingPath;
+    return {version: 1, settings: backupFields(settings, backupPrefs, true), devices: data.devices.map(function (d) {
+      backupKeys(d, ['id', 'name', 'protocol', 'enabled', 'stream_url', 'sub_stream_url', 'talk_protocol', 'capabilities']);
+      checkBackup(backupID(d.id) && !ids.has(d.id) && backupProtocols.includes(d.protocol));
+      ids.add(d.id);
+      ['name', 'stream_url', 'sub_stream_url', 'talk_protocol'].forEach(function (k) {
+        if (k in d) checkBackup(typeof d[k] === 'string');
+      });
+      if ('enabled' in d) checkBackup(backupBool(d.enabled));
+      if ('capabilities' in d) {
+        backupKeys(d.capabilities, ['PTZ', 'Audio', 'Talk', 'Record', 'Events', 'ptz', 'audio', 'talk', 'record', 'events']);
+        checkBackup(Object.values(d.capabilities).every(backupBool));
+      }
+      var options = d.talk_protocol ? {talk_protocol: d.talk_protocol} : {};
+      return {match: d.id, protocol: d.protocol, options: backupFields(options, backupOptions(d.protocol), true)};
+    })};
+  }
+
+  function readBackup(data) {
+    backupKeys(data, ['format', 'version', 'exported_at', 'settings', 'devices', 'algorithms']);
+    checkBackup(data.format === 'camera-hub-config' && Array.isArray(data.devices) && data.devices.length <= 256);
+    if ('exported_at' in data) checkBackup(typeof data.exported_at === 'string' &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(data.exported_at) && new Date(data.exported_at).toISOString() === data.exported_at);
+    if (data.version === 1) return legacyBackup(data);
+    checkBackup(data.version === 2);
+    backupFields(data.settings, backupPrefs, true);
+    if ('algorithms' in data) {
+      backupKeys(data.algorithms, ['confidence']);
+      checkBackup(backupConfidence(data.algorithms.confidence));
+    }
+    data.devices.forEach(function (d) {
+      backupKeys(d, ['protocol', 'options', 'recording', 'models']);
+      checkBackup(backupProtocols.includes(d.protocol));
+      backupFields(d.options, backupOptions(d.protocol), true);
+      if ('recording' in d) {
+        var r = d.recording;
+        backupKeys(r, Object.keys(backupRecording).concat('periods'));
+        if ('periods' in r) backupPeriods(r.periods, true);
+        Object.keys(r).forEach(function (k) { if (k !== 'periods') checkBackup(backupRecording[k](r[k])); });
+      }
+      if ('models' in d) checkBackup(validBackupModels(d.models));
+    });
+    return data;
+  }
+
+  var backupLabels = {
+    retentionDays: '保留天数', storageQuotaGB: '容量 GB', talkVolume: '对讲音量 %', talkTimeoutSec: '对讲超时秒数',
+    nightDND: '夜间偏好（仅本页）', nightStart: '夜间开始', nightEnd: '夜间结束', confidence: '全局检测阈值',
+    preview_mode: '连接策略', preview_bitrate: '预览码率', talk_protocol: '回传协议', xiaomi_subtype: '小米画质',
+    transcode_h264: '兼容转码', onvif_low_preview: '低清预览', profile: '录像码流', segmentMinutes: '分段分钟数',
+    eventPreSeconds: '预录秒数', eventPostSeconds: '延录秒数', quotaMB: '容量 MB'
+  };
+
+  function describeBackup(values) {
+    return Object.keys(values).map(function (key) {
+      var value = values[key];
+      return backupLabels[key] + ' ' + (backupBool(value) ? (value ? '开' : '关') : value);
+    }).join('，');
+  }
+
+  function previewBackup(data, current) {
+    function choice(id, label) {
+      return '<div><label class="check-inline"><input type="checkbox" id="backup-' + id + '">' + u.esc(label) + '</label></div>';
+    }
+    var html = '<p>' + backupHelp + '</p><p>仅勾选需要恢复的项目。不会添加或删除设备，也不会启用设备、执行器、自动录像、录音或本地分析。</p>';
+    if (data.version === 1) html += '<p>旧版文件可能含敏感信息。仅匹配原设备，忽略名称、地址、目录、能力和启用状态。</p>';
+    if (Object.keys(data.settings).length) html += choice('settings', describeBackup(data.settings));
+    if (data.algorithms) html += choice('confidence', describeBackup(data.algorithms));
+    html += '<p class="small muted">缩短保留时间或降低容量会清理旧录像。更新设备可能中断预览、对讲和录像并重新连接，兼容转码会增加负载。时段仅写入停用的计划。请先关闭本地分析再合并检测项。</p>';
+    data.devices.forEach(function (d, i) {
+      var candidates = '';
+      current.forEach(function (device, j) {
+        if (d.protocol !== device.Protocol || (d.match && d.match !== device.ID)) return;
+        candidates += '<option value="' + j + '">本机 #' + (j + 1) + ' · ' + u.esc(device.Name) + '</option>';
+      });
+      html += '<fieldset class="mt-3"><legend>备份 #' + (i + 1) + ' · ' + d.protocol.toUpperCase() + '</legend>' +
+        '<label class="field">目标设备<select id="backup-target-' + i + '"><option value="">' +
+        (candidates ? '跳过此设备' : '无匹配设备，请先手动添加') + '</option>' + candidates + '</select></label>';
+      if (Object.keys(d.options).length) html += choice('options-' + i, describeBackup(d.options));
+      if (d.recording) {
+        var policy = backupFields(d.recording, backupRecording);
+        if (Object.keys(policy).length) html += choice('recording-' + i, describeBackup(policy));
+        if (d.recording.periods) html += choice('periods-' + i, '替换停用的录像时段（0 为周日）' +
+          d.recording.periods.map(function (p) { return '周 ' + p.days.join('、') + ' ' + p.start + '–' + p.end; }).join('，'));
+      }
+      if (d.models) html += choice('models-' + i, '追加检测项 ' + d.models.join('、'));
+      html += '</fieldset>';
+    });
+    return html;
+  }
+
+  function backupSelection(modal, data, current) {
+    function chosen(key) { return !!modal.querySelector('#backup-' + key)?.checked; }
+    var seen = new Set(), rows = [];
+    data.devices.forEach(function (d, i) {
+      var index = modal.querySelector('#backup-target-' + i).value;
+      if (index === '') return;
+      var device = current[index];
+      checkBackup(/^(0|[1-9]\d*)$/.test(index) && device && backupID(device.ID) && !seen.has(device.ID) &&
+        d.protocol === device.Protocol && (!d.match || d.match === device.ID));
+      seen.add(device.ID);
+      var row = {device: device, label: '备份 #' + (i + 1) + ' → 本机 #' + (Number(index) + 1)};
+      if (chosen('options-' + i) && Object.keys(d.options).length) row.options = d.options;
+      if (d.recording) {
+        var policy = chosen('recording-' + i) ? backupFields(d.recording, backupRecording) : {};
+        if (d.recording.periods && chosen('periods-' + i)) policy.schedule = {enabled: false, periods: d.recording.periods};
+        if (Object.keys(policy).length) row.policy = policy;
+      }
+      if (d.models && chosen('models-' + i)) row.models = d.models;
+      if (row.options || row.policy || row.models) rows.push(row);
+    });
+    return {rows: rows, settings: chosen('settings') ? data.settings : {},
+      confidence: chosen('confidence') ? data.algorithms?.confidence : undefined};
+  }
+
+  // PUT 会覆盖这些非指针字段。必须取自最新服务端快照，不能用文件或本地默认值补齐。
+  function deviceBackupPatch(d, options) {
+    var capabilities = {};
+    checkBackup(backupBool(d.enabled) && backupBool(d.transcode_h264));
+    ['ptz', 'audio', 'talk', 'record', 'events'].forEach(function (key) {
+      checkBackup(backupBool(d.capabilities?.[key]));
+      capabilities[key] = d.capabilities[key];
+    });
+    return Object.assign({protocol: d.protocol, enabled: d.enabled, transcode_h264: d.transcode_h264, capabilities: capabilities}, options);
+  }
+
+  function algorithmBackupPatch(current, selection, devices) {
+    checkBackup(current?.enabled === false && backupConfidence(current.confidence) && current.action === 'notify');
+    var targets = Object.create(null);
+    function add(id, names) {
+      var d = devices.find(function (item) { return item.id === id; });
+      checkBackup(backupID(id) && d?.enabled === true && validBackupModels(names));
+      checkBackup(d.capabilities?.audio === true || !names.some(function (m) { return m === 'local-cry' || m === 'local-sound'; }));
+      targets[id] = Array.from(new Set((targets[id] || []).concat(names)));
+    }
+    var config = {enabled: false, action: 'notify', confidence: selection.confidence ?? current.confidence};
+    if (current.targets != null) {
+      checkBackup(backupObject(current.targets));
+      Object.keys(current.targets).forEach(function (id) { add(id, current.targets[id]); });
+    } else {
+      // 保留旧版明确指定的设备。禁止把空设备列表展开到所有设备。
+      var models = current.model ? current.model.split(',') : [];
+      checkBackup(!models.length || validBackupModels(models));
+      if (!selection.rows.some(function (row) { return row.models; })) {
+        config.model = models.join(',');
+        config.devices = current.devices;
+        checkBackup(models.length && (!config.devices || config.devices.split(',').every(backupID)));
+        return config;
+      }
+      if (current.devices) current.devices.split(',').forEach(function (id) { add(id, models); });
+    }
+    selection.rows.forEach(function (row) { if (row.models) add(row.device.ID, row.models); });
+    config.targets = targets;
+    return config;
+  }
+
+  async function restoreBackup(selection, active) {
+    var api = CH.api, store = CH.store, rows = selection.rows, completed = 0, started = false;
+    var stage = '读取当前配置';
+    function guard() { checkBackup(active() && !CH.safety.stopped()); }
+    function saved(result) {
+      guard();
+      checkBackup(result?.ok === true);
+      completed++;
+      return result.data;
+    }
+    try {
+      guard();
+      var prefs = selection.settings, globalRecord = {}, talk = {}, local = {};
+      Object.keys(prefs).forEach(function (key) {
+        if (key === 'retentionDays' || key === 'storageQuotaGB') globalRecord[key] = prefs[key];
+        else if (key === 'talkVolume' || key === 'talkTimeoutSec') talk[key] = prefs[key];
+        else local[key] = prefs[key];
+      });
+      var withRecord = Object.keys(globalRecord).length > 0;
+      var withModels = selection.confidence !== undefined || rows.some(function (row) { return row.models; });
+      var withPolicies = rows.some(function (row) { return row.options || row.policy; });
+      if (!Object.keys(prefs).length && !rows.length && !withModels) {
+        u.toast('请勾选恢复项目，并为设备选择目标', 'warn');
+        return true;
+      }
+      // 写入前完成整批匹配和校验。服务端未提供跨接口事务，失败即停，不自动回滚其他管理员的操作。
+      var [devices, policies, settings, algorithms] = await Promise.all([
+        rows.length || withModels ? api.loadDevices() : [], withPolicies ? api.loadRecordPolicies() : [],
+        withRecord ? api.loadSettings() : null, withModels ? api.loadAlgorithms() : null
+      ]);
+      guard();
+      checkBackup(Array.isArray(devices) && Array.isArray(policies));
+      var summary = [], risks = [];
+      if (withRecord) {
+        checkBackup(settings?.record && Number.isSafeInteger(settings.record.days) && Number.isSafeInteger(settings.record.max_gb));
+        if (globalRecord.retentionDays < settings.record.days || globalRecord.storageQuotaGB < settings.record.max_gb) {
+          risks.push('全局默认限制将降低，影响所有沿用默认限制的设备');
+        }
+      }
+      if (Object.keys(prefs).length) summary.push('平台与本机 ' + describeBackup(prefs));
+      stage = '核对目标设备及录像计划';
+      rows.forEach(function (row) {
+        var d = devices.find(function (item) { return item.id === row.device.ID; });
+        checkBackup(d && d.protocol === row.device.Protocol && d.name === row.device.Name);
+        var p = policies.find(function (item) { return item.deviceId === d.id; });
+        var parts = [];
+        if (row.options && Object.keys(row.options).some(function (key) { return row.options[key] !== d[key]; })) {
+          checkBackup(p && !p.recording && !p.starting && !p.event_pending);
+          row.patch = deviceBackupPatch(d, row.options);
+          parts.push('更新设备并重新连接');
+        }
+        if (row.policy) {
+          var policy = row.policy;
+          checkBackup(p && (policy.profile !== 'sub' || !!d.sub_stream_url));
+          checkBackup(!policy.schedule || p.schedule?.enabled === false);
+          checkBackup(!(p.enabled && p.event_recording && p.event_window_enabled && !p.event_pre_seconds && policy.eventPreSeconds > 0));
+          checkBackup(Number.isSafeInteger(p.retention_days) && Number.isSafeInteger(p.max_bytes));
+          if (policy.retentionDays < p.retention_days || policy.quotaMB * 1048576 < p.max_bytes) risks.push(row.label + ' 的保留限制将降低');
+          parts.push(describeBackup(backupFields(policy, backupRecording)));
+          if (policy.schedule) parts.push('替换停用的时段');
+        }
+        if (row.models) parts.push('追加检测项 ' + row.models.join('、'));
+        if (parts.length) summary.push(row.label + ' ' + parts.filter(Boolean).join('，'));
+      });
+      stage = '核对本地分析开关和设备能力';
+      var algo = withModels && algorithmBackupPatch(algorithms, selection, devices);
+      if (selection.confidence !== undefined) summary.push('全局检测阈值 ' + selection.confidence);
+      if (!summary.length) { u.toast('所选设备选项与当前配置相同', 'ok'); return; }
+      if (risks.length) summary.unshift(risks.join('，') + '，下一次清理可能永久删除旧录像。');
+      if (!window.confirm(summary.join('\n') + '\n将逐项写入，失败时已保存的项目仍生效。确认恢复？')) return true;
+      guard();
+      started = true;
+      if (withRecord) {
+        stage = '保存全局录像限制';
+        var response = saved(await api.saveSettings(globalRecord));
+        var record = response?.[0]?.record;
+        checkBackup(record && (globalRecord.retentionDays === undefined || record.days === globalRecord.retentionDays) &&
+          (globalRecord.storageQuotaGB === undefined || record.max_gb === globalRecord.storageQuotaGB));
+        store.updateSettings(globalRecord);
+      }
+      for (var row of rows) {
+        var id = row.device.ID;
+        if (row.patch) {
+          stage = row.label + ' 更新设备';
+          guard();
+          saved(await api.updateDevice(id, row.patch));
+        }
+        if (row.policy) {
+          stage = row.label + ' 保存录像计划';
+          guard();
+          var result = saved(await api.saveRecordPolicy(id, row.policy));
+          checkBackup(result?.deviceId === id);
+          var updated = CH.normalizeRecordPolicy(result);
+          checkBackup(Object.keys(row.policy).every(function (key) {
+            return key === 'schedule' ? updated.schedule?.enabled === false &&
+              JSON.stringify(updated.schedule.periods) === JSON.stringify(row.policy.schedule.periods) : updated[key] === row.policy[key];
+          }));
+          store.set({recordPolicies: store.state.recordPolicies.map(function (p) { return p.deviceId === id ? updated : p; })}, 'storage');
+        }
+      }
+      if (algo) {
+        stage = '保存本地分析';
+        guard();
+        var config = saved(await api.saveAlgorithm(algo));
+        checkBackup(config?.enabled === false && config.action === 'notify' && config.confidence === algo.confidence);
+        CH.applyAlgorithm(config);
+      }
+      stage = '保存本机偏好';
+      guard();
+      if (Object.keys(talk).length) {
+        store.saveTalkLimits(talk);
+        completed++;
+        var timeout = document.getElementById('set-timeout');
+        if (timeout) timeout.value = store.state.settings.talkTimeoutSec;
+      }
+      if (Object.keys(local).length) { store.updateSettings(local); completed++; }
+      if (rows.some(function (row) { return row.patch; })) {
+        stage = '刷新设备列表';
+        var list = await api.loadDevices();
+        guard();
+        checkBackup(Array.isArray(list));
+        store.set({devices: list.map(CH.normalizeDevice)}, 'device');
+      }
+      u.toast('已恢复所选项目，地址和凭据保持不变。请手动核对录像与分析开关。', 'ok');
+    } catch (_) {
+      u.toast(stage + '未完成。' + (started ? '已收到 ' + completed + ' 项成功响应，请刷新核对，未继续写入。' :
+        '未写入。请检查权限、设备状态、子码流、录像计划和本地分析开关。'), 'error');
+    }
+  }
+
+  function mountBackup() {
+    var download = document.getElementById('config-export');
+    var choose = document.getElementById('config-import');
+    var input = document.getElementById('config-import-file');
+    if (download) download.onclick = function () {
+      if (!CH.auth.isAdmin() || download.isConnected === false) return;
+      try {
+        var state = CH.store.state;
+        if (state.storage?.loading || state.storage?.policiesUnavailable || state.backendError) {
+          u.toast('数据尚未就绪，请刷新并等待录像策略加载完成', 'warn');
+          return;
+        }
+        var data = readBackup(makeBackup(state));
+        var blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+        checkBackup(!(blob.size > backupLimit));
+        var link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'camera-hub-config.json';
+        try { link.click(); } finally { URL.revokeObjectURL(link.href); }
+        var mapping = document.getElementById('config-mapping');
+        if (mapping) mapping.textContent = '仅在本页显示编号对应关系，请另记。' +
+          (state.devices || []).map(function (d, i) { return '#' + (i + 1) + ' ' + d.Name; }).join('，') +
+          '。常驻连接、录像与分析开关和设备能力需手动核对。';
+      } catch (_) { u.toast('无法生成备份，请检查配置格式和大小', 'error'); }
+    };
+    if (!choose || !input) return;
+    choose.onclick = function () {
+      if (CH.auth.isAdmin() && !choose.disabled) input.click();
+    };
+    input.onchange = async function () {
+      var file = input.files?.[0];
+      input.value = '';
+      if (!file || choose.disabled || !CH.auth.isAdmin()) return;
+      var session = CH.api.getToken();
+      function active() {
+        return !!session && input.isConnected && CH.auth.isAdmin() && session === CH.api.getToken();
+      }
+      choose.disabled = true;
+      try {
+        checkBackup(active() && backupInteger(1, backupLimit)(file.size));
+        var raw = await file.text();
+        checkBackup(active() && raw.length <= backupLimit);
+        var data = readBackup(JSON.parse(raw));
+        var current = CH.store.state.devices.slice();
+        u.openModal({
+          title: '预览配置备份', confirmText: '核对所选项目', danger: false, tone: 'info',
+          body: previewBackup(data, current),
+          onConfirm: async function (modal) {
+            if (!active()) return;
+            var selection;
+            try { selection = backupSelection(modal, data, current); }
+            catch (_) { u.toast('目标设备无效或重复，请重新选择', 'error'); return true; }
+            return restoreBackup(selection, function () { return active() && modal.isConnected; });
+          }
+        });
+      } catch (_) { u.toast('无法导入，请选择不超过 1 MiB 且字段有效的 Camera Hub 配置备份', 'error'); }
+      finally { choose.disabled = false; }
+    };
   }
 
   CH.router.register('settings', { title: '设置', render: render, mount: mount });

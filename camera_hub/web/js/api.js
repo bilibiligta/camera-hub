@@ -174,9 +174,19 @@
 
   /* WebRTC SDP 信令代理：发送原始 SDP offer（application/sdp），返回原始 SDP answer。
    * 不能复用 request()，因为后者强制 JSON 序列化与 JSON 解析；这里需要纯文本交换。
-   * 地址始终是同源相对路径，由 camera-hub 后端转发到本机 go2rtc，浏览器无需直连服务器内网地址。 */
-  async function webrtcSignal(id, sdp, gbChannel, profile, caller) {
-    var url = apiURL(gbChannel ? PREFIX + '/gb28181/channels/' + encodeURIComponent(gbChannel) + '/webrtc'
+   * 浏览器仅向同源 Camera Hub 接口提交信令，由后端选择设备媒体路径。 */
+  async function webrtcSignal(id, sdp, gbChannel, profile, caller, archiveIndex, archiveStart) {
+    if (archiveIndex !== undefined && (gbChannel || !Number.isInteger(archiveIndex) || archiveIndex < 1 || archiveIndex > 8)) {
+      throw apiError('无效的设备录像通道', 400);
+    }
+    var startQuery = '';
+    if (archiveStart !== undefined) {
+      if (archiveIndex === undefined || typeof archiveStart !== 'string' || !Number.isFinite(Date.parse(archiveStart)) ||
+          new Date(archiveStart).toISOString() !== archiveStart) throw apiError('无效的设备录像起点', 400);
+      startQuery = '&start=' + encodeURIComponent(archiveStart);
+    }
+    var url = apiURL(archiveIndex !== undefined ? PREFIX + '/devices/' + encodeURIComponent(id) + '/archive-play?index=' + archiveIndex + startQuery
+      : gbChannel ? PREFIX + '/gb28181/channels/' + encodeURIComponent(gbChannel) + '/webrtc'
       : ENDPOINTS.webrtc(id) + (profile === 'sub' ? '?profile=sub' : ''));
     var opts = {
       method: 'POST',
@@ -203,7 +213,15 @@
         global.CH.auth.handleUnauthorized();
       }
       var text = await res.text();
-      if (!res.ok) throw apiError(text || ('WebRTC 信令失败 HTTP ' + res.status), res.status);
+      if (!res.ok) {
+        var failure = apiError('WebRTC 信令失败 HTTP ' + res.status, res.status);
+        failure.mediaCode = '';
+        try {
+          var code = JSON.parse(text).code;
+          if (['device_auth','transcode_busy','media_format'].includes(code)) failure.mediaCode = code;
+        } catch (_) { /* 不展示设备返回的文本。 */ }
+        throw failure;
+      }
       return text;
     } catch (err) {
       if (timedOut && err && err.name === 'AbortError') {
@@ -377,6 +395,7 @@
             enabled: !!value,
             model: s.algorithmModel || 'local-motion',
             devices: s.algorithmDevices || undefined,
+            targets: s.algorithmTargets || undefined,
             confidence: Number(s.algorithmConfidence) || 0.7,
             action: 'notify'
           })
@@ -421,8 +440,9 @@
   function saveAlgorithm(config) {
     return write('POST', ENDPOINTS.algorithms, {
       enabled: !!config.enabled,
-      model: config.model || 'local-motion',
+      model: config.model || (config.targets ? '' : 'local-motion'),
       devices: config.devices || undefined,
+      targets: config.targets,
       confidence: Math.max(0, Math.min(1, Number(config.confidence) || 0)),
       action: 'notify'
     });
@@ -446,6 +466,13 @@
       loadDevices: function () { return read(ENDPOINTS.devices); },
       /* 事件历史快照：普通 JSON 接口，页面初始化用；/events 是 SSE 长连接，不可用于一次性加载 */
       loadEvents: function () { return read(ENDPOINTS.eventList); },
+      loadEventHistory: function (filters) {
+        var query = ['history=1'];
+        ['device_id','type','source','start','end','before'].forEach(function (name) {
+          if (filters[name]) query.push(name + '=' + encodeURIComponent(filters[name]));
+        });
+        return read(ENDPOINTS.eventList + '?' + query.join('&'));
+      },
       loadSettings: function () { return read(ENDPOINTS.settings); },
       loadDeviceArchive: function (id) {
         return read(PREFIX + '/devices/' + encodeURIComponent(id) + '/archive', {timeoutMs:15000});
@@ -571,15 +598,20 @@
       stopRecording: function (id) { return write('DELETE', ENDPOINTS.record(id), undefined, null, { timeoutMs: 12000 }); },
       saveRecordPlan: function (id, plan) {
         return write('PUT', ENDPOINTS.recordPlan(id), {
-          schedule: { continuous: !!plan.continuous, enabled: !!plan.enabled, days: plan.days, start: plan.start, end: plan.end }
+          schedule: plan
         });
       },
       saveRecordPolicy: function (id, policy) {
         return write('PUT', ENDPOINTS.recordPolicy(id), {
           enabled: policy.enabled === undefined ? undefined : !!policy.enabled,
-          profile: policy.profile || 'main',
+          profile: policy.profile,
           audio: policy.audio,
           event_recording: policy.eventRecording,
+          record_reminders: policy.recordReminders,
+          event_window_enabled: policy.eventWindowEnabled,
+          event_pre_seconds: policy.eventPreSeconds,
+          event_post_seconds: policy.eventPostSeconds,
+          segment_minutes: policy.segmentMinutes,
           schedule: policy.schedule,
           retention_days: Number(policy.retentionDays) || 0,
           max_bytes: (Number(policy.quotaMB) || 0) * 1024 * 1024

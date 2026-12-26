@@ -58,21 +58,34 @@ const (
 type EventType string
 
 const (
-	EventMotion        EventType = "motion"
-	EventHuman         EventType = "human"
-	EventSound         EventType = "sound"
-	EventAreaIntrusion EventType = "area_intrusion"
-	EventLineCross     EventType = "line_cross"
-	EventLoiter        EventType = "loiter"
-	EventBabyCry       EventType = "baby_cry"
+	EventMotion          EventType = "motion"
+	EventHuman           EventType = "human"
+	EventSound           EventType = "sound"
+	EventAreaIntrusion   EventType = "area_intrusion"
+	EventLineCross       EventType = "line_cross"
+	EventLoiter          EventType = "loiter"
+	EventVideoTamper     EventType = "video_tamper"
+	EventFaceRecognized  EventType = "face_recognized"
+	EventBabyFaceCovered EventType = "baby_face_covered"
+	EventBabyCry         EventType = "baby_cry"
 	// EventGB28181Alarm 是国标设备上报的告警。安全约束：只生成提醒，
 	// 绝不驱动云台/对讲/门锁等执行器，也不自动点流。
 	EventGB28181Alarm EventType = "gb28181_alarm"
 )
 
+// Known 限制提醒、历史与筛选使用相同的公开事件类型。
+func (t EventType) Known() bool {
+	switch t {
+	case EventMotion, EventHuman, EventSound, EventAreaIntrusion, EventLineCross, EventLoiter,
+		EventBabyCry, EventGB28181Alarm, EventVideoTamper, EventFaceRecognized, EventBabyFaceCovered:
+		return true
+	}
+	return false
+}
+
 // IsReminderOnly 判断事件是否只允许生成提醒，不得触发任何物理动作。
 func (t EventType) IsReminderOnly() bool {
-	return t == EventBabyCry || t == EventGB28181Alarm
+	return t == EventBabyCry || t == EventBabyFaceCovered || t == EventGB28181Alarm
 }
 
 // Capabilities 描述设备被平台承认的能力。
@@ -103,10 +116,11 @@ type Device struct {
 	SubStreamURL        string       `json:"sub_stream_url,omitempty"`
 	Enabled             bool         `json:"enabled"`
 	Capabilities        Capabilities `json:"capabilities"`
-	// StreamReady 表示流是否已在 go2rtc 成功注册并可尝试播放。
-	// 它取代前端"无 Online 字段就默认在线"的假象：只有真正注册成功才为 true。
-	StreamReady bool `json:"stream_ready"`
-	// StreamError 是最近一次流注册失败的脱敏原因（不含账号/口令/完整源地址）。
+	// 原生设备须收到视频包。小米仅表示本地中继注册成功，不代表摄像机在线。
+	StreamReady  bool `json:"stream_ready"`
+	MediaInputs  int  `json:"media_inputs"`
+	MediaReaders int  `json:"media_readers"`
+	// StreamError 是最近一次媒体连接失败的脱敏原因。
 	// 仅在 StreamReady=false 时有意义，供界面显示明确错误而非笼统占位。
 	StreamError string `json:"stream_error,omitempty"`
 	// AudioEnabled 是每设备声音采集（喇叭/静音）状态，冷启动默认 false（静音）。
@@ -117,14 +131,46 @@ type Device struct {
 // RecordingPlan 是每摄像头独立的录像保留计划。
 // MaxBytes 为该设备录像目录的容量配额；到阈值后由清理逻辑自动覆盖最旧文件。
 type RecordingPlan struct {
-	Profile string `json:"profile,omitempty"`
-	TemporaryAudio bool `json:"-"`
-	DisableEvents bool   `json:"disable_events,omitempty"`
-	DeviceID      string `json:"device_id"`
-	Enabled       bool   `json:"enabled"`
-	RetentionDays int    `json:"retention_days"`
-	MaxBytes      int64  `json:"max_bytes"`
-	Audio         bool   `json:"audio"`
+	RecordReminders    bool   `json:"record_reminders,omitempty"`
+	EventWindowEnabled bool   `json:"event_window_enabled"`
+	EventPreSeconds    int    `json:"event_pre_seconds"`
+	EventPostSeconds   int    `json:"event_post_seconds"`
+	SegmentMinutes     int    `json:"segment_minutes,omitempty"`
+	Profile            string `json:"profile,omitempty"`
+	TemporaryAudio     bool   `json:"-"`
+	DisableEvents      bool   `json:"disable_events,omitempty"`
+	DeviceID           string `json:"device_id"`
+	Enabled            bool   `json:"enabled"`
+	RetentionDays      int    `json:"retention_days"`
+	MaxBytes           int64  `json:"max_bytes"`
+	Audio              bool   `json:"audio"`
+}
+
+// AllowsEventRecording only authorizes local storage. It grants no device controls.
+// Existing plans retain their original behavior until explicitly edited.
+func (p RecordingPlan) AllowsEventRecording(kind EventType) bool {
+	if !p.Enabled || p.DisableEvents || !kind.Known() {
+		return false
+	}
+	if !p.EventWindowEnabled {
+		return kind == EventMotion || kind == EventHuman
+	}
+	return !kind.IsReminderOnly() || p.RecordReminders
+}
+
+// DefaultEventWindow 为没有窗口设置的旧计划提供编辑默认值，保留明确的零预录。
+func (p RecordingPlan) DefaultEventWindow() RecordingPlan {
+	if p.EventPreSeconds == 0 && p.EventPostSeconds == 0 {
+		p.EventPreSeconds, p.EventPostSeconds = 150, 150
+	}
+	return p
+}
+
+func (p RecordingPlan) ValidTimes() bool {
+	p = p.DefaultEventWindow()
+	return p.EventPreSeconds >= 0 && p.EventPreSeconds <= 3600 &&
+		p.EventPostSeconds >= 1 && p.EventPostSeconds <= 3600 &&
+		p.SegmentMinutes >= 0 && p.SegmentMinutes <= 60
 }
 
 // Event 是统一事件模型。Data 只允许包含类型、时间与占位标识，禁止携带原始媒体。

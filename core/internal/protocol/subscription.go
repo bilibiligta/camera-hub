@@ -8,8 +8,17 @@ type subscriptionStatus struct {
 }
 type subscriptionAttempt struct {
 	phase   atomic.Uint32
+	epoch   atomic.Uint64
 	topics  atomic.Pointer[eventTopics]
 	queried atomic.Bool
+}
+
+// EventEpoch 在同一事件通道内部重建订阅时变化，供本地补充分析撤销旧证据。
+func (s *subscriptionStatus) EventEpoch() uint64 {
+	if a := s.current.Load(); a != nil {
+		return a.epoch.Load()
+	}
+	return 0
 }
 
 const (

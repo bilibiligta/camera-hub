@@ -1,6 +1,7 @@
 **
 !Dockerfile
 !run.sh
+!vision/worker.py
 !relay-local.yaml
 !go2rtc.sha256
 !web/index.html

@@ -19,16 +19,37 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
+      - name: Verify requirements and card distribution
+        run: |
+          node deploy/check-requirements.cjs
+          node deploy/sync-card.cjs
+      - name: Prepare synthetic media tests
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Go tests and race checks
         working-directory: core
-        run: go test -race ./... -timeout 180s
+        run: |
+          CAMERA_HUB_TEST_IDLE_MEDIA=1 go test -race ./... -timeout 240s
+          cd third_party/gb28181-go
+          go test -race ./... -timeout 180s
       - name: Go static analysis
         working-directory: core
         run: go vet ./...
       - name: Frontend regression tests
         run: node --test qa/*.test.cjs
-      - name: Offline cry health probe tests
-        run: python3 -B qa/ai_health_test.py
+      - name: Offline model health and Home Assistant tests
+        run: |
+          python3 -B qa/ai_health_test.py
+          python3 -B qa/ha_sensor_test.py
+          python3 -I -B -S qa/ha_native_media_test.py
+      - name: Home Assistant media over loopback HTTP
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ha-http"
+          "$RUNNER_TEMP/ha-http/bin/python" -m pip install --only-binary=:all: aiohttp==3.14.5
+          "$RUNNER_TEMP/ha-http/bin/python" -I -B -W error qa/ha_http_test.py
       - name: Prefetch modules for isolated HAOS build
         working-directory: core
         env:
@@ -39,10 +60,16 @@ jobs:
       - name: Docker Compose configuration checks
         run: |
           docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/compose.ai.yml config -q
+          docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/compose.native.yml config -q
+          docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/compose.ai.yml -f deploy/docker/compose.vision.yml config -q
           RENDER_GID=107 docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/compose.ai.yml -f deploy/docker/compose.intel.yml config -q
       - name: Build HAOS Docker runtime
         run: docker buildx build --platform linux/amd64 --target runtime --load -t camera-hub-ci:runtime -f deploy/docker/Dockerfile .
       - name: Build offline local cry service
         run: docker buildx build --platform linux/amd64 --load -t camera-hub-ci:ai -f deploy/docker/ai/Dockerfile deploy/docker/ai
+      - name: Test local vision worker without a network
+        run: |
+          docker buildx build --platform linux/amd64 --load -t camera-hub-ci:vision camera_hub/vision
+          docker run --rm --network none --entrypoint python3 -e PYTHONPATH=/ -v "$PWD/qa/vision_worker_test.py:/qa/test.py:ro" camera-hub-ci:vision -B /qa/test.py
       - name: Build Intel preview relay
         run: docker buildx build --platform linux/amd64 --build-arg INTEL_VIDEO=1 --target relay --load -t camera-hub-ci:intel -f deploy/docker/Dockerfile .

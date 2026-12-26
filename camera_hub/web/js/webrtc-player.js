@@ -1,11 +1,6 @@
 /* WebRTC 播放器：浏览器原生 RTCPeerConnection + camera-hub SDP 信令代理。
  *
- * 架构：浏览器无法直连 go2rtc 在服务器本机的地址（127.0.0.1:1984），
- * 因此 SDP offer/answer 经本平台 /api/v1/devices/{id}/webrtc 代理转发，
- * 媒体流（RTP/ICE）仍是浏览器 ↔ go2rtc 的 WebRTC 直连。
- *
- * 采用 non-trickle：本地 offer 等 ICE 收集完成后一次性发送，answer 一次性应用，
- * 避免实现 PATCH candidate 通道。go2rtc 的 WHEP 同步端点支持此模式。
+ * 后端按协议选择原生媒体服务或小米中继。ICE 候选收集完成后一次交换 SDP。
  *
  * 安全：播放器默认静音（muted + playsinline），不自动外放声音；
  * 只做视频接入，不驱动任何执行器；切换设备/离开页面时务必 dispose() 释放资源。
@@ -115,12 +110,13 @@
       var state = CH.store && CH.store.state;
       if (!state) return true;
       if (opts.gbChannel) return !state.gb28181 || state.gb28181.enabled;
+      if (opts.archiveIndex) return true;
       if (state.selectedDeviceId && state.selectedDeviceId !== deviceId) return false;
       if (opts.profile && state.streamProfile && opts.profile !== state.streamProfile) return false;
       return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
     }
 
-    // 小米会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
+    // 实时会话断流后逐步退避，持续播放 30 秒才恢复重试额度。
     function scheduleRetry() {
       if (playBlocked || !stillSelected()) return false;
       if (opts.autoRecover ? retries >= 5 : retries || everPlayed) return false;
@@ -429,17 +425,17 @@
         if (retries && !stillSelected()) { dispose(); return; }
         var sdp = peer.localDescription && peer.localDescription.sdp;
         if (!sdp) throw new Error('本地 SDP 为空');
-        setStatus('connecting', '正在与 go2rtc 协商…');
+        setStatus('connecting', '正在协商音视频…');
         if (!active()) return;
         signalController = typeof AbortController === 'function' ? new AbortController() : null;
-        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal);
+        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal, opts.archiveIndex, opts.archiveStart);
         signaling = true;
         var answerSDP = await pending;
         signaling = false;
         if (!active()) return;
         signalController = null;
         if (retries && !stillSelected()) { dispose(); return; }
-        if (!answerSDP) throw new Error('go2rtc 未返回 SDP answer');
+        if (!answerSDP) throw new Error('媒体服务未返回 SDP answer');
         await peer.setRemoteDescription({type: 'answer', sdp: answerSDP});
         if (!active()) return;
         negotiated = true;
@@ -449,6 +445,20 @@
       } catch (err) {
         if (!active()) return;
         closePeer();
+        if (signaling && err && ['device_auth','transcode_busy','media_format'].includes(err.mediaCode)) {
+          setStatus('error', {
+            device_auth:'摄像头认证失败，请检查设备账号和权限',
+            transcode_busy:'兼容转码已满，请尝试子码流或稍后重试',
+            media_format:'设备媒体格式无法播放，请检查编码设置'
+          }[err.mediaCode]);
+          return;
+        }
+        if (signaling && opts.archiveIndex) {
+          setStatus('error', opts.archiveStart && err?.status === 404 ? '所选时刻没有可用录像，请更换时间'
+            : opts.archiveStart && err?.status === 400 ? '设备不支持此回放起点，请更换时间或留空'
+            : '设备录像回放失败，请检查录像服务和编码');
+          return;
+        }
         if (signaling && temporarySignalError(err) && scheduleRetry()) {
           setStatus('connecting', '实时画面连接失败，正在重试一次…');
           return;

@@ -44,6 +44,12 @@ func TestRecordingMedia(t *testing.T) {
 	if w := doRequest(t, server, "HEAD", url+"?download=1", header, ""); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") || w.Body.Len() != 0 {
 		t.Error("下载响应头无效")
 	}
+	download := doRequest(t, server, "GET", url+"?download=1", header, "")
+	if download.Code != http.StatusOK || download.Body.String() != "0123456789" ||
+		!strings.HasPrefix(download.Header().Get("Content-Disposition"), "attachment") ||
+		download.Header().Get("Content-Type") != "video/mp4" || !strings.Contains(download.Header().Get("Cache-Control"), "no-store") {
+		t.Fatal("下载响应内容、附件类型或缓存设置错误")
+	}
 	if w := doRequest(t, server, "GET", "/api/v1/recordings", header, ""); w.Code != 200 || !strings.Contains(w.Body.String(), name) || strings.Contains(w.Body.String(), "other.mp4") {
 		t.Fatal("列表含非录像文件")
 	}

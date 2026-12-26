@@ -25,7 +25,18 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 	if bin == "" {
 		t.Skip("set CAMERA_HUB_GO2RTC_TEST_BIN for local GB28181 media integration")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	testGBMedia(t, bin)
+}
+
+func TestGBNativeCapture(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	testGBMedia(t, "")
+}
+
+func testGBMedia(t *testing.T, bin string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	ffmpeg := func(args ...string) []byte {
@@ -34,10 +45,7 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 		cmd.Dir, cmd.Env = dir, gbMediaTestEnv()
 		out, err := cmd.Output()
 		if err != nil {
-			if exit, ok := err.(*exec.ExitError); ok {
-				t.Logf("FFmpeg: %s", exit.Stderr)
-			}
-			t.Fatal(err)
+			t.Fatal("local FFmpeg failed to process synthetic source", err)
 		}
 		return out
 	}
@@ -60,9 +68,13 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 		t.Fatal("PCMA 测试音频应为 40 ms")
 	}
 
-	relay, rtspAddr := gbTestRelay(t, bin, dir)
 	cam := loopback(t, "udp4")
-	cam.svc.registrar = relay
+	var rtspAddr string
+	cam.svc.registrar = nil
+	if bin != "" {
+		relay, addr := gbTestRelay(t, bin, dir)
+		cam.svc.registrar, rtspAddr = relay, addr
+	}
 	cam.register()
 	cam.catalog()
 	playing := make(chan error, 1)
@@ -108,21 +120,44 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 
 	adapter := protocol.NewGB28181Adapter(model.DeviceConfig{ID: "native", GB28181Channel: testChannel}, nil, nil)
 	adapter.SetPlatform(cam.svc)
+	defer adapter.Close()
 	native, err := adapter.RecordingSource(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := adapter.RecordingSource(ctx, true); err == nil {
-		t.Fatal("带音轨录像不应使用缺少音轨的直读路径")
+	withAudio, err := adapter.RecordingSource(ctx, true)
+	if err != nil || withAudio == "" || withAudio != native {
+		t.Fatal("有声和无声录像应共享同一个原生输入")
 	}
-	raw := ffmpeg("-analyzeduration", "500000", "-probesize", "65536", "-i", native, "-map", "0:v:0", "-t", "0.5", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
+	samples := ffmpeg("-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "65536", "-i", withAudio,
+		"-map", "0:a:0", "-t", "0.5", "-ar", "8000", "-ac", "1", "-f", "s16le", "pipe:1")
+	if len(samples) < 3200 {
+		t.Fatal("直接构造的国标适配器未保留音轨")
+	}
+	raw := ffmpeg("-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "65536", "-i", native, "-map", "0:v:0", "-t", "0.5", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1")
 	if len(raw) < 3*160*120*3/2 {
 		t.Fatal("原生录像无连续视频帧")
 	}
-	// 通过 go2rtc 的 RTSP 端读取并解码图像和声音。
+	// 主程序使用内置国标媒体。旧中继单独保留兼容性对照。
+	var localMedia string
+	if bin == "" {
+		a, err := protocol.NewAdapter(model.DeviceConfig{ID: "gb-test", Protocol: model.ProtocolGB28181, Enabled: true, GB28181Channel: testChannel}, &http.Client{}, nil, model.TranscodeConfig{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gb := a.(*protocol.GB28181Adapter)
+		gb.SetPlatform(cam.svc)
+		defer gb.Close()
+		localMedia, err = gb.MediaInput(ctx, "main")
+		if err != nil {
+			t.Fatal("native GB input unavailable")
+		}
+	} else {
+		localMedia = "rtsp://" + rtspAddr + "/gb28181-" + testChannel
+	}
 	pcmFile := filepath.Join(dir, "synthetic.s16")
 	yuv := ffmpeg("-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "65536",
-		"-i", "rtsp://"+rtspAddr+"/gb28181-"+testChannel,
+		"-i", localMedia,
 		"-map", "0:v:0", "-t", "0.5", "-threads:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1",
 		"-map", "0:a:0", "-t", "0.5", "-ar", "8000", "-ac", "1", "-f", "s16le", pcmFile)
 	const frameSize = 160 * 120 * 3 / 2
@@ -147,7 +182,7 @@ func TestGB28181Go2RTCIntegration(t *testing.T) {
 	if peak < 2000 || hz < 480 || hz > 520 {
 		t.Fatalf("解码后音调异常，频率 %d Hz，峰值 %d", hz, peak)
 	}
-	t.Logf("go2rtc 转发后解码 %d 帧画面、%d 个 PCM 样本，音调 %d Hz", len(yuv)/frameSize, len(pcm)/2, hz)
+	t.Logf("解码 %d 帧画面、%d 个 PCM 样本，音调 %d Hz", len(yuv)/frameSize, len(pcm)/2, hz)
 }
 
 func gbMediaTestEnv() []string {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -24,23 +23,18 @@ func TestLANONVIFMedia(t *testing.T) {
 	if ip := net.ParseIP(host); !ip.IsPrivate() || ip.To4() == nil {
 		t.Fatal("须指定局域网 IPv4 地址")
 	}
-	bind, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("本地中继端口不可用")
-	}
-	addr := bind.Addr().String()
-	bind.Close()
-	client := localMediaTestServerRTSP(t, addr)
+	client := lanTestClient(t, host)
 	ctx, cancel := context.WithTimeout(t.Context(), 84*time.Second)
 	defer cancel()
 	talkProtocol := model.TalkProtocolRTSP
 	if os.Getenv("CAMERA_HUB_TEST_MULTITRANS") == "1" {
 		talkProtocol = model.TalkProtocolMultitrans
 	}
-	a := NewONVIFAdapter(model.DeviceConfig{ID: "lan-test", TalkProtocol: talkProtocol, ONVIFEndpoint: host, ONVIFLowPreview: os.Getenv("CAMERA_HUB_TEST_ONVIF_LOW_PREVIEW") == "1", ONVIFProfile: os.Getenv("CAMERA_HUB_TEST_ONVIF_PROFILE"), Username: os.Getenv("CAMERA_HUB_TEST_ONVIF_USER"), Password: os.Getenv("CAMERA_HUB_TEST_ONVIF_PASSWORD"), Capabilities: model.Capabilities{PTZ: true}}, &http.Client{Timeout: 10 * time.Second}, client)
+	limit := NewTranscodeLimiter(1)
+	a := newONVIFAdapter(model.DeviceConfig{TranscodeH264: true, ID: "lan-test", TalkProtocol: talkProtocol, ONVIFEndpoint: host, ONVIFLowPreview: os.Getenv("CAMERA_HUB_TEST_ONVIF_LOW_PREVIEW") == "1", ONVIFProfile: os.Getenv("CAMERA_HUB_TEST_ONVIF_PROFILE"), Username: os.Getenv("CAMERA_HUB_TEST_ONVIF_USER"), Password: os.Getenv("CAMERA_HUB_TEST_ONVIF_PASSWORD"), Capabilities: model.Capabilities{PTZ: true}}, nativeOptions{client: client, transcode: model.TranscodeConfig{Enabled: true}, limiter: limit})
 	defer a.Close()
 	if _, err := a.StreamURL(ctx); err != nil {
-		t.Fatal("无法注册 ONVIF 媒体")
+		t.Fatal("无法生成 ONVIF 本地预览入口")
 	}
 	services, err := a.resolveServices(ctx)
 	if err != nil {
@@ -73,7 +67,7 @@ func TestLANONVIFMedia(t *testing.T) {
 		}
 		if a.device.ONVIFLowPreview {
 			t.Logf("separate profiles=%t", mainArea > viewArea && viewArea > 0)
-			if mainArea <= viewArea || viewArea == 0 || a.PreviewStreamName() == a.device.ID {
+			if mainArea <= viewArea || viewArea == 0 || s.preview == s.main {
 				t.Fatal("本机未分离两路清晰度")
 			}
 		}
@@ -104,11 +98,11 @@ func TestLANONVIFMedia(t *testing.T) {
 			t.Fatal("事件拉取失败")
 		}
 	})
-	decode := func(t *testing.T, id string) {
+	decode := func(t *testing.T, input string) {
 		play, done := context.WithTimeout(ctx, 30*time.Second)
 		defer done()
 		// 音频常早于视频关键帧，按帧数及外层超时结束，不能按最早的音频时间戳提前截断。
-		cmd := exec.CommandContext(play, "ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-analyzeduration", "750000", "-probesize", "512000", "-threads", "2", "-i", "rtsp://"+addr+"/"+id+"?video&audio", "-frames:v", "10", "-frames:a", "200", "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=64:36", "-f", "framecrc", "pipe:1")
+		cmd := exec.CommandContext(play, "ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-analyzeduration", "750000", "-probesize", "512000", "-threads", "2", "-i", input, "-frames:v", "10", "-frames:a", "200", "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=64:36", "-f", "framecrc", "pipe:1")
 		cmd.Env = xiaomiEncoderEnv()
 		buf, err := cmd.Output()
 		var video, audio int
@@ -125,13 +119,29 @@ func TestLANONVIFMedia(t *testing.T) {
 			t.Fatal("未能解码所需的音视频帧")
 		}
 	}
-	t.Run("Original", func(t *testing.T) { decode(t, "lan-test") })
-	t.Run("Compatible", func(t *testing.T) {
-		preview, err := NewTranscodeLimiter(1).preview(ctx, client, "lan-test", a.PreviewStreamName() != a.device.ID)
-		if err != nil || preview == "lan-test" {
-			t.Fatal("兼容预览注册失败")
+	t.Run("Original", func(t *testing.T) {
+		main, err := a.MediaInput(ctx, "main")
+		if err != nil {
+			t.Fatal("native main input failed")
 		}
-		decode(t, preview)
+		decode(t, main)
+	})
+	t.Run("Compatible", func(t *testing.T) {
+		preview, err := a.open(ctx, "main", true)
+		if err != nil {
+			t.Fatal("native preview input failed")
+		}
+		if a.device.ONVIFLowPreview {
+			main, err := a.MediaInput(ctx, "main")
+			if err != nil || main == preview.LocalURL() {
+				t.Fatal("independent low preview unavailable")
+			}
+		}
+		decode(t, preview.LocalURL())
+		answer, err := a.AnswerPreview(ctx, "main", nativeVideoOffer(t))
+		if err != nil || !strings.Contains(string(answer), "H264/90000") || limit.Used() != 1 {
+			t.Fatal("native H.264 preview conversion unavailable")
+		}
 	})
 	if os.Getenv("CAMERA_HUB_TEST_LIVE_CONTROLS") != "1" {
 		return
@@ -164,21 +174,19 @@ func TestLANSecondaryRTSP(t *testing.T) {
 	if ip := net.ParseIP(host); !ip.IsPrivate() || ip.To4() == nil {
 		t.Fatal("须指定局域网 IPv4 地址")
 	}
-	bind, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal("本地中继端口不可用")
-	}
-	addr := bind.Addr().String()
-	bind.Close()
-	client := localMediaTestServerRTSP(t, addr)
+	client := lanTestClient(t, host)
 	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Second)
 	defer cancel()
-	a := NewRTSPAdapter(model.DeviceConfig{ID: "lan-rtsp", RTSPURL: "rtsp://" + host + ":554/" + strings.TrimPrefix(os.Getenv("CAMERA_HUB_TEST_GB_RTSP_PATH"), "/"), Username: os.Getenv("CAMERA_HUB_TEST_GB_USER"), Password: os.Getenv("CAMERA_HUB_TEST_GB_PASSWORD")}, client)
+	a := newRTSPAdapter(model.DeviceConfig{ID: "lan-rtsp", RTSPURL: "rtsp://" + host + ":554/" + strings.TrimPrefix(os.Getenv("CAMERA_HUB_TEST_GB_RTSP_PATH"), "/"), Username: os.Getenv("CAMERA_HUB_TEST_GB_USER"), Password: os.Getenv("CAMERA_HUB_TEST_GB_PASSWORD")}, nativeOptions{client: client})
 	defer a.Close()
 	if _, err := a.StreamURL(ctx); err != nil {
-		t.Fatal("本地中继注册失败")
+		t.Fatal("无法生成 RTSP 本地预览入口")
 	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-analyzeduration", "750000", "-probesize", "512000", "-threads", "2", "-i", "rtsp://"+addr+"/lan-rtsp?video", "-frames:v", "3", "-an", "-vf", "scale=64:36", "-f", "framecrc", "pipe:1")
+	input, err := a.MediaInput(ctx, "main")
+	if err != nil {
+		t.Fatal("native secondary input failed")
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-analyzeduration", "750000", "-probesize", "512000", "-threads", "2", "-i", input, "-frames:v", "3", "-an", "-vf", "scale=64:36", "-f", "framecrc", "pipe:1")
 	cmd.Env = xiaomiEncoderEnv()
 	b, err := cmd.Output()
 	if err != nil || bytes.Count(b, []byte("\n0,")) < 3 {

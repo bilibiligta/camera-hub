@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"sort"
@@ -27,7 +28,7 @@ import (
 //   - 音频按 160 字节 / 20 毫秒一帧匀速发送，不突发灌包；单任务总时长上限 300 秒，超时强制停止并置 failed。
 //   - 审计只走 recordDiagnostic 与任务 Error 字段，且 Error 一律经 sanitizeBroadcastTaskError；不写流地址、凭据、令牌。
 const (
-	// broadcastExecTickInterval 是扫描间隔：固定 1 秒，不做时钟对齐；到点任务最多晚一个 tick 被处理，落在两次扫描之间也不会漏。
+	// 广播按整秒扫描，即时提交和上一任务结束时也唤醒执行器。
 	broadcastExecTickInterval = time.Second
 	// broadcastExecMissWindow 是允许的扫描/调度抖动窗口。超过它仍未开始的到点任务视为已错过（例如进程停机期间到点），
 	// 明确置 failed 并写明原因，不静默跳过、不补播。
@@ -109,6 +110,10 @@ func (o broadcastExecOptions) ffmpegBinary() string {
 // 本方法不阻塞、不返回错误：内部自起 goroutine，生命周期由调用方持有的 ctx 决定（取消即停止扫描、
 // 并中止在途任务）。单轮扫描或单个任务写库失败只记诊断，不会 panic，也不会退出循环。
 func (s *Server) StartBroadcastExecutor(ctx context.Context) {
+	s.startBroadcastExecutor(ctx, broadcastExecOptions{})
+}
+
+func (s *Server) startBroadcastExecutor(ctx context.Context, opt broadcastExecOptions) {
 	if s == nil || s.hub == nil || s.hub.Talk() == nil || s.broadcastTasks == nil {
 		return
 	}
@@ -122,81 +127,98 @@ func (s *Server) StartBroadcastExecutor(ctx context.Context) {
 			s.finishBroadcastTask(task.ID, "failed", 0, len(task.DeviceIDs), broadcastExecErrAborted)
 		}
 	}
-	go func() {
-		ticker := time.NewTicker(broadcastExecTickInterval)
-		defer ticker.Stop()
-		s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, time.Now())
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-s.broadcastTasks.wake:
-				s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, time.Now())
-			case <-ticker.C:
+	go s.broadcastLoop(ctx, opt)
+}
+
+// 播送串行，扫描独立进行。已在窗口内到点的任务保持 scheduled，直到实际建链前才认领。
+// 等待集合只保留本轮仍未执行的任务，取消或删除后不会复活，重启后也不会补播过期任务。
+func (s *Server) broadcastLoop(ctx context.Context, opt broadcastExecOptions) {
+	timer := time.NewTimer(broadcastExecTickInterval)
+	defer timer.Stop()
+	var active chan struct{}
+	var waiting map[string]bool
+	for ctx.Err() == nil {
+		now := time.Now()
+		due, err := s.dueBroadcastTasks(opt, now, waiting)
+		if err == nil {
+			waiting = make(map[string]bool, len(due))
+			for _, task := range due {
 				if ctx.Err() != nil {
 					return
 				}
-				s.runDueBroadcastTasks(ctx, broadcastExecOptions{}, time.Now())
+				if active == nil {
+					if claimed, ok := s.claimBroadcastTask(task.ID); ok {
+						active = make(chan struct{})
+						go func(done chan struct{}) {
+							defer close(done)
+							s.runClaimedBroadcast(ctx, opt, &claimed)
+						}(active)
+						continue
+					}
+				}
+				waiting[task.ID] = true
 			}
 		}
-	}()
+		timer.Reset(time.Until(now.Truncate(broadcastExecTickInterval).Add(broadcastExecTickInterval)))
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.broadcastTasks.wake:
+		case <-active:
+			active = nil
+		case <-timer.C:
+		}
+	}
 }
 
-// runDueBroadcastTasks 扫描一轮到点任务：先整批认领为 running，再顺序执行。
-// 整批认领是关键：同一时刻到点的第二个任务排队等待时不会被误判成「已错过时间窗」。
-func (s *Server) runDueBroadcastTasks(ctx context.Context, opt broadcastExecOptions, now time.Time) {
-	if ctx.Err() != nil {
-		return
-	}
+func (s *Server) dueBroadcastTasks(opt broadcastExecOptions, now time.Time, waiting map[string]bool) ([]broadcastTask, error) {
 	tasks, err := s.broadcastTasks.list(0)
 	if err != nil {
 		recordDiagnostic("broadcast", "error", "扫描定时广播任务失败：读取任务记录出错")
-		return
+		return nil, err
 	}
-	// 同一控制锁下按预约时间先后串行播送，同秒任务按提交顺序。
 	slices.Reverse(tasks)
 	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].ScheduledAt < tasks[j].ScheduledAt })
-	due := make([]broadcastTask, 0, len(tasks))
+	due := tasks[:0]
 	for _, task := range tasks {
 		if task.Status != "scheduled" {
 			continue
 		}
-		scheduledAt, err := time.Parse(time.RFC3339, strings.TrimSpace(task.ScheduledAt))
-		if err != nil || scheduledAt.IsZero() || scheduledAt.After(now) {
-			continue
-		}
-		if now.Sub(scheduledAt) > broadcastExecMissWindow {
-			if opt.BeforeClaim != nil {
-				opt.BeforeClaim(task.ID)
-			}
-			s.failMissedBroadcastTask(task.ID, now)
+		at, err := time.Parse(time.RFC3339, strings.TrimSpace(task.ScheduledAt))
+		if err != nil || at.IsZero() || at.After(now) {
 			continue
 		}
 		if opt.BeforeClaim != nil {
 			opt.BeforeClaim(task.ID)
 		}
-		// 认领前复核：从扫描到真正置 running 之间有时间窗，任务可能已被用户取消、被删除或被别处推进。
-		// 只有此刻仍是 scheduled 的任务才允许认领；即使复核后瞬间被取消，update 的状态机也会拒绝 scheduled 以外的转移。
-		current, ok := s.findBroadcastTask(task.ID)
-		if !ok || current.Status != "scheduled" {
-			recordDiagnostic("broadcast", "info", "定时广播任务认领前复核未通过，已跳过："+task.ID)
+		if !waiting[task.ID] && now.Sub(at) > broadcastExecMissWindow {
+			s.failMissedBroadcastTask(task.ID, now)
 			continue
 		}
-		claimed, err := s.broadcastTasks.update(task.ID, broadcastTask{Status: "running"})
-		if err != nil {
-			// 任务可能刚被人工取消/删除，或被另一处抢先认领；留给下一轮按最新状态处理。
-			recordDiagnostic("broadcast", "info", "定时广播任务认领未生效："+task.ID)
-			continue
-		}
-		due = append(due, claimed)
+		due = append(due, task)
 	}
-	for i := range due {
+	return due, nil
+}
+
+func (s *Server) claimBroadcastTask(id string) (broadcastTask, bool) {
+	// update 在同一把锁内复核状态并持久化，不能重新认领已取消、删除或运行中的任务。
+	claimed, err := s.broadcastTasks.update(id, broadcastTask{Status: "running"})
+	return claimed, err == nil
+}
+
+// 单轮同步入口，复用后台循环的筛选、认领和执行逻辑。
+func (s *Server) runDueBroadcastTasks(ctx context.Context, opt broadcastExecOptions, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	due, _ := s.dueBroadcastTasks(opt, now, nil)
+	for _, task := range due {
 		if ctx.Err() != nil {
-			// 已认领但还没轮到：明确置 failed，不能把任务悬在 running。
-			s.finishBroadcastTask(due[i].ID, "failed", 0, len(broadcastExecDeviceIDs(due[i].DeviceIDs)), broadcastExecErrAborted)
-			continue
+			return
 		}
-		s.runClaimedBroadcast(ctx, opt, &due[i])
+		if claimed, ok := s.claimBroadcastTask(task.ID); ok {
+			s.runClaimedBroadcast(ctx, opt, &claimed)
+		}
 	}
 }
 
@@ -273,11 +295,7 @@ func (s *Server) executeBroadcastTask(ctx context.Context, opt broadcastExecOpti
 		return
 	}
 
-	type outcome struct {
-		deviceID string
-		err      error
-	}
-	results := make(chan outcome, len(ids))
+	results := make(chan error, len(ids))
 	sem := make(chan struct{}, broadcastExecMaxConcurrentDevices)
 	owner := "broadcast-task:" + task.ID
 	interval := opt.frameInterval()
@@ -288,25 +306,31 @@ func (s *Server) executeBroadcastTask(ctx context.Context, opt broadcastExecOpti
 		case sem <- struct{}{}:
 		case <-runCtx.Done():
 			// 预算已耗尽：则剩下的设备直接记下原因，不再打开新链路。
-			results <- outcome{deviceID: id, err: runCtx.Err()}
+			results <- runCtx.Err()
 			continue
 		}
 		launch.Add(1)
 		go func(id string) {
 			defer launch.Done()
 			defer func() { <-sem }()
+			// 关闭通道后只汇报一次，避免清理异常导致多次发送、阻塞整个队列。
+			var result error
 			defer func() {
-				if r := recover(); r != nil {
-					results <- outcome{deviceID: id, err: errors.New("播送异常中止")}
+				if recover() != nil {
+					result = errors.New("播送异常中止")
 				}
+				results <- result
 			}()
+			if result = runCtx.Err(); result != nil {
+				return
+			}
 			talk, err := s.hub.Talk().StartScheduled(runCtx, id, owner)
 			if err != nil {
-				results <- outcome{deviceID: id, err: err}
+				result = err
 				return
 			}
 			defer s.hub.Talk().StopScheduled(talk)
-			results <- outcome{deviceID: id, err: s.sendBroadcastALaw(runCtx, talk, alaw, interval)}
+			result = s.sendBroadcastALaw(runCtx, talk, alaw, interval)
 		}(id)
 	}
 	launch.Wait()
@@ -316,17 +340,16 @@ func (s *Server) executeBroadcastTask(ctx context.Context, opt broadcastExecOpti
 	timeoutHit := false
 	reasonOrder := make([]string, 0, 2)
 	reasonCounts := make(map[string]int, 2)
-	for range ids {
-		o := <-results
-		if o.err == nil {
+	for err := range results {
+		if err == nil {
 			okCount++
 			continue
 		}
 		failedCount++
-		if errors.Is(o.err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			timeoutHit = true
 		}
-		reason := broadcastExecDeviceReason(o.err)
+		reason := broadcastExecDeviceReason(err)
 		if _, seen := reasonCounts[reason]; !seen {
 			reasonOrder = append(reasonOrder, reason)
 		}
@@ -366,13 +389,17 @@ func (s *Server) finishBroadcastTask(id, status string, ok, failed int, reason s
 }
 
 // sendBroadcastALaw 以固定节奏播送 A-law 原始流：每 20 毫秒一帧、每帧 160 字节。
-// 从每帧写入开始计时，避免额外叠加设备写入耗时，也不追补积压帧。
+// 用绝对时间抵消计时器的微小抖动。写入变慢时最多缩短下一帧间隔的 1/4，避免突发补发。
 func (s *Server) sendBroadcastALaw(ctx context.Context, talk *control.ScheduledTalk, alaw []byte, interval time.Duration) error {
+	if len(alaw) > broadcastExecMaxALawBytes {
+		return errBroadcastAudioTooLong
+	}
 	block := padBroadcastALaw(alaw)
 	if len(block) == 0 {
 		return nil
 	}
-	timer := time.NewTimer(interval)
+	next := time.Now()
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for offset := 0; offset < len(block); offset += broadcastExecFrameBytes {
 		select {
@@ -380,18 +407,27 @@ func (s *Server) sendBroadcastALaw(ctx context.Context, talk *control.ScheduledT
 			return ctx.Err()
 		case <-timer.C:
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		started := time.Now()
 		if err := s.hub.Talk().WriteScheduled(ctx, talk, block[offset:offset+broadcastExecFrameBytes]); err != nil {
 			return err
 		}
-		// 每帧之后重新计时：上一帧写慢了只降速，不会把欠下的帧一次补发出去。
-		timer.Reset(interval - time.Since(started))
+		next = next.Add(interval)
+		if offset+broadcastExecFrameBytes == len(block) || started.After(next) {
+			// 最后一帧始终留足一个完整播放间隔，慢写后也重新对齐。
+			next = started.Add(interval)
+		} else if earliest := started.Add(interval * 3 / 4); next.Before(earliest) {
+			next = earliest
+		}
+		timer.Reset(time.Until(next))
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		return ctx.Err()
 	}
 }
 
@@ -439,6 +475,9 @@ func (s *Server) prepareBroadcastALaw(ctx context.Context, task broadcastTask, o
 	}
 	wav, err := synthesize(ctx, voice, text)
 	if err != nil {
+		if errors.Is(err, errInvalidSpeech) {
+			return nil, errInvalidSpeech
+		}
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil, errors.New("缺少转码工具 espeak-ng")
 		}
@@ -495,8 +534,16 @@ func transcodeBroadcastALaw(ctx context.Context, input io.Reader, ffmpeg string)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, broadcastExecTranscodeTimeout)
 	defer cancel()
+	// 与原生媒体转换共用 FFmpeg 的 fd 输入方式。M4A 索引可位于文件末尾，
+	// 普通文件需要可回读的标准输入。内存中的合成语音仍走单向管道。
+	protocol, source := "pipe", "pipe:0"
+	if _, ok := input.(*os.File); ok {
+		protocol, source = "fd", "fd:"
+	}
 	cmd := exec.CommandContext(runCtx, path,
-		"-hide_banner", "-loglevel", "error", "-nostdin", "-i", "pipe:0",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+		"-protocol_whitelist", protocol, "-threads", "1", "-filter_threads", "1", "-i", source,
+		"-map", "0:a:0", "-vn", "-sn", "-dn",
 		"-f", "alaw", "-ar", "8000", "-ac", "1", "pipe:1")
 	cmd.Stdin = input
 	out := &broadcastLimitedBuffer{max: broadcastExecMaxALawBytes}
@@ -520,11 +567,8 @@ func transcodeBroadcastALaw(ctx context.Context, input io.Reader, ffmpeg string)
 	return out.buf.Bytes(), nil
 }
 
-// padBroadcastALaw 把音频截到体积上限内，并用 A-law 静音补齐到整帧（160 字节）。
+// padBroadcastALaw 用 A-law 静音补齐到整帧（160 字节），超限由调用方拒绝。
 func padBroadcastALaw(raw []byte) []byte {
-	if len(raw) > broadcastExecMaxALawBytes {
-		raw = raw[:broadcastExecMaxALawBytes]
-	}
 	rem := len(raw) % broadcastExecFrameBytes
 	if rem == 0 {
 		return raw

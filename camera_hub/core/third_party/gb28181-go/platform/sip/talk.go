@@ -7,6 +7,7 @@
 package sip
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -72,6 +73,14 @@ type talkSession struct {
 // (s=Play, m=audio <port> RTP/AVP 8, a=sendrecv) → 200 OK → ACK. Idempotent:
 // an existing session returns nil.
 func (s *Server) StartTalk(cameraID, deviceID, channelID string) error {
+	return s.StartTalkContext(context.Background(), cameraID, deviceID, channelID)
+}
+
+// StartTalkContext permits cancellation while awaiting the audio INVITE.
+func (s *Server) StartTalkContext(ctx context.Context, cameraID, deviceID, channelID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.talkMu.Lock()
 	if t := s.talks[channelID]; t != nil {
 		s.talkMu.Unlock()
@@ -172,12 +181,16 @@ func (s *Server) StartTalk(cameraID, deviceID, channelID string) error {
 		return fmt.Errorf("gb28181: build talk INVITE: %w", err)
 	}
 	s.decorateOutgoing(deviceID, req)
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		return err
+	}
 	tx, err := srv.Request(req)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("gb28181: send talk INVITE to %s: %w", channelID, err)
 	}
-	resp, err := s.awaitInviteAnswer(srv, tx, req)
+	resp, err := s.awaitInviteAnswerContext(ctx, nil, srv, tx, req)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("gb28181: talk INVITE to %s: %w", channelID, err)
@@ -208,6 +221,11 @@ func (s *Server) StartTalk(cameraID, deviceID, channelID string) error {
 		return fmt.Errorf("gb28181: send talk ACK: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		_ = s.sendByeForTalk(req, resp)
+		return err
+	}
 	callID := ""
 	if cid, ok := resp.CallID(); ok {
 		callID = cid.String()
@@ -454,6 +472,10 @@ func (s *Server) stopTalkOnBye(req sip.Request) bool {
 
 // sendByeForTalk transmits an in-dialog BYE for a talk session.
 func (s *Server) sendByeForTalk(inviteReq sip.Request, inviteResp sip.Response) error {
+	return s.sendVoiceBye(inviteReq, inviteResp, false)
+}
+
+func (s *Server) sendVoiceBye(inviteReq sip.Request, inviteResp sip.Response, inbound bool) error {
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
@@ -470,7 +492,18 @@ func (s *Server) sendByeForTalk(inviteReq sip.Request, inviteResp sip.Response) 
 	if cseq, ok := inviteResp.CSeq(); ok {
 		seq = uint(cseq.SeqNo) + 1
 	}
-	serverHost := s.localIPFor(inviteReq.Recipient().String())
+	from, to := sip.NewAddressFromFromHeader(fromHdr), sip.NewAddressFromToHeader(toHdr)
+	recipient, peer := inviteReq.Recipient(), inviteReq.Destination()
+	if inbound {
+		// The device initiated the broadcast INVITE. Reverse both dialog
+		// identities (including tags) and target its Contact, not ourselves.
+		from, to = to, from
+		recipient, peer = to.Uri, inviteReq.Source()
+		if contact, ok := inviteReq.Contact(); ok && contact.Address != nil && !contact.Address.IsWildcard() {
+			recipient = contact.Address
+		}
+	}
+	serverHost := s.localIPFor(peer)
 	_, sipPort, err := parseSIPListen(s.cfg.SIPListen)
 	if err != nil {
 		sipPort = 5060
@@ -479,12 +512,13 @@ func (s *Server) sendByeForTalk(inviteReq sip.Request, inviteResp sip.Response) 
 
 	rb := sip.NewRequestBuilder()
 	rb.SetMethod(sip.BYE)
-	rb.SetFrom(&sip.Address{DisplayName: fromHdr.DisplayName, Uri: fromHdr.Address})
-	rb.SetTo(&sip.Address{DisplayName: toHdr.DisplayName, Uri: toHdr.Address})
+	rb.SetFrom(from)
+	rb.SetTo(to)
 	if hasCallID {
 		rb.SetCallID(callID)
 	}
-	rb.SetRecipient(inviteReq.Recipient())
+	rb.SetRecipient(recipient)
+	rb.SetTransport(inviteReq.Transport())
 	rb.SetHost(serverHost)
 	rb.AddVia(&sip.ViaHop{
 		Host:   serverHost,
@@ -495,6 +529,11 @@ func (s *Server) sendByeForTalk(inviteReq sip.Request, inviteResp sip.Response) 
 	byeReq, err := rb.Build()
 	if err != nil {
 		return fmt.Errorf("gb28181: build talk BYE: %w", err)
+	}
+	if inbound {
+		// Reuse the signaling peer even when Contact has a private NAT address.
+		byeReq.SetDestination(peer)
+		byeReq.SetTransport(inviteReq.Transport())
 	}
 	if _, err := srv.Request(byeReq); err != nil {
 		return fmt.Errorf("gb28181: send talk BYE: %w", err)

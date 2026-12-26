@@ -48,12 +48,7 @@ func NewEventRouter(sink ReminderSink) *EventRouter {
 }
 
 func knownEvent(t model.EventType) bool {
-	switch t {
-	case model.EventMotion, model.EventHuman, model.EventSound, model.EventAreaIntrusion,
-		model.EventLineCross, model.EventLoiter, model.EventBabyCry, model.EventGB28181Alarm:
-		return true
-	}
-	return false
+	return t.Known()
 }
 
 // Route 把事件路由为提醒。
@@ -123,6 +118,12 @@ func reminderText(eventType model.EventType) string {
 		return "检测到越线，请人工查看确认。"
 	case model.EventLoiter:
 		return "检测到逗留，请人工查看确认。"
+	case model.EventVideoTamper:
+		return "设备报告镜头或画面可能被遮挡，请人工查看确认。"
+	case model.EventFaceRecognized:
+		return "检测到与本地登记样本相似的人脸，请人工查看确认。"
+	case model.EventBabyFaceCovered:
+		return "检测到疑似婴儿面部遮挡，请人工查看确认。本提醒仅作辅助，非安全保证，不可无人值守依赖。"
 	case model.EventBabyCry:
 		return BabyCryReminderText()
 	case model.EventGB28181Alarm:

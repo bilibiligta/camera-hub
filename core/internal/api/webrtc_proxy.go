@@ -11,21 +11,39 @@ import (
 	"strings"
 	"time"
 
+	"camera-hub/internal/diagnostics"
+	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 )
 
-// WebRTC 信令代理：浏览器无法直接访问 go2rtc 在服务器本机的地址（通常是 127.0.0.1:1984），
-// 因此由 camera-hub 后端用受白名单约束的 HTTP 客户端，把浏览器的 SDP offer 转发给本地 go2rtc，
-// 再把 SDP answer 原样回给浏览器。媒体流（RTP/ICE）仍是浏览器与 go2rtc 之间的 WebRTC 直连，
-// 本代理只传递 SDP 文本，不承载、不落盘任何音视频数据。
-//
-// 安全边界：
-//   - 仅使用注入的白名单 HTTP 客户端（hub.go2rtc.HTTP），不新建不受限出站通道；
-//   - 流名由后端从设备 ID 和转码状态决定，不接受客户端传入的任意 src，避免越权播放其他流；
-//   - 请求体限制大小，answer 限制大小，防止内存放大；
-//   - 接口套 authRequired，只做视频接入，不驱动任何执行器。
+// A device login failure must never sign a user out of Camera Hub.
+func writeMediaFailure(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, model.ErrInvalidCredentials), errors.Is(err, model.ErrUnauthorized):
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "device_auth", "error": "摄像头认证失败，请检查设备账号和权限"})
+	case errors.Is(err, media.ErrBudget):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "transcode_busy", "error": "兼容转码已满，请尝试子码流"})
+	case errors.Is(err, media.ErrFormat):
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "media_format", "error": "设备媒体格式无法播放，请检查编码设置"})
+	default:
+		writeError(w, http.StatusBadGateway, errors.New(fallback))
+	}
+}
 
+func writeArchiveError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		handleError(w, model.ErrNotFound)
+	case errors.Is(err, model.ErrUnsupported):
+		handleError(w, model.ErrUnsupported)
+	default:
+		writeMediaFailure(w, err, "设备录像访问失败，请检查 ONVIF 回放服务和编码")
+	}
+}
+
+// 原生适配器在平台内处理收取型 WebRTC 信令和媒体。小米保留本地中继代理。
+// 仅接受平台可见的设备与主子流，禁止客户端指定任意媒体地址。
 // handleWebRTCSignal 处理 POST /api/v1/devices/{id}/webrtc。
 // 请求体为浏览器生成的 SDP offer（原始文本或 application/sdp），
 // 成功返回 200 + SDP answer（Content-Type: application/sdp）。
@@ -62,9 +80,23 @@ func (s *Server) handleWebRTCSignal(w http.ResponseWriter, r *http.Request, id s
 		}
 		if err != nil || ctx.Err() != nil || len(answer) > maxSDP || len(bytes.TrimSpace(answer)) == 0 || s.hub.lookup(id) != adapter {
 			recordDiagnostic("webrtc", "error", "独立媒体后端协商失败")
-			writeError(w, http.StatusBadGateway, errors.New("独立媒体后端协商失败"))
+			writeMediaFailure(w, err, "独立媒体后端协商失败")
 			return
 		}
+		s.hub.mu.Lock()
+		if d := s.hub.devices[id]; d != nil && s.hub.adapters[id] == adapter {
+			d.StreamReady = true
+			d.StreamError = ""
+		}
+		s.hub.mu.Unlock()
+		if profile == "main" {
+			s.hub.editMu.RLock()
+			if s.hub.lookup(id) == adapter {
+				s.hub.keepWarm(id, true)
+			}
+			s.hub.editMu.RUnlock()
+		}
+		diagnostics.RecordAction(diagnostics.ActionPreview)
 		writePreviewAnswer(w, answer)
 		return
 	}
@@ -132,6 +164,7 @@ func (s *Server) signalStream(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, http.StatusBadGateway, fmt.Errorf("go2rtc 未返回 SDP answer"))
 		return
 	}
+	diagnostics.RecordAction(diagnostics.ActionPreview)
 	writePreviewAnswer(w, answer)
 }
 
@@ -192,13 +225,16 @@ func subStreamName(id string) string { return ".camera-hub-sub-" + id }
 func (h *Hub) deviceView(a protocol.Adapter, cfg model.DeviceConfig) model.Device {
 	d := *a.Device()
 	if protocol.RTSPWithCredentials(cfg.SubStreamURL, "", "") != "" {
-		d.SubStreamURL = h.go2rtc.StreamURL(subStreamName(cfg.ID))
+		if native, ok := a.(protocol.NativeProvider); ok {
+			d.SubStreamURL, _ = native.PreviewURL("sub")
+		} else if h.go2rtc != nil {
+			d.SubStreamURL = h.go2rtc.StreamURL(subStreamName(cfg.ID))
+		}
 	}
 	return d
 }
 
-// 只接受主、子两种预览选择。源地址只在服务器和本地中继之间传递。
-// 每次建立新连接都重新登记内存流，媒体服务重启后无需修改设备配置。
+// 主、子预览的外部入口只包含平台标识。实际设备源由适配器独立解析。
 func (h *Hub) previewStream(ctx context.Context, id, profile string) (string, string, error) {
 	h.editMu.RLock()
 	defer h.editMu.RUnlock()
@@ -211,6 +247,13 @@ func (h *Hub) previewStream(ctx context.Context, id, profile string) (string, st
 	}
 	if !cfg.Enabled {
 		return "", "", model.ErrDisabled
+	}
+	if native, ok := a.(protocol.NativeProvider); ok {
+		if profile == "" {
+			profile = "main"
+		}
+		u, err := native.PreviewURL(profile)
+		return id, u, err
 	}
 	if profile == "sub" {
 		user, pass := cfg.Username, cfg.Password

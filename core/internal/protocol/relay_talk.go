@@ -22,13 +22,11 @@ import (
 // RelayTalk 将经过控制器授权的 8 kHz 单声道 G.711 A-law 帧交给同机 go2rtc。
 // 临时 HTTP 源仅在按住对讲期间存在，只允许一个本地读取者，不保存音频。
 type RelayTalk struct {
-	client           *Go2RTCClient
-	xiaomi           bool
-	separateSource   func(context.Context) (string, error)
-	multitransSource func(context.Context) (string, error)
-	streamID         string
-	mu               sync.Mutex
-	active           *relaySession
+	client   *Go2RTCClient
+	xiaomi   bool
+	streamID string
+	mu       sync.Mutex
+	active   *relaySession
 }
 
 type relaySession struct {
@@ -101,26 +99,9 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 	defer finish()
 	stop := context.AfterFunc(sessionCtx, finish)
 	defer stop()
-	target := t.streamID
-	switch {
-	case t.multitransSource != nil:
-		target, err = t.registerMultitrans(startCtx, sessionCtx)
-		session.codec = "pcma/8000"
-	case t.separateSource != nil && ctx.Value(model.TalkModeKey{}) == model.TalkSeparate:
-		var source string
-		source, err = t.separateSource(startCtx)
-		if err == nil {
-			target, err = t.registerVoiceSource(startCtx, sessionCtx, source)
-		}
-		if err == nil {
-			probe, done := context.WithTimeout(startCtx, 3*time.Second)
-			session.codec, _ = NewRelayTalk(t.client, target).backchannelCodec(probe)
-			done()
-			err = startCtx.Err()
-		}
-	case t.xiaomi:
+	if t.xiaomi {
 		session.codec, err = t.backchannelCodec(startCtx)
-	default:
+	} else {
 		// 按中继报告选择编码。老中继没有媒体描述时交由其协商 PCMU。
 		probeCtx, endProbe := context.WithTimeout(startCtx, 3*time.Second)
 		session.codec, _ = t.backchannelCodec(probeCtx)
@@ -141,7 +122,7 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 	}()
 
 	source := "http://" + listener.Addr().String() + session.path
-	if err := t.play(startCtx, target, source); err != nil {
+	if err := t.play(startCtx, source); err != nil {
 		diagnostics.Record("talk", "error", "go2rtc 建立对讲中继失败: "+err.Error())
 		cancel()
 		return err
@@ -162,8 +143,8 @@ func (t *RelayTalk) Talk(ctx context.Context, on bool) error {
 	}
 }
 
-func (t *RelayTalk) play(ctx context.Context, target, source string) error {
-	query := url.Values{"dst": {target}, "src": {source}}
+func (t *RelayTalk) play(ctx context.Context, source string) error {
+	query := url.Values{"dst": {t.streamID}, "src": {source}}
 	endpoint := strings.TrimRight(t.client.BaseURL, "/") + "/api/streams?" + query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {

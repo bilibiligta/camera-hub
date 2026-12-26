@@ -144,6 +144,15 @@ function browser(opts = {}) {
   };
 }
 
+test('设备录像起点经播放器送到同源接口，定位失败不改播默认时间', async () => {
+  const calls=[];
+  const b=browser({fetch:async url=>{calls.push(url);return {status:404,ok:false,text:async()=>''};}});
+  const a=await b.attach({archiveIndex:2,archiveStart:'2026-12-26T01:15:27.000Z',autoRecover:false});
+  assert.deepEqual(calls,['/api/v1/devices/one/archive-play?index=2&start=2026-12-26T01%3A15%3A27.000Z']);
+  assert.match(a.states.at(-1).detail,/所选时刻/);
+  a.player.dispose();
+});
+
 test('GB 弹窗保留通道信令、默认静音和本机声音偏好，无需状态回调', async () => {
   const b = browser();
   const opts = { deviceId: 'gb28181-123', gbChannel: '123', onStatus: undefined };

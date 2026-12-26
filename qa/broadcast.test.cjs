@@ -39,16 +39,18 @@ test('broadcast submits an immediate durable task instead of streaming from the 
  }
  const hub={router:{register(n,v){this.view=v}},ui:{esc:String,fmtSize:String},auth:{requireAdmin:()=>true},
   store:{state:{devices:[]}},api:{
+   async uploadMedia(file){return {ok:true,data:{item:{id:'stored-'+file.name}}}},
    async createBroadcastTask(payload){calls.push(payload);return {ok:true,data:{item:{id:'task-1'}}}},
    async mediaLibrary(){return {items:[]}}, async broadcastTasks(){return {items:[]}}
   }};
  vm.runInNewContext(fs.readFileSync('web/js/views/broadcast.js','utf8'),{window:{CH:hub,AudioContext},AudioContext,AbortController,document,setTimeout,clearTimeout});
  hub.router.view.mount();
  const input=elements['broadcast-files'];
- input.files=['intro','body'].map(name=>({name,size:10,arrayBuffer:async()=>new ArrayBuffer(10)}));input.change();
+ input.files=['intro.wav','body.wav'].map(name=>({name,size:10,arrayBuffer:async()=>new ArrayBuffer(10)}));input.change();
  await elements['broadcast-start'].click();
  assert.equal(calls.length,1);
  assert.deepEqual(Array.from(calls[0].device_ids),['a','b']);
+ assert.deepEqual(Array.from(calls[0].media_ids),['stored-intro.wav','stored-body.wav']);
  assert.match(elements['broadcast-status'].textContent,/服务端/);
 });
 
