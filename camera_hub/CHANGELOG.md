@@ -1,3 +1,11 @@
+# 1.7.38
+
+修复 HAOS 打开 HTTPS 后，如果没有配置共享证书就无法启动的问题。
+
+- 优先使用 `/ssl/fullchain.pem` 和 `/ssl/privkey.pem`。两者都不存在时，加载项在自己的数据目录生成独立自签证书，重启后复用，不修改共享目录，不降级到 HTTP。
+- 自签证书默认不受浏览器信任，适用于本地测试。使用正式域名或需要可信连接时，请安装匹配的受信任证书。共享证书和私钥只提供其中一项时仍会停止并提示补齐。
+- 新增两种架构的 HTTPS 启动和容器重建检查。
+
 # 1.7.37
 
 ## HAOS 安装与升级修复
@@ -12,7 +20,7 @@
 
 # 1.7.36
 
-**Docker 升级前请先备份广播库。** 旧容器内的音频、索引和任务不会自动迁移到新卷。请在重建前按 [Docker 升级说明](https://github.com/bilibiligta/camera-hub/blob/v1.7.36/deploy/docker/DEPLOY.md) 保留旧目录。HAOS 加载项沿用原存储位置。
+**Docker 升级前请先备份广播库。** 旧容器内的音频、索引和任务不会自动迁移到新卷。请在重建前按 [Docker 升级说明](https://github.com/bilibiligta/camera-hub/blob/v1.7.37/deploy/docker/DEPLOY.md) 保留旧目录。HAOS 加载项沿用原存储位置。
 
 - Docker 默认把广播音频和任务放在独立命名卷。支持用 `BROADCAST_PATH` 指定宿主目录。更换录像路径不再改变 Docker 广播库位置。
 - 修复国标 SIP 会话关闭时迟到响应可能导致进程退出的问题。

@@ -197,8 +197,23 @@ echo "Starting camera-hub core (${SUFFIX}) on port ${HTTP_PORT}"
 HTTPS_ENABLED="$(read_option 'https_enabled')"
 if [ "$HTTPS_ENABLED" = true ]; then
   tls_dir="$(mktemp -d /run/camera-hub-tls.XXXXXX)"
-  cp /ssl/fullchain.pem "$tls_dir/cert.pem"
-  cp /ssl/privkey.pem "$tls_dir/key.pem"
+  cert_dir=/ssl
+  if [ ! -e /ssl/fullchain.pem ] && [ ! -e /ssl/privkey.pem ] && [ ! -L /ssl/fullchain.pem ] && [ ! -L /ssl/privkey.pem ]; then
+    # 独立证书只属于此加载项，不向共享的 /ssl 目录写入任何文件。
+    cert_dir=/data/camera-hub-https
+    if [ ! -e "$cert_dir" ]; then
+      temp_cert="$(mktemp -d /data/.camera-hub-https.XXXXXX)"
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 365 \
+        -subj '/CN=Camera Hub' -addext 'subjectAltName=DNS:homeassistant.local,DNS:localhost,IP:127.0.0.1' \
+        -addext 'basicConstraints=critical,CA:FALSE' -addext 'extendedKeyUsage=serverAuth' \
+        -keyout "$temp_cert/privkey.pem" -out "$temp_cert/fullchain.pem" || fatal "Local HTTPS certificate generation failed"
+      mv "$temp_cert" "$cert_dir"
+    fi
+    warn "Using Camera Hub's private self-signed HTTPS certificate. Use a trusted certificate for remote access."
+  fi
+  [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] || fatal "HTTPS requires both a certificate and a private key. Check the certificate directory."
+  cp "$cert_dir/fullchain.pem" "$tls_dir/cert.pem"
+  cp "$cert_dir/privkey.pem" "$tls_dir/key.pem"
   chmod 600 "$tls_dir/"*.pem
   chown abc "$tls_dir" "$tls_dir/"*.pem
   export CAMERA_HUB_TLS_CERT="$tls_dir/cert.pem"

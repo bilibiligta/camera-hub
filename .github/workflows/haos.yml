@@ -35,7 +35,7 @@ jobs:
           import json, yaml
           from pathlib import Path
           options = yaml.safe_load(Path('camera_hub/config.yaml').read_text())['options']
-          for name in ('fresh', 'legacy', 'ai'):
+          for name in ('fresh', 'legacy', 'ai', 'tls'):
               root = Path(name)
               root.mkdir()
               if name == 'legacy':
@@ -46,6 +46,10 @@ jobs:
                   (config/'config.yaml').write_text('server:\n  listen: "${CAMERA_HUB_HTTP_ADDR}"\n# retained\n')
               if name == 'ai':
                   options.update(local_ai=True, go2rtc_enabled=False, http_port=8020)
+              if name == 'tls':
+                  options.update(https_enabled=True, record_audio=True, gb28181_enabled=True,
+                                 gb28181_password=__import__('secrets').token_hex(12),
+                                 gb28181_media_transport='tcp-passive')
               (root/'options.json').write_text(json.dumps(options))
           PY
           for mode in fresh legacy; do
@@ -61,6 +65,23 @@ jobs:
             if ! "$ready"; then docker logs --tail 50 "$mode"; exit 1; fi
             if [ "$mode" = legacy ]; then docker exec legacy grep -q retained /data/camera-hub/config.yaml; fi
             docker stop -t 15 "$mode"
+          done
+      - name: Check private HTTPS survives container recreation without a shared certificate
+        run: |
+          for attempt in 1 2; do
+            name="tls-$attempt"
+            docker run -d --name "$name" --network none -v "$PWD/tls:/data" camera-hub-addon:ci
+            ready=false
+            for i in {1..40}; do
+              if docker exec "$name" sh -ec 'printf "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n" | openssl s_client -quiet -verify_return_error -verify_ip 127.0.0.1 -CAfile /data/camera-hub-https/fullchain.pem -connect 127.0.0.1:8020 | grep -q "^HTTP/1.[01] 200"' 2>/dev/null; then ready=true; break; fi
+              test "$(docker inspect -f '{{.State.Running}}' "$name")" = true || break
+              sleep 1
+            done
+            if ! "$ready"; then docker logs --tail 20 "$name"; exit 1; fi
+            fp=$(docker exec "$name" sha256sum /data/camera-hub-https/fullchain.pem)
+            if [ "$attempt" = 1 ]; then original="$fp"; else test "$original" = "$fp"; fi
+            docker exec "$name" sh -ec 'test ! -e /ssl/privkey.pem && test ! -e /ssl/fullchain.pem'
+            docker stop -t 15 "$name"
           done
       - name: Check optional AI starts independently
         run: |

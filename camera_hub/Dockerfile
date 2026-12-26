@@ -26,7 +26,7 @@ FROM ${BUILD_FROM}
 COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 COPY --from=package /out/ /opt/camera-hub/bin/
 RUN set -eu; \
-    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng bash jq; \
+    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng bash jq openssl; \
     mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
       getent group abc >/dev/null || addgroup -S -g 1000 abc; \
