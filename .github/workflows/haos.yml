@@ -1,0 +1,55 @@
+name: HAOS add-on
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  addon:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build actual HAOS context
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          base=$(awk -F'"' -v key="$ARCH:" '$1 ~ key { print $2 }' camera_hub/build.yaml)
+          test -n "$base"
+          docker build --progress=plain --build-arg BUILD_FROM="$base" --build-arg BUILD_ARCH="$ARCH" -t camera-hub-addon:ci camera_hub
+      - name: Start with fresh and legacy options
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ha-yaml"
+          "$RUNNER_TEMP/ha-yaml/bin/python" -m pip install --only-binary=:all: PyYAML
+          "$RUNNER_TEMP/ha-yaml/bin/python" - <<'PY'
+          import json, yaml
+          from pathlib import Path
+          options = yaml.safe_load(Path('camera_hub/config.yaml').read_text())['options']
+          for name in ('fresh', 'legacy'):
+              root = Path(name)
+              root.mkdir()
+              if name == 'legacy':
+                  options.pop('local_ai', None)
+              (root/'options.json').write_text(json.dumps(options))
+          PY
+          for mode in fresh legacy; do
+            docker run -d --name "$mode" --network none -v "$PWD/$mode:/data" camera-hub-addon:ci
+            ready=false
+            for i in {1..45}; do
+              if docker exec "$mode" wget -q -O /dev/null http://127.0.0.1:8020/; then ready=true; break; fi
+              test "$(docker inspect -f '{{.State.Running}}' "$mode")" = true || break
+              sleep 1
+            done
+            if ! "$ready"; then docker logs --tail 50 "$mode"; exit 1; fi
+            docker stop -t 15 "$mode"
+          done
