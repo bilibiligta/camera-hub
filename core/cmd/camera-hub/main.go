@@ -59,6 +59,7 @@ func main() {
 	// 嵌入令牌文件路径：命令行优先于配置，默认 /data/camera-hub/embed_tokens.json。
 	// 令牌只存摘要、0600 落盘，绝不回显明文；HA 集成配置页填写的令牌由 HA 后端保管。
 	embedTokenFile := flag.String("embed-token-file", "", "嵌入令牌文件路径（覆盖配置 embed_token_file）")
+	broadcastDir := flag.String("broadcast-dir", "", "独立广播数据目录，留空沿用录像目录同级位置")
 	flag.Parse()
 	webDir := resolveStaticDir(*staticDir)
 
@@ -78,6 +79,7 @@ func main() {
 	if strings.TrimSpace(*embedTokenFile) != "" {
 		cfg.EmbedTokenFile = strings.TrimSpace(*embedTokenFile)
 	}
+	cfg.BroadcastDir = strings.TrimSpace(*broadcastDir)
 	// MQTT 与 HTTP 出站共用同一套白名单 dialer，杜绝任何绕过。
 	egressDialer, err := control.NewEgressDialer(cfg.Safety.EgressAllowlist)
 	if err != nil {

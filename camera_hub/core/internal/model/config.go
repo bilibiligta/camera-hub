@@ -27,6 +27,8 @@ type Config struct {
 	DevicesFile string
 	// SettingsFile 是可写设置的本地持久化文件（录像路径、算法配置等，权限 0600）。
 	SettingsFile string
+	// BroadcastDir 仅由部署入口指定，不随 Web 录像设置或备份导入变化。
+	BroadcastDir string `json:"-"`
 	// EmbedTokenFile 是嵌入令牌的本地持久化文件（只存摘要，权限 0600）。
 	// 命令行 -embed-token-file 优先；默认 /data/camera-hub/embed_tokens.json。
 	EmbedTokenFile string

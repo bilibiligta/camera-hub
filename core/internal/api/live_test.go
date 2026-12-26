@@ -54,6 +54,28 @@ func TestGBAlarmDeviceAlias(t *testing.T) {
 	}
 }
 
+func TestGBVideoAlarmClassification(t *testing.T) {
+	h := &Hub{events: make(chan model.Event, 1), configs: map[string]model.DeviceConfig{}}
+	h.configs["front"] = model.DeviceConfig{Protocol: model.ProtocolGB28181, GB28181DeviceID: "parent", GB28181Channel: "video-1", Enabled: true}
+	emit := func(channel, kind string) model.Event {
+		h.Emit(model.Event{DeviceID: "parent", Type: model.EventGB28181Alarm, Data: map[string]any{"channel_id": channel, "native_type": kind}})
+		return <-h.events
+	}
+	for _, kind := range []model.EventType{model.EventMotion, model.EventLineCross, model.EventAreaIntrusion, model.EventLoiter, model.EventVideoTamper} {
+		got := emit("video-1", string(kind))
+		if got.DeviceID != "front" || got.Type != kind || eventLabel(got) != "native" || got.Data["native_type"] != nil {
+			t.Fatalf("incorrect classification %s", kind)
+		}
+	}
+	if emit("unknown", "motion").Type != model.EventGB28181Alarm || emit("video-1", "human").Type != model.EventGB28181Alarm {
+		t.Fatal("unverified alarm promoted")
+	}
+	h.configs["rear"] = model.DeviceConfig{Protocol: model.ProtocolGB28181, GB28181DeviceID: "parent", GB28181Channel: "video-2", Enabled: true}
+	if e := emit("", "motion"); e.Type != model.EventGB28181Alarm || e.DeviceID != "parent" {
+		t.Fatal("ambiguous alarm assigned to a channel")
+	}
+}
+
 func TestSubstreamSelectionAndCleanup(t *testing.T) {
 	s, auth, _ := newTestServer(t)
 	defer s.hub.Close()

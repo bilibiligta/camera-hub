@@ -27,7 +27,7 @@ case "$action" in
   check) echo 'Compose 配置检查通过，尚未启动容器' ;;
   up) docker compose "$@" up -d --build ;;
   verify)
-    docker compose "$@" exec -T camera-hub sh -ec 'test -w /app/config && test -w /data/recordings'
+    docker compose "$@" exec -T camera-hub sh -ec 'test -w /app/config && test -w /data/recordings && test -w /data/broadcast-media'
     if [ "$profile" != native ]; then
       docker compose "$@" exec -T go2rtc wget -q -O /dev/null -T 3 http://127.0.0.1:1984/api/streams
     fi

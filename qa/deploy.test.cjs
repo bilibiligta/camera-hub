@@ -123,6 +123,16 @@ test('both bundled relay binaries match their declared architecture, features an
   assert.throws(() => sync.verifyELF(amd, 'arm64'), /ELF64/)
 })
 
+test('Docker isolates broadcast data from the recording mount and the relay', () => {
+  const [relay, core] = read('deploy/docker/docker-compose.yml').split('\n  camera-hub:\n')
+  assert.doesNotMatch(relay, /BROADCAST_PATH|broadcast-media/)
+  assert.ok(core.includes('${BROADCAST_PATH:-broadcast-media}:/data/broadcast-media'))
+  assert.match(core, /^volumes:\n  broadcast-media:/m)
+  assert.match(read('deploy/docker/Dockerfile'), /chown hub:hub \/data\/broadcast-media/)
+  assert.match(read('deploy/docker/start-core.sh'), /-broadcast-dir \/data\/broadcast-media/)
+  assert.match(read('deploy/docker/fnos.sh'), /test -w \/data\/broadcast-media/)
+})
+
 test('HAOS uses one manifest and the Xiaomi relay cannot read recordings or block core startup', () => {
   assert.ok(!fs.existsSync(path.join(root, 'deploy/haos-addon/config.yaml')))
   const config = read('camera_hub/config.yaml')

@@ -257,9 +257,11 @@ func (r *Registry) start(ctx context.Context, key jobKey, j *job) error {
 		if err != nil {
 			return err
 		}
-		var observe func(model.EventType)
+		var observe func(model.EventType, map[string]any)
 		if key.kind == deviceEvents {
-			observe = func(kind model.EventType) { r.confirmNative(key, j, kind) }
+			observe = func(kind model.EventType, data map[string]any) {
+				r.confirmNative(key, j, kind, data)
+			}
 		}
 		forwardEvents(ctx, events, key.id, spec.device.Protocol, j.out, observe)
 		r.mu.Lock()
@@ -277,11 +279,14 @@ func (r *Registry) start(ctx context.Context, key jobKey, j *job) error {
 	return nil
 }
 
-func (r *Registry) confirmNative(key jobKey, src *job, kind model.EventType) {
+func (r *Registry) confirmNative(key jobKey, src *job, kind model.EventType, data map[string]any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.checkEpochLocked(src)
-	if src.ctx.Err() != nil || r.jobs[key] != src || src.observed[kind] {
+	if src.ctx.Err() != nil || r.jobs[key] != src || !r.checkEpochLocked(src) || src.observed[kind] {
+		return
+	}
+	// 排队中的旧告警仍需转发，但不能据此暂停新订阅下的本地补充。
+	if epoch, tagged := data["subscription_epoch"]; tagged && epoch != src.epoch {
 		return
 	}
 	if src.observed == nil {
@@ -308,13 +313,19 @@ func (r *Registry) invalidateLocked(j *job) {
 	}
 }
 
-func (r *Registry) checkEpochLocked(j *job) {
+func (r *Registry) checkEpochLocked(j *job) bool {
 	if provider, ok := j.spec.events.(interface{ EventEpoch() uint64 }); ok {
 		if epoch := provider.EventEpoch(); epoch != j.epoch {
 			r.invalidateLocked(j)
 			j.epoch = epoch
 		}
 	}
+	// XM 断开后仍可能有排队事件，不能等通道排空才恢复已选补充。
+	if provider, ok := j.spec.events.(interface{ EventStatus() string }); ok && provider.EventStatus() != "subscribed" {
+		r.invalidateLocked(j)
+		return false
+	}
+	return true
 }
 
 // RefreshCoverage 仅在实际断开或更换订阅时撤销证据。长时间没有人经过不算断线。

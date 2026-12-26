@@ -16,6 +16,8 @@ func TestReminderRecordingIsPerDeviceAndOptIn(t *testing.T) {
 		r.SetPlan(model.RecordingPlan{DeviceID: id, Enabled: true, EventWindowEnabled: true, EventPostSeconds: 30})
 	}
 	rule := s.hub.recordEvents(t.Context())
+	gbMotion := model.Event{DeviceID: "door", Type: model.EventMotion, Data: map[string]any{"source": "gb28181"}}
+	s.hub.emit(gbMotion)
 	s.hub.emit(model.Event{DeviceID: "door", Type: model.EventBabyCry})
 	const route = "/api/v1/record/policies/nursery"
 	res := doRequest(t, s, "PUT", route, header, `{"record_reminders":true}`)
@@ -24,6 +26,16 @@ func TestReminderRecordingIsPerDeviceAndOptIn(t *testing.T) {
 	}
 	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &p) != nil || !p.Allow {
 		t.Fatal("explicit recording opt-in lost")
+	}
+	gbMotion.DeviceID = "nursery"
+	s.hub.emit(gbMotion)
+	select {
+	case got := <-rule:
+		if got.Type != model.EventMotion || got.DeviceID != "nursery" {
+			t.Fatal("classified alarm bypassed per-device recording permission")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("classified video alarm did not reach opted-in recorder")
 	}
 	for _, kind := range []model.EventType{model.EventBabyCry, model.EventBabyFaceCovered, model.EventGB28181Alarm} {
 		if !kind.IsReminderOnly() {
@@ -40,8 +52,9 @@ func TestReminderRecordingIsPerDeviceAndOptIn(t *testing.T) {
 		}
 	}
 	s.hub.rulesMu.Lock()
-	s.hub.rules = map[string]bool{string(model.EventBabyCry): false}
+	s.hub.rules = map[string]bool{string(model.EventBabyCry): false, string(model.EventGB28181Alarm): false}
 	s.hub.rulesMu.Unlock()
+	s.hub.emit(gbMotion)
 	s.hub.emit(model.Event{DeviceID: "nursery", Type: model.EventBabyCry})
 	s.hub.emit(model.Event{DeviceID: "door", Type: model.EventHuman})
 	select {

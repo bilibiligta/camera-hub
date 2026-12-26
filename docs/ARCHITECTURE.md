@@ -46,7 +46,7 @@
 | 核心及小米配置 | `config.yaml`、`go2rtc.yaml`。部署脚本保留已有文件，小米登录状态可能存于后者 |
 | 账号与设备 | `auth_users.json`、`embed_tokens.json`、`devices.json`。设备文件存在时优先于静态配置，可能含明文凭据 |
 | 设置与策略 | `settings.json` 保存目录、规则及检测配置，`settings.json.recording.json` 保存设备录像策略与计划。网页国标配置另存 `gb-server.json` |
-| 广播 | 默认在录像根目录的同级 `broadcast-media/` 保存音频、`index.json` 和 `tasks.json`。需独立核对挂载与写权限 |
+| 广播 | Docker 通过 `-broadcast-dir` 使用独立的 `/data/broadcast-media` 挂载。HAOS 和未指定该参数的部署沿用录像根目录同级的 `broadcast-media/`。备份音频、`index.json` 和 `tasks.json` |
 | 事件 | `events.db` 保存最新 100000 条元数据。启动时恢复最近 200 条到内存，不重发联动。`GET /api/v1/events/list` 读快照，`history=1` 分页查历史，`GET /api/v1/events` 订阅增量 |
 | 诊断 | 「设置」内运行日志与操作日志仅在内存。每类最多 300 条，默认 32 KiB，可调 1–64 KiB。超限移除最旧记录，重启清空并恢复默认限额 |
 

@@ -264,6 +264,64 @@ func TestLoopbackRegisterChallenge(t *testing.T) {
 	}
 }
 
+func TestGBVideoAlarmLoopback(t *testing.T) {
+	for _, transport := range []string{"udp4", "tcp4"} {
+		t.Run(transport, func(t *testing.T) {
+			cam := loopback(t, transport)
+			cam.register()
+			cam.catalog()
+			for i, tc := range []struct {
+				method, kind, param, extra, description string
+				want                                    model.EventType
+			}{
+				{"5", "2", "", "", "Motion", model.EventMotion},
+				{"5", "5", "", "", "", model.EventLineCross},
+				{"5", "6", "1", "", "", model.EventAreaIntrusion},
+				{"5", "6", "", "", "", model.EventAreaIntrusion},
+				{"5", "8", "", "", "", model.EventLoiter},
+				{"5", "13", "", "", "", model.EventVideoTamper},
+				{"5", "6", "2", "", "", ""},
+				{"5", "6", "9", "", "", ""},
+				{"5", "2", "2", "", "", ""},
+				{"2", "2", "", "", "Motion", ""},
+				{"6", "2", "", "", "Motion", ""},
+				{"25", "2", "", "", "Motion", ""},
+				{"5", "11", "", "", "Tamper", ""},
+				{"5", "2", "", "<AlarmType>5</AlarmType>", "", ""},
+				{"5", "2", "", "<AlarmStatus>0</AlarmStatus>", "", ""},
+				{"5", "2", "", "", "Motion cleared", ""},
+				{"5", "2", "", "", "报警恢复", ""},
+				{"5", "2", "", "<Info><AlarmType>2</AlarmType></Info>", "", ""},
+			} {
+				param := ""
+				if tc.param != "" {
+					param = "<AlarmTypeParam><EventType>" + tc.param + "</EventType></AlarmTypeParam>"
+				}
+				method := []string{"MESSAGE", "NOTIFY"}[i%2]
+				msg := cam.request(method)
+				msg.ContentType = "Application/MANSCDP+xml"
+				msg.Body = fmt.Sprintf(`<Notify><CmdType>Alarm</CmdType><SN>%d</SN><DeviceID>%s</DeviceID><AlarmPriority>2</AlarmPriority><AlarmMethod>%s</AlarmMethod><AlarmTime>2026-12-26T12:00:00</AlarmTime><AlarmDescription>%s</AlarmDescription><Info><AlarmType>%s</AlarmType>%s</Info>%s</Notify>`, i+5, testChannel, tc.method, tc.description, tc.kind, param, tc.extra)
+				cam.send(msg)
+				if res := cam.wait("", ""); res.StatusCode != 200 {
+					t.Fatalf("alarm %d rejected (%d)", i, res.StatusCode)
+				}
+				select {
+				case e := <-cam.sink.events:
+					got, present := e.Data["native_type"].(string)
+					if e.Type != model.EventGB28181Alarm || e.Data["channel_id"] != testChannel || e.Data["source"] != "gb28181" || got != string(tc.want) || present != (tc.want != "") || (present && e.Data["type"] != tc.kind) {
+						t.Errorf("alarm %d: expected category %q, got %q", i, tc.want, got)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("alarm %d not received", i)
+				}
+			}
+			if cam.svc.sessions.SessionCount() != 0 {
+				t.Fatal("classifying an alarm opened media")
+			}
+		})
+	}
+}
+
 func (c *testCamera) answerInvite(kind string, answerPort int) int {
 	c.t.Helper()
 	invite := c.wait("INVITE", "m="+kind+" ")

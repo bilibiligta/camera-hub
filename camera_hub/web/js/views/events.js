@@ -28,7 +28,8 @@
     } else if (e.Type === 'baby_cry') {
       parts.push(data.source==='local-model'?'本地 YAMNet 分类，供人工复核':'外部哭声提醒，非安全保证，不可无人值守依赖');
     } else {
-      if (e.Type === 'gb28181_alarm') {
+      if (e.Type === 'gb28181_alarm' || data.source === 'gb28181') {
+        parts.push('国标设备上报');
         if (data.channel_id) parts.push('通道 ' + data.channel_id);
         if (data.priority) parts.push('优先级 ' + data.priority);
         if (data.method) parts.push('告警方式 ' + data.method);

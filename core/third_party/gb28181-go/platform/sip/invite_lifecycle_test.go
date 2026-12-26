@@ -3,6 +3,7 @@ package sip
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -10,8 +11,37 @@ import (
 
 	"github.com/ghettovoice/gosip"
 	"github.com/ghettovoice/gosip/sip"
+	"github.com/ghettovoice/gosip/transaction"
 	"github.com/mickeyzzc/gb28181-go/platform"
 )
+
+type messageTransport struct{ sip.Transport }
+
+func (messageTransport) IsReliable(string) bool { return true }
+func (messageTransport) Send(sip.Message) error { return nil }
+
+// GoSIP #91: a MESSAGE response may already be in the receive loop when
+// server shutdown terminates its client transaction.
+func TestLateMessageResponseAfterShutdown(t *testing.T) {
+	for range 32 {
+		req := sip.NewRequest("", sip.MESSAGE, &sip.SipUri{FHost: "localhost"}, "SIP/2.0", []sip.Header{
+			&sip.CSeq{SeqNo: 1, MethodName: sip.MESSAGE},
+		}, "", nil)
+		tx, err := transaction.NewClientTx(req, messageTransport{}, slogAdapter{slog.Default()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Init(); err != nil {
+			t.Fatal(err)
+		}
+		resp := sip.NewResponseFromRequest("", req, 200, "OK", "")
+		tx.Terminate()
+		_ = tx.Receive(resp)
+		if _, ok := <-tx.Responses(); ok {
+			t.Fatal("late response delivered after transaction shutdown")
+		}
+	}
+}
 
 type pendingInvite struct {
 	sip.ClientTransaction

@@ -347,8 +347,8 @@
           Number(p.eventPreSeconds ?? 150) + '"></label><label class="field">事件后（秒）<input id="policy-post" type="number" min="1" max="3600" required value="' +
           Number(p.eventPostSeconds ?? 150) + '"></label></div>' +
         '<p class="field-hint">默认前后合计 5 分钟。刚启动或断流时，预录可能不足。</p>' +
-        u.switchHTML('policy-reminders', '婴儿提醒与国标通用告警也保存录像', !!p.recordReminders,
-          '仅在事件录像模式生效，仍需开启相应提醒规则。不会操作云台、对讲或广播。', false) +
+        u.switchHTML('policy-reminders', '婴儿提醒与国标告警也保存录像', !!p.recordReminders,
+          '仅在事件录像模式生效。国标分类告警需同时开启国标告警和对应类别规则。不会操作云台、对讲或广播。', false) +
         '<label class="field mt-3">普通录像分段（分钟，下次启动录像生效）<input id="policy-segment" type="number" min="1" max="60" step="1" required value="' +
           Number(p.segmentMinutes || 5) + '"></label>' +
         u.switchHTML('policy-audio', '录制声音', canRecordAudio && p.audio,

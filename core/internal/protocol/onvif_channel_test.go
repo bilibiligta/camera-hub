@@ -12,10 +12,11 @@ func TestONVIFChannelWhitelist(t *testing.T) {
 		if err := xml.Unmarshal([]byte(`<NotificationMessage><Topic>RuleEngine/IntrusionDetector/Alarm</Topic><Message><Message><Source><SimpleItem Name="SerialNumber" Value="123"/><SimpleItem Name="ChannelID" Value="`+v+`"/></Source></Message></Message></NotificationMessage>`), &n); err != nil {
 			t.Fatal(err)
 		}
-		e, ok := n.event("cam")
-		if !ok || e.Type != model.EventAreaIntrusion {
+		events := n.events("cam")
+		if len(events) != 1 || events[0].Type != model.EventAreaIntrusion {
 			t.Fatal("intrusion missing")
 		}
+		e := events[0]
 		if v == "2" || v == "0" {
 			if len(e.Data) != 1 || e.Data["channel"] != int(v[0]-'0') {
 				t.Fatal("lost channel")

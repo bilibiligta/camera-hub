@@ -218,10 +218,14 @@ func (s *Server) handleAlarm(a manscdp.Alarm) {
 		ChannelID:        a.DeviceID,
 		AlarmPriority:    a.AlarmPriority,
 		AlarmMethod:      a.AlarmMethod,
+		VideoAlarmType:   a.VideoAlarmType(),
 		AlarmType:        a.AlarmType,
 		AlarmTime:        a.AlarmTime,
 		AlarmDescription: a.AlarmDescription,
 		ReceivedAt:       time.Now(),
+	}
+	if evt.AlarmType == "" && len(a.Info) == 1 && len(a.Info[0].Types) == 1 {
+		evt.AlarmType = a.Info[0].Types[0]
 	}
 	slog.Info("gb28181: alarm received", "device", a.DeviceID, "camera", cameraID,
 		"priority", a.AlarmPriority, "method", a.AlarmMethod, "type", a.AlarmType)

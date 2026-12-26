@@ -17,6 +17,43 @@ import (
 //
 // 覆盖重点：鉴权、上传格式与容量校验、0600 持久化、任务状态机、定时时间校验。
 // 注意：这些接口只存文件与状态，不驱动执行器，因此测试不涉及对讲通道。
+func TestBroadcastVolumeSurvivesRecordingMove(t *testing.T) {
+	first, auth, dir := newTestServer(t)
+	defer first.hub.Close()
+	header := adminHeader(t, auth)
+	volume := filepath.Join(dir, "mounted", "broadcast")
+	first.hub.config.BroadcastDir = volume
+	s := NewServer(first.hub, auth, "")
+	data := broadcastSyntheticWave(t)
+	rec := uploadMedia(t, s, header, "clip.wav", data)
+	var uploaded struct{ Item broadcastMediaItem }
+	if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &uploaded) != nil || uploaded.Item.ID == "" {
+		t.Fatal("upload failed")
+	}
+	body := `{"device_ids":["speaker"],"media_ids":["` + uploaded.Item.ID + `"]}`
+	if doRequest(t, s, "POST", "/api/v1/broadcast/tasks", header, body).Code != 201 {
+		t.Fatal("task creation failed")
+	}
+	second, auth2, dir2 := newTestServer(t)
+	defer second.hub.Close()
+	second.hub.config.BroadcastDir = volume
+	second.hub.config.Record.Dir = filepath.Join(dir2, "nas", "new")
+	restored := NewServer(second.hub, auth2, "")
+	tasks, err := restored.broadcastTasks.list(0)
+	if err != nil || len(tasks) != 1 || len(tasks[0].MediaIDs) != 1 || tasks[0].MediaIDs[0] != uploaded.Item.ID {
+		t.Fatal("task lost after restart")
+	}
+	download := doRequest(t, restored, "GET", "/api/v1/broadcast/media/"+uploaded.Item.ID, adminHeader(t, auth2), "")
+	if download.Code != 200 || !bytes.Equal(download.Body.Bytes(), data) {
+		t.Fatal("media lost after restart")
+	}
+	for _, name := range []string{"index.json", "tasks.json", uploaded.Item.ID + ".wav"} {
+		if _, err := os.Stat(filepath.Join(volume, name)); err != nil {
+			t.Fatal("missing file in designated volume")
+		}
+	}
+}
+
 func TestBroadcastMediaAuth(t *testing.T) {
 	server, auth, _ := newTestServer(t)
 	// 先建好管理员，避免首次运行门禁返回 503；再故意不带令牌。

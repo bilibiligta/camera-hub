@@ -37,7 +37,7 @@ require (
 	github.com/bluenviron/gortsplib/v5 v5.8.0
 	github.com/bluenviron/mediacommon/v2 v2.11.0
 	github.com/discoviking/fsm v0.0.0-20150126104936-f4a273feecca // indirect
-	github.com/ghettovoice/gosip v0.0.0-20260919124345-798b72cc95a2 // indirect
+	github.com/ghettovoice/gosip v0.0.0-20261219111846-a6de91233408 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
 	github.com/gobwas/ws v1.1.0-rc.1 // indirect

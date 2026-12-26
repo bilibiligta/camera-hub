@@ -287,7 +287,7 @@ func (h *Hub) eventLoop(ctx context.Context) {
 			}
 			h.rememberEvent(event)
 			h.emit(event)
-			if h.safety.AutomationEnabled() && h.ruleEnabled(event.Type) {
+			if h.safety.AutomationEnabled() && h.eventRuleEnabled(event) {
 				_ = h.publisher.Publish(TopicEvents+event.DeviceID, event)
 				_ = h.router.Route(ctx, event)
 			}
@@ -350,11 +350,10 @@ func (h *Hub) Emit(event model.Event) {
 			}
 			matches = append(matches, id)
 		}
-		h.mu.RUnlock()
+		identified := len(matches) == 1
 		// 某些设备在告警 XML 中发送父设备编号和未登记的通道编号。
 		// 只有同一父设备下恰好一个已配置通道时才回退映射，避免多通道误归属。
 		if len(matches) == 0 && event.DeviceID != "" {
-			h.mu.RLock()
 			for id, cfg := range h.configs {
 				if cfg.Protocol != model.ProtocolGB28181 || cfg.MediaServerURL != "" || !cfg.Enabled {
 					continue
@@ -363,7 +362,17 @@ func (h *Hub) Emit(event model.Event) {
 					matches = append(matches, id)
 				}
 			}
-			h.mu.RUnlock()
+		}
+		h.mu.RUnlock()
+		// 只接受国标解析器识别的具体类别。单设备兜底映射仍保留通用告警。
+		kind, _ := event.Data["native_type"].(string)
+		event = eventMetadata(event)
+		event.Data["source"] = "gb28181"
+		if identified {
+			switch model.EventType(kind) {
+			case model.EventMotion, model.EventLineCross, model.EventAreaIntrusion, model.EventLoiter, model.EventVideoTamper:
+				event.Type = model.EventType(kind)
+			}
 		}
 		// 设备级告警无通道时，不把它误归到多通道录像机的任意一路。
 		if len(matches) == 1 {
@@ -1107,18 +1116,27 @@ func (h *Hub) ruleEnabled(t model.EventType) bool {
 }
 
 // 告警页面仍可查看所有事件，规则独立决定是否通知和触发录像。
+// 分类后的国标事件同时受国标总开关、具体事件规则和原有提醒录像授权约束。
+func (h *Hub) eventRuleEnabled(e model.Event) bool {
+	return h.ruleEnabled(e.Type) && (e.Data["source"] != "gb28181" || h.ruleEnabled(model.EventGB28181Alarm))
+}
+
 func (h *Hub) recordEvents(ctx context.Context) <-chan model.Event {
 	in := h.Subscribe(ctx)
 	out := make(chan model.Event, 32)
 	go func() {
 		defer close(out)
 		for e := range in {
-			if !h.ruleEnabled(e.Type) {
+			if !h.eventRuleEnabled(e) {
 				continue
 			}
-			if e.Type.IsReminderOnly() {
+			gate := e.Type
+			if e.Data["source"] == "gb28181" {
+				gate = model.EventGB28181Alarm
+			}
+			if gate.IsReminderOnly() {
 				plan, ok := h.recorder.Plan(e.DeviceID)
-				if !ok || !plan.AllowsEventRecording(e.Type) {
+				if !ok || !plan.AllowsEventRecording(gate) {
 					continue
 				}
 			}

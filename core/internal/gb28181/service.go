@@ -557,6 +557,33 @@ func (s *Service) registrarURL(streamName string) string {
 	return s.registrar.StreamURL(streamName)
 }
 
+// GB/T 28181-2022 A.2.5.3 的单次视频告警，不推断持续状态或目标身份。
+// 描述只用于排除解除通知，不用关键字猜测事件类型。
+func nativeVideoAlarm(a gbsip.GB28181AlarmEvent) model.EventType {
+	if a.VideoAlarmType == "" || strings.TrimSpace(a.AlarmMethod) != "5" {
+		return ""
+	}
+	desc := strings.ToLower(a.AlarmDescription)
+	for _, end := range []string{"解除", "恢复", "复位", "结束", "取消", "离开", "消除", "停止", "clear", "reset", "restor", "recover", "inactive", "false", "off", "stop", "end", "leave", "exit", "cancel"} {
+		if strings.Contains(desc, end) {
+			return ""
+		}
+	}
+	switch a.VideoAlarmType {
+	case "2":
+		return model.EventMotion
+	case "5":
+		return model.EventLineCross
+	case "6":
+		return model.EventAreaIntrusion
+	case "8":
+		return model.EventLoiter
+	case "13":
+		return model.EventVideoTamper
+	}
+	return ""
+}
+
 // alarmLoop 把国标告警转成提醒事件。
 // 安全约束：这里只 emit 提醒，绝不调用任何控制器，也不自动点流或录像。
 func (s *Service) alarmLoop(ctx context.Context) {
@@ -573,7 +600,7 @@ func (s *Service) alarmLoop(ctx context.Context) {
 			if at.IsZero() {
 				at = time.Now()
 			}
-			s.sink.Emit(model.Event{
+			event := model.Event{
 				DeviceID:  alarm.DeviceID,
 				Type:      model.EventGB28181Alarm,
 				Timestamp: at,
@@ -586,7 +613,11 @@ func (s *Service) alarmLoop(ctx context.Context) {
 					"message":    alarm.AlarmDescription,
 					"source":     "gb28181",
 				},
-			})
+			}
+			if kind := nativeVideoAlarm(alarm); kind != "" {
+				event.Data["native_type"] = string(kind)
+			}
+			s.sink.Emit(event)
 		}
 	}
 }

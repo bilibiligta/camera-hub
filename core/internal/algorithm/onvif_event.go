@@ -50,7 +50,7 @@ func (d *ONVIFEventDetector) Start(ctx context.Context, device *model.Device, ou
 func (d *ONVIFEventDetector) Close() error { return nil }
 
 // 不把原始事件、媒体、设备返回的地址或自定义字段传递给 SSE / MQTT。
-func forwardEvents(ctx context.Context, events <-chan model.Event, id string, protocol model.Protocol, out chan<- model.Event, observe func(model.EventType)) {
+func forwardEvents(ctx context.Context, events <-chan model.Event, id string, protocol model.Protocol, out chan<- model.Event, observe func(model.EventType, map[string]any)) {
 	if events == nil {
 		return
 	}
@@ -80,7 +80,7 @@ func forwardEvents(ctx context.Context, events <-chan model.Event, id string, pr
 			select {
 			case out <- e:
 				if observe != nil {
-					observe(e.Type)
+					observe(e.Type, data)
 				}
 			case <-ctx.Done():
 				return

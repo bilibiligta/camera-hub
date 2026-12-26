@@ -52,7 +52,7 @@ type broadcastMediaIndex struct {
 	Items []broadcastMediaItem `json:"items"`
 }
 
-// broadcastMediaStore 管理 <录像目录父目录>/broadcast-media 下的音频文件。
+// broadcastMediaStore 管理广播目录下的音频文件。
 type broadcastMediaStore struct {
 	mu  sync.Mutex
 	dir string
@@ -62,11 +62,14 @@ func newBroadcastMediaStore(dir string) *broadcastMediaStore {
 	return &broadcastMediaStore{dir: dir}
 }
 
-// broadcastDataDir 推导广播数据目录：取录像目录 cfg.Record.Dir 的父目录，在其下建 broadcast-media；
+// broadcastDataDir 优先使用部署指定的独立目录。旧部署取录像目录的父目录，在其下建 broadcast-media；
 // 与录像文件分开放，避免清理录像时误删广播音频。
 // cfg.Record.Dir 为空（或仍是未展开的占位路径）时，回退到 settings.json 同级的 broadcast-media。
 func broadcastDataDir(cfg *model.Config) string {
 	if cfg != nil {
+		if dir := strings.TrimSpace(cfg.BroadcastDir); dir != "" {
+			return filepath.Clean(dir)
+		}
 		if recordDir := strings.TrimSpace(cfg.Record.Dir); recordDir != "" &&
 			!strings.HasPrefix(recordDir, "<") {
 			return filepath.Join(filepath.Dir(filepath.Clean(recordDir)), "broadcast-media")

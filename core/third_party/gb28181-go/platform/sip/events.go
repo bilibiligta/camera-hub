@@ -28,7 +28,8 @@ type GB28181AlarmEvent struct {
 	DeviceID         string    `json:"device_id"`
 	ChannelID        string    `json:"channel_id,omitempty"`
 	AlarmPriority    string    `json:"alarm_priority,omitempty"` // 1高 2中 3低
-	AlarmMethod      string    `json:"alarm_method,omitempty"`   // 2 motion, 5 offline...
+	AlarmMethod      string    `json:"alarm_method,omitempty"`   // 2 device, 5 video, 6 equipment fault
+	VideoAlarmType   string    `json:"-"`
 	AlarmType        string    `json:"alarm_type,omitempty"`
 	AlarmTime        string    `json:"alarm_time,omitempty"`
 	AlarmDescription string    `json:"alarm_description,omitempty"`

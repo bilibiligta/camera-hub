@@ -85,10 +85,19 @@ docker compose --env-file deploy/docker/.env -f deploy/docker/docker-compose.yml
 | `CONFIG_PATH` | `./config` | 核心可写挂载至 `/app/config`，go2rtc 仅挂载其中的 `go2rtc.yaml` 至 `/config/go2rtc.yaml` |
 | `RECORD_PATH` | `./record` | 仅核心挂载的旧临时目录 `/record` |
 | `RECORDING_PATH` | `./recordings` | 仅核心挂载到 `/data/recordings`，可用已挂载的 NAS。go2rtc 无需访问录像目录 |
+| `BROADCAST_PATH` | Compose 命名卷 `broadcast-media` | 只挂载到核心的 `/data/broadcast-media`，存储广播音频、媒体索引和任务。也可填已准备好的宿主目录绝对路径 |
 
 核心配置目录按需保存 `auth_users.json`、`devices.json`、`settings.json`、`settings.json.recording.json`、`embed_tokens.json`、`gb-server.json` 和 `events.db`。后者保留最新 100000 条事件元数据，内存列表最多 200 条。运行日志和操作日志仅在内存，重启前按需下载。目录须允许服务用户创建和替换文件，建议文件权限 `0600`、目录权限 `0700`。避免递归修改整个 NAS。
 
-**要使用广播，请另外核对持久化。** [广播存储](../../core/internal/api/broadcast_media.go)默认把媒体库和任务写入录像根目录的同级 `broadcast-media/`。使用默认路径时为 `/data/broadcast-media`，基础编排没有挂载该目录。使用前应给核心单独挂载可由 UID 10001 写入的专用目录。升级前另备份已有音频和索引。
+**升级旧版前先保留广播数据。** 旧版默认位置为容器内 `/data/broadcast-media`，更改过录像路径时检查旧录像根目录的同级 `broadcast-media/`。重建前停止旧服务，先确认旧容器仍在。已有独立挂载的部署可沿用原目录。旧数据仅在容器内的部署可执行以下命令，目标必须是新建的空目录。
+
+```sh
+mkdir -m 700 broadcast-media &&
+docker compose cp camera-hub:/data/broadcast-media/. ./broadcast-media/ &&
+sudo chown -R 10001:10001 ./broadcast-media
+```
+
+核对备份中已有的音频、`index.json` 和 `tasks.json`，将 `.env` 中的 `BROADCAST_PATH` 设为该目录的绝对路径后再重建。不要把旧目录直接覆盖到已有媒体库。无旧数据时留空即可使用命名卷。新版本切换录像路径不再移动广播库。保留 Compose 项目名，避免执行会同时删除卷的 `down -v`。备份时单独保存广播卷。
 
 本地设备文件、媒体配置、`.env` 和备份可能包含敏感信息。限制读取权限，避免提交、公开或在排查时复制完整内容。仓库根目录 `.dockerignore` 仅允许构建所需的源码、前端资源、预编译媒体程序和部署模板进入构建上下文。
 
@@ -99,7 +108,7 @@ docker compose --env-file deploy/docker/.env -f deploy/docker/docker-compose.yml
 ```sh
 docker compose ps
 docker compose exec camera-hub id
-docker compose exec camera-hub sh -ec 'test -w /app/config && test -w /data/recordings && command -v ffmpeg'
+docker compose exec camera-hub sh -ec 'test -w /app/config && test -w /data/recordings && test -w /data/broadcast-media && command -v ffmpeg'
 docker compose exec go2rtc sh -ec 'test -f /config/go2rtc.yaml && test -w /config/go2rtc.yaml && command -v ffmpeg'
 ```
 

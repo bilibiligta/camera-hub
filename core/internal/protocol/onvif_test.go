@@ -289,7 +289,7 @@ func TestONVIFSubscriptionRenewReconnectCancel(t *testing.T) {
 		t.Fatal("missing ONVIF subscription state")
 	}
 	cancel()
-	if !open || event.DeviceID != "cam" || event.Type != model.EventLineCross || event.Data != nil || event.Timestamp.Format(time.RFC3339) != "2025-11-20T09:00:00Z" {
+	if !open || event.DeviceID != "cam" || event.Type != model.EventLineCross || len(event.Data) != 1 || event.Data["subscription_epoch"] != uint64(1) || event.Timestamp.Format(time.RFC3339) != "2025-11-20T09:00:00Z" {
 		t.Error("expected only active line-cross event without sensitive source data")
 	}
 	select {

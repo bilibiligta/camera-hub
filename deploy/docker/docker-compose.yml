@@ -70,3 +70,7 @@ services:
       - "${CONFIG_PATH:-./config}:/app/config"
       - "${RECORD_PATH:-./record}:/record"
       - "${RECORDING_PATH:-./recordings}:/data/recordings"
+      - "${BROADCAST_PATH:-broadcast-media}:/data/broadcast-media"
+
+volumes:
+  broadcast-media:

@@ -3,6 +3,7 @@ package algorithm
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -25,6 +26,110 @@ type reconnectingSource struct {
 }
 
 func (s *reconnectingSource) EventEpoch() uint64 { return s.epoch.Load() }
+
+type statusSource struct {
+	*fakeSource
+	retrying atomic.Bool
+}
+
+func (s *statusSource) EventStatus() string {
+	if s.retrying.Load() {
+		return "retrying"
+	}
+	return "subscribed"
+}
+
+func TestNativeDisconnectWhileHubBlocked(t *testing.T) {
+	t.Setenv("CAMERA_HUB_CRY_SOCKET", "configured")
+	synctest.Test(t, func(t *testing.T) {
+		reg, _ := activeRegistry(t)
+		reg.SetEnabledInternal(true)
+		s := &statusSource{fakeSource: camera("xm", model.ProtocolXM)}
+		in := map[string]Input{"xm": {Device: s.Device(), Adapter: s, Relay: s}}
+		cfg := selectedFallback(t, `{"xm":["local-cry","local-sound"]}`)
+		out := make(chan model.Event, 1)
+		reg.Sync(t.Context(), in, cfg, out)
+		synctest.Wait()
+		s.sendEvent(model.Event{Type: model.EventSound})
+		synctest.Wait()
+		_, local := reg.Coverage()
+		if !slices.Equal(local["xm"], []string{"local-cry"}) {
+			t.Fatal("ordinary sound must not suppress cry detection")
+		}
+		s.sendEvent(model.Event{Type: model.EventBabyCry})
+		synctest.Wait()
+		s.retrying.Store(true)
+		if !reg.RefreshCoverage() {
+			t.Fatal("disconnect was hidden by a blocked event delivery")
+		}
+		reg.Sync(t.Context(), in, cfg, out)
+		synctest.Wait()
+		<-out
+		synctest.Wait()
+		native, local := reg.Coverage()
+		if len(native) != 0 || !slices.Equal(local["xm"], []string{"local-cry", "local-sound"}) ||
+			s.registrationCount() != 3 || s.exitCount() != 1 || len(out) != 1 {
+			t.Fatal("late event interrupted selected audio fallbacks")
+		}
+	})
+}
+
+func TestNativeBacklogAcrossReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, _ := activeRegistry(t)
+		reg.SetEnabledInternal(true)
+		sources := make([]*fakeSource, 10)
+		for i := range sources {
+			sources[i] = camera(fmt.Sprintf("cam%d", i), model.ProtocolONVIF)
+		}
+		a := &reconnectingSource{fakeSource: sources[0]}
+		in := inputsFor(sources...)
+		in["cam0"] = Input{Device: a.Device(), Adapter: a, Relay: a}
+		cfg := selectedFallback(t, `{"cam0":["local-motion","local-sound"],"cam1":["local-motion"]}`)
+		out := make(chan model.Event)
+		sync := func() {
+			reg.Sync(t.Context(), in, cfg, out)
+			synctest.Wait()
+		}
+		sync()
+		send := func(kind model.EventType) {
+			a.sendEvent(model.Event{Type: kind, Data: map[string]any{"subscription_epoch": a.EventEpoch()}})
+			synctest.Wait()
+		}
+		// First event blocks on the Hub. The second remains queued inside the adapter.
+		send(model.EventMotion)
+		send(model.EventSound)
+		a.epoch.Add(1)
+		sync()
+		for _, kind := range []model.EventType{model.EventMotion, model.EventSound} {
+			e := <-out
+			if e.Type != kind || e.DeviceID != "cam0" || len(e.Data) != 1 || e.Data["source"] != "onvif" {
+				t.Fatal("delayed notification was lost or exposed subscription state")
+			}
+		}
+		synctest.Wait()
+		sync()
+		native, local := reg.Coverage()
+		if len(native) != 0 || !slices.Equal(local["cam0"], []string{"local-motion", "local-sound"}) {
+			t.Fatal("previous subscription suppressed current fallbacks")
+		}
+		send(model.EventMotion)
+		<-out
+		synctest.Wait()
+		sync()
+		native, local = reg.Coverage()
+		if !slices.Equal(native["cam0"], []model.EventType{model.EventMotion}) ||
+			!slices.Equal(local["cam0"], []string{"local-sound"}) ||
+			!slices.Equal(local["cam1"], []string{"local-motion"}) || len(local) != 2 || reg.Scheduled() != 12 {
+			t.Fatal("current proof affected the wrong model or camera")
+		}
+		for _, source := range sources[2:] {
+			if source.registrationCount() != 0 {
+				t.Fatal("reconnect activated an unselected camera")
+			}
+		}
+	})
+}
 
 func TestSubscriptionResetRestoresOnlyExplicitFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

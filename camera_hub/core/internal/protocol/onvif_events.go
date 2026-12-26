@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +41,9 @@ func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 		return nil, model.ErrUnsupported
 	}
 	attempt := a.begin()
-	channel := make(chan model.Event, 16)
+	// 一次 PullMessages 最多请求 50 条通知，每条可同时上报 6 个独立分类。
+	// 允许下游在整批解析结束后再调度，同时保持队列有界、续租不阻塞。
+	channel := make(chan model.Event, 50*6)
 	go func() {
 		defer close(channel)
 		defer attempt.phase.Store(stopped)
@@ -126,15 +129,18 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 			}
 		}
 		for _, notification := range response.Notifications {
-			event, ok := notification.event(a.device.ID)
-			if !ok {
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return pulled
-			case out <- event:
-			default: // 避免通道积压阻塞续租。
+			for _, event := range notification.events(a.device.ID) {
+				// 队列内的旧通知可能在重连后才被消费。仅供调度器判断本次订阅的能力。
+				if event.Data == nil {
+					event.Data = make(map[string]any, 1)
+				}
+				event.Data["subscription_epoch"] = attempt.epoch.Load()
+				select {
+				case <-ctx.Done():
+					return pulled
+				case out <- event:
+				default: // 避免通道积压阻塞续租。
+				}
 			}
 		}
 		// 固件若提前返回空结果，不可在局域网内高速轮询。
@@ -169,28 +175,30 @@ func nextRenewal(response *onvifResponse) time.Time {
 }
 
 // 初始化、删除和解除状态都不是新告警。只接受来自 Data 的状态，忽略 Source 中的设备标识。
-func (n onvifNotification) event(id string) (model.Event, bool) {
+func (n onvifNotification) events(id string) []model.Event {
 	kind := mapONVIFTopic(n.Topic)
 	// TP 的汇总主题本身不能证明哪类告警生效，只接受已知的阳性分类字段。
 	topic := strings.ToLower(strings.TrimSpace(n.Topic))
 	smart := strings.HasSuffix(topic, "/cellmotiondetector/tpsmartevent") ||
 		strings.HasSuffix(topic, "/tpsmarteventdetector/tpsmartevent")
 	if kind == "" && !smart {
-		return model.Event{}, false
+		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(n.Message.Operation)) {
 	case "initialized", "deleted":
-		return model.Event{}, false
+		return nil
 	}
 	// 部分设备把人员/徘徊/声音/越线结果作为通用 Motion 主题的 Data 字段。
 	// 仅对明确阳性字段细化已经识别的主题，避免把未知主题误升级为告警。
-	var specificKind model.EventType
-	motionActive := false
-	cleared := make(map[model.EventType]bool)
+	// 同一通知可同时触发多个分类。按首次出现顺序去重，解除仅取消对应分类。
+	var activeBuf, clearedBuf [6]model.EventType
+	active, cleared := activeBuf[:0], clearedBuf[:0]
 	for _, item := range n.Message.Data {
 		name := strings.ToLower(strings.TrimSpace(item.Name))
 		var category model.EventType
 		switch name {
+		case "ismotion", "ismotiondetected":
+			category = model.EventMotion
 		case "ishuman", "ispeople":
 			category = model.EventHuman
 		case "isintrusion":
@@ -201,49 +209,54 @@ func (n onvifNotification) event(id string) (model.Event, bool) {
 			category = model.EventSound
 		case "islinecrossed", "islinecross":
 			category = model.EventLineCross
-		case "ismotion", "state", "ismotiondetected", "isactive", "active", "alarm", "logicalstate",
+		case "state", "isactive", "active", "alarm", "logicalstate",
 			"isinside", "isdetected", "detected", "isvideoblind", "iscovered", "ismasked", "isblocked", "istampered":
 		default:
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(item.Value)) {
 		case "true", "1", "active", "on", "yes", "detected":
-			if name == "ismotion" || name == "ismotiondetected" {
-				motionActive = true
-			}
-			if specificKind == "" {
-				specificKind = category
+			if category != "" && !slices.Contains(active, category) {
+				active = append(active, category)
 			}
 		case "false", "0", "inactive", "off", "no", "cleared", "idle":
-			// 通用移动主题可携带多个分类。未识别人形不等于没有移动。
-			if (kind != model.EventMotion && !smart) || category == "" {
-				return model.Event{}, false
+			// 通用状态和移动主题自身的解除对整条通知生效。
+			if category == "" || (kind == model.EventMotion && category == model.EventMotion) {
+				return nil
 			}
-			cleared[category] = true
+			if !slices.Contains(cleared, category) {
+				cleared = append(cleared, category)
+			}
 		}
 	}
-	if cleared[specificKind] || (specificKind == "" && (smart || (len(cleared) != 0 && !motionActive))) {
-		return model.Event{}, false
+	if len(active) == 0 && len(cleared) == 0 && !smart {
+		active = append(active, kind)
 	}
-	if specificKind != "" {
-		kind = specificKind
+	active = slices.DeleteFunc(active, func(k model.EventType) bool { return slices.Contains(cleared, k) })
+	if len(active) == 0 {
+		return nil
 	}
 	when, err := time.Parse(time.RFC3339, strings.TrimSpace(n.Message.Timestamp))
 	if err != nil {
 		when = time.Now()
 	}
-	event := model.Event{DeviceID: id, Type: kind, Timestamp: when}
+	events := make([]model.Event, len(active))
+	for i, category := range active {
+		events[i] = model.Event{DeviceID: id, Type: category, Timestamp: when}
+	}
 	// 只传递明确的数值通道号，忽略设备序列号、厂商令牌和原始 XML。
 	for _, item := range n.Message.Source {
 		switch strings.ToLower(strings.TrimSpace(item.Name)) {
 		case "channel", "channelid", "channelnumber", "videochannel":
 			if ch, err := strconv.ParseUint(strings.TrimSpace(item.Value), 10, 16); err == nil {
-				event.Data = map[string]any{"channel": int(ch)}
-				return event, true
+				for i := range events {
+					events[i].Data = map[string]any{"channel": int(ch)}
+				}
+				return events
 			}
 		}
 	}
-	return event, true
+	return events
 }
 
 func mapONVIFTopic(topic string) model.EventType {

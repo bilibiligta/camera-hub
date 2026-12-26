@@ -1036,7 +1036,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ========================================================================
-github.com/ghettovoice/gosip@v0.0.0-20260919124345-798b72cc95a2 / LICENSE
+github.com/ghettovoice/gosip@v0.0.0-20261219111846-a6de91233408 / LICENSE
 
 BSD 2-Clause License
 

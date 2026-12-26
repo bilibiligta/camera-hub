@@ -65,6 +65,16 @@ jobs:
           RENDER_GID=107 docker compose -f deploy/docker/docker-compose.yml -f deploy/docker/compose.ai.yml -f deploy/docker/compose.intel.yml config -q
       - name: Build HAOS Docker runtime
         run: docker buildx build --platform linux/amd64 --target runtime --load -t camera-hub-ci:runtime -f deploy/docker/Dockerfile .
+      - name: Verify default broadcast volume across container recreation
+        working-directory: deploy/docker
+        run: |
+          docker tag camera-hub-ci:runtime camera-hub-core:local
+          unset BROADCAST_PATH
+          probe() {
+            docker compose -p camera-hub-volume-test -f docker-compose.yml -f compose.native.yml run --rm --no-deps --entrypoint sh camera-hub -ec "$1"
+          }
+          probe 'test "$(id -u)" = 10001 && umask 077 && echo retained > /data/broadcast-media/probe'
+          probe 'test "$(cat /data/broadcast-media/probe)" = retained'
       - name: Build offline local cry service
         run: docker buildx build --platform linux/amd64 --load -t camera-hub-ci:ai -f deploy/docker/ai/Dockerfile deploy/docker/ai
       - name: Test local vision worker without a network

@@ -67,7 +67,7 @@ func TestONVIFShortLeaseRecovery(t *testing.T) {
 				}
 				if pulls == 1 {
 					// 固件首次拉取后才报告实际租期。
-					respondONVIF(w, "<PullMessagesResponse><TerminationTime>PT2S</TerminationTime></PullMessagesResponse>")
+					respondONVIF(w, `<PullMessagesResponse><TerminationTime>PT2S</TerminationTime><NotificationMessage><Topic>VideoSource/MotionAlarm</Topic><Message><Message><Data><SimpleItem Name="IsHuman" Value="true"/></Data></Message></Message></NotificationMessage></PullMessagesResponse>`)
 					return
 				}
 				var req struct {
@@ -130,9 +130,18 @@ func TestONVIFShortLeaseRecovery(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
+		// 故意保留第一轮的未读事件，确认消费时不会被算作重连后的新证据。
 		select {
 		case event, ok := <-events:
-			if !ok || event.Type != model.EventMotion || a.EventStatus() != "subscribed" || a.EventEpoch() != 1 {
+			if !ok || event.Type != model.EventHuman || event.Data["subscription_epoch"] != uint64(0) {
+				t.Fatal("buffered notification lost its original subscription epoch")
+			}
+		default:
+			t.Fatal("missing buffered notification")
+		}
+		select {
+		case event, ok := <-events:
+			if !ok || event.Type != model.EventMotion || event.Data["subscription_epoch"] != uint64(1) || a.EventStatus() != "subscribed" || a.EventEpoch() != 1 {
 				t.Fatal("replacement subscription did not reactivate")
 			}
 		default:

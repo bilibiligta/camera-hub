@@ -8,6 +8,7 @@ config.yaml
 deploy/docker/config/
 deploy/docker/record/
 deploy/docker/recordings/
+deploy/docker/broadcast-media/
 deploy/docker/models/
 **/*.onnx
 **/*.tflite

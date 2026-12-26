@@ -7,7 +7,10 @@
 // (Keepalive/Alarm) roots. Root elements follow GB/T 28181-2016 § 9.3.
 package manscdp
 
-import "encoding/xml"
+import (
+	"encoding/xml"
+	"strings"
+)
 
 // CmdType identifies a MANSCDP command (the CmdType XML element).
 // GB/T 28181-2016 § 9.3 encodes CmdType/SN as child elements — the attribute
@@ -342,18 +345,59 @@ func (m *DeviceControl) normalize() {
 
 // Alarm is a device-initiated alarm notification sent to the platform.
 type Alarm struct {
-	XMLName          xml.Name `xml:"Notify"`
-	CmdType          CmdType  `xml:"CmdType"`
-	SN               int      `xml:"SN"`
-	DeviceID         string   `xml:"DeviceID"`
-	AlarmPriority    string   `xml:"AlarmPriority"`
-	AlarmMethod      string   `xml:"AlarmMethod"`
-	AlarmTime        string   `xml:"AlarmTime"`
-	AlarmDescription string   `xml:"AlarmDescription"`
-	AlarmType        string   `xml:"AlarmType"`
+	XMLName          xml.Name    `xml:"Notify"`
+	CmdType          CmdType     `xml:"CmdType"`
+	SN               int         `xml:"SN"`
+	DeviceID         string      `xml:"DeviceID"`
+	AlarmPriority    string      `xml:"AlarmPriority"`
+	AlarmMethod      string      `xml:"AlarmMethod"`
+	AlarmTime        string      `xml:"AlarmTime"`
+	AlarmDescription string      `xml:"AlarmDescription"`
+	AlarmType        string      `xml:"AlarmType"`
+	Info             []AlarmInfo `xml:"Info,omitempty"`
+	Extra            []xml.Name  `xml:",any,omitempty"`
 	// Attribute-form aliases (see Catalog).
 	CmdTypeAttr CmdType `xml:"CmdType,attr,omitempty"`
 	SNAttr      int     `xml:"SN,attr,omitempty"`
+}
+
+// GB/T 28181-2022 A.2.5.3. Retain duplicates so contradictory declarations
+// cannot be silently converted into one positive video alarm.
+type AlarmInfo struct {
+	Types  []string `xml:"AlarmType"`
+	Params []struct {
+		Events []string   `xml:"EventType"`
+		Extra  []xml.Name `xml:",any,omitempty"`
+	} `xml:"AlarmTypeParam,omitempty"`
+	Extra []xml.Name `xml:",any,omitempty"`
+}
+
+// VideoAlarmType accepts only unambiguous standard notifications. In
+// particular, intrusion EventType 2 is leaving an area, not entering it.
+func (a Alarm) VideoAlarmType() string {
+	if strings.TrimSpace(a.AlarmMethod) != "5" || len(a.Info) != 1 {
+		return ""
+	}
+	for _, extra := range a.Extra {
+		if extra.Local != "Longitude" && extra.Local != "Latitude" {
+			return ""
+		}
+	}
+	info := a.Info[0]
+	if len(info.Types) != 1 || len(info.Extra) != 0 {
+		return ""
+	}
+	kind := strings.TrimSpace(info.Types[0])
+	if legacy := strings.TrimSpace(a.AlarmType); legacy != "" && legacy != kind {
+		return ""
+	}
+	if len(info.Params) != 0 {
+		p := info.Params[0]
+		if kind != "6" || len(info.Params) != 1 || len(p.Events) != 1 || strings.TrimSpace(p.Events[0]) != "1" || len(p.Extra) != 0 {
+			return ""
+		}
+	}
+	return kind
 }
 
 func (m *Broadcast) normalize() {

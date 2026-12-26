@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"camera-hub/internal/model"
@@ -59,12 +60,15 @@ func TestONVIFNotificationDataRefinesGenericTopic(t *testing.T) {
 			if err := xml.Unmarshal([]byte(payload), &notification); err != nil {
 				t.Fatal(err)
 			}
-			event, ok := notification.event("camera")
-			if ok != tt.ok {
-				t.Fatalf("event() ok = %t, want %t", ok, tt.ok)
+			events := notification.events("camera")
+			if !tt.ok {
+				if len(events) != 0 {
+					t.Fatalf("unexpected %d events", len(events))
+				}
+				return
 			}
-			if tt.ok && (event.DeviceID != "camera" || event.Type != tt.want) {
-				t.Fatalf("event() = %+v, want type %q", event, tt.want)
+			if len(events) != 1 || events[0].DeviceID != "camera" || events[0].Type != tt.want {
+				t.Fatalf("events() = %+v, want type %q", events, tt.want)
 			}
 		})
 	}
@@ -113,9 +117,80 @@ func TestONVIFMixedMotionFields(t *testing.T) {
 			if err := xml.Unmarshal([]byte(payload+"</Data></Message></Message></NotificationMessage>"), &n); err != nil {
 				t.Fatal(err)
 			}
-			if e, ok := n.event("camera"); ok != (tc.want != "") || e.Type != tc.want {
-				t.Fatalf("mixed notification gave %q, want %q", e.Type, tc.want)
+			events := n.events("camera")
+			if tc.want == "" && len(events) == 0 {
+				return
 			}
+			if len(events) != 1 || events[0].Type != tc.want {
+				t.Fatalf("mixed notification gave %+v, want %q", events, tc.want)
+			}
+		})
+	}
+}
+
+func TestONVIFPullMultipleClassifications(t *testing.T) {
+	for _, tc := range []struct {
+		name, topic, fields string
+		count               int
+		want                []model.EventType
+	}{
+		{"smart", "RuleEngine/CellMotionDetector/TpSmartEvent", "IsHuman=true IsPeople=1 IsIntrusion=1 IsLineCross=1", 1, []model.EventType{model.EventHuman, model.EventAreaIntrusion, model.EventLineCross}},
+		{"mixed", "VideoSource/MotionAlarm", "IsHuman=1 IsMotion=1 IsLoitering=1 IsSoundDetected=1 IsIntrusion=1 IsLineCross=1", 50, []model.EventType{model.EventHuman, model.EventMotion, model.EventLoiter, model.EventSound, model.EventAreaIntrusion, model.EventLineCross}},
+		{"cleared", "VideoSource/MotionAlarm", "IsHuman=1 IsLineCross=1 IsPeople=0", 1, []model.EventType{model.EventLineCross}},
+		{"specific", "RuleEngine/PeopleDetector/People", "IsIntrusion=0 IsPeople=1", 1, []model.EventType{model.EventHuman}},
+		{"inactive", "VideoSource/MotionAlarm", "IsHuman=1 IsLineCross=1 State=0", 1, nil},
+		{"burst", "VideoSource/MotionAlarm", "State=1", 50, []model.EventType{model.EventMotion}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				msg := "<NotificationMessage><Topic>" + tc.topic + `</Topic><Message><Message UtcTime="2026-12-25T12:00:00Z"><Source><SimpleItem Name="ChannelID" Value="7"/></Source><Data>`
+				for _, field := range strings.Fields(tc.fields) {
+					name, value, _ := strings.Cut(field, "=")
+					msg += fmt.Sprintf(`<SimpleItem Name="%s" Value="%s"/>`, name, value)
+				}
+				msg += "</Data></Message></Message></NotificationMessage>"
+				transport := onvifMemoryTransport(func(w http.ResponseWriter, r *http.Request, body string) {
+					switch {
+					case strings.Contains(body, "GetCapabilities"):
+						respondONVIF(w, "<GetCapabilitiesResponse/>")
+					case strings.Contains(body, getEventProperties):
+						respondONVIF(w, "<GetEventPropertiesResponse/>")
+					case strings.Contains(body, createPullPoint):
+						respondONVIF(w, "<CreatePullPointSubscriptionResponse><SubscriptionReference><Address>/pull</Address></SubscriptionReference></CreatePullPointSubscriptionResponse>")
+					case strings.Contains(body, pullMessages):
+						respondONVIF(w, "<PullMessagesResponse>"+strings.Repeat(msg, tc.count)+"</PullMessagesResponse>")
+					case strings.Contains(body, subscriptionManager+"UnsubscribeRequest"):
+						respondONVIF(w, "<UnsubscribeResponse/>")
+					default:
+						t.Error("unexpected SOAP operation")
+						http.NotFound(w, r)
+					}
+				})
+				a := NewONVIFAdapter(model.DeviceConfig{ID: "cam", ONVIFEndpoint: "camera.invalid"}, &http.Client{Transport: transport}, nil)
+				defer a.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				events, err := a.Events(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if a.EventStatus() != "subscribed" {
+					t.Fatal("pull failed")
+				}
+				cancel()
+				var got []model.EventType
+				for e := range events {
+					if e.DeviceID != "cam" || e.Data["channel"] != 7 || e.Timestamp.Format(time.RFC3339) != "2026-12-25T12:00:00Z" {
+						t.Fatal("lost event metadata")
+					}
+					e.Data["channel"] = 0
+					got = append(got, e.Type)
+				}
+				if !slices.Equal(got, slices.Repeat(tc.want, tc.count)) {
+					t.Fatalf("received %d events, expected %d", len(got), tc.count*len(tc.want))
+				}
+			})
 		})
 	}
 }
