@@ -19,6 +19,7 @@ import (
 	"camera-hub/internal/control"
 	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
+	"camera-hub/internal/protocol"
 	"github.com/mickeyzzc/gb28181-go/device"
 	"github.com/mickeyzzc/gb28181-go/manscdp"
 	"github.com/mickeyzzc/gb28181-go/psmux"
@@ -495,6 +496,84 @@ func TestBroadcastRejectsIncompatibleInvite(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("incompatible INVITE mistaken for missing INVITE")
+	}
+}
+
+func TestScheduledGBBroadcastLoopback(t *testing.T) {
+	for _, stop := range []string{"cancel", "safety"} {
+		t.Run(stop, func(t *testing.T) {
+			cam := loopback(t, "udp4")
+			cam.register()
+			cam.catalog()
+			audio := udpCameraSocket(t)
+			cfg := model.DeviceConfig{ID: "scheduled", Protocol: model.ProtocolGB28181, Enabled: true, GB28181Channel: testChannel, Capabilities: model.Capabilities{Talk: true}}
+			adapter := protocol.NewGB28181Adapter(cfg, nil, nil)
+			defer adapter.Close()
+			adapter.SetPlatform(cam.svc)
+			safety := control.NewSafetyState()
+			c := control.NewTalkController(map[string]protocol.Adapter{cfg.ID: adapter, "same-channel": adapter}, safety, model.SafetyConfig{}, nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			plain := context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+			if !errors.Is(adapter.Talk(plain, true), model.ErrUnauthorized) {
+				t.Fatal("broadcast mode alone must not grant authority")
+			}
+			var talk *control.ScheduledTalk
+			started := make(chan error, 1)
+			go func() {
+				var err error
+				talk, err = c.StartScheduled(ctx, cfg.ID, "broadcast-task:loopback")
+				started <- err
+			}()
+			cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
+			invite := cam.request("INVITE")
+			invite.ContentType = "application/sdp"
+			invite.Body = fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 8\r\na=recvonly\r\n", audio.LocalAddr().(*net.UDPAddr).Port)
+			cam.send(invite)
+			answer := cam.wait("", "m=audio")
+			ack := cam.request("ACK")
+			ack.CallID, ack.To, ack.RequestURI = invite.CallID, answer.To, invite.RequestURI
+			ack.CSeq = strings.Replace(invite.CSeq, "INVITE", "ACK", 1)
+			cam.send(ack)
+			if err := <-started; err != nil {
+				t.Fatal("scheduled handshake rejected")
+			}
+			defer c.StopScheduled(talk)
+			if _, err := c.StartScheduled(ctx, "same-channel", "broadcast-task:second"); !errors.Is(err, model.ErrConflict) {
+				t.Fatal("second alias took over a busy channel")
+			}
+			frame := bytes.Repeat([]byte{0x2a}, 160)
+			if !errors.Is(adapter.WriteTalkAudio(plain, frame), model.ErrUnauthorized) {
+				t.Fatal("unauthenticated audio accepted")
+			}
+			if err := c.WriteScheduled(ctx, talk, frame); err != nil {
+				t.Fatal("scheduled audio rejected")
+			}
+			audio.SetReadDeadline(time.Now().Add(time.Second))
+			pkt := make([]byte, 512)
+			n, err := audio.Read(pkt)
+			if err != nil || n != 172 || pkt[1]&127 != 8 || !bytes.Equal(pkt[12:n], frame) {
+				t.Fatal("missing scheduled RTP/PCMA")
+			}
+			want := error(context.Canceled)
+			if stop == "cancel" {
+				cancel()
+			} else {
+				safety.StopAll()
+				c.ForceStopAll()
+				want = model.ErrDisabled
+			}
+			if !errors.Is(c.WriteScheduled(t.Context(), talk, frame), want) {
+				t.Fatal("stopped task accepted audio")
+			}
+			c.StopScheduled(talk)
+			cam.wait("BYE", "")
+			cam.svc.talkMu.Lock()
+			defer cam.svc.talkMu.Unlock()
+			if len(cam.svc.broadcasts)+len(cam.svc.talks)+len(cam.svc.pendingVoice) != 0 {
+				t.Fatal("scheduled channel retained")
+			}
+		})
 	}
 }
 

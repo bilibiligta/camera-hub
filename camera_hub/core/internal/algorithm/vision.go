@@ -153,7 +153,7 @@ func analyzeVision(ctx context.Context, rd io.Reader, id string, cfg model.Algor
 				}
 			}
 		}
-		if n%2 != 0 || time.Now().Before(nextRetry) {
+		if (motion && n%2 != 0) || time.Now().Before(nextRetry) {
 			continue
 		}
 		available, scores, err := visionRequest(ctx, mask, frame)

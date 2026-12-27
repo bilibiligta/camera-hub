@@ -38,6 +38,9 @@
     else if (d.Protocol === 'gb28181') parts.push('国标平台接收告警');
     else if (!d.Capabilities?.Events) parts.push('未启用设备告警');
     else parts.push('订阅状态未知');
+    if (s.eventSubscriptionErrors?.[id]) parts.push(s.eventSubscriptionErrors[id]);
+    var epoch = s.eventSubscriptionEpochs?.[id];
+    if (Number.isInteger(epoch) && epoch > 0) parts.push('本次连接已重订 ' + epoch + ' 次');
     var topics = s.eventTopics?.[id], actual = s.nativeObserved?.[id];
     if (Array.isArray(topics) && topics.length) parts.push('设备声明 ' + labels(topics));
     if (Array.isArray(actual) && actual.length) parts.push('原生已收到 ' + labels(actual));

@@ -141,6 +141,7 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 	s.bus = gbsip.NewEventBus(64)
 	s.server.SetEventBus(s.bus)
 	s.devices.SetOfflineCallback(func(deviceID string) {
+		s.server.SuspendSubscriptions(deviceID)
 		diagnostics.Record("gb28181", "warn", "设备 "+deviceID+" SIP 心跳超时，已标记离线")
 		_ = s.store.MarkDeviceOffline(context.Background(), deviceID)
 		s.server.OnDeviceOffline(deviceID)
@@ -265,6 +266,7 @@ func (s *Service) stopLocked() error {
 	s.deleteStreams(registered...)
 
 	for _, dev := range s.devices.AllDevices() {
+		s.server.DropSubscriptions(dev.ID)
 		s.devices.Unregister(dev.ID)
 		_ = s.store.DeleteGB28181Device(context.Background(), dev.ID)
 	}
@@ -379,6 +381,18 @@ func (s *Service) beginOperation() bool {
 	}
 	s.active.Add(1)
 	return true
+}
+
+// AlarmSubscription 查询通道所属设备的 SIP 订阅状态，不点流或发起新请求。
+func (s *Service) AlarmSubscription(channelID string) (phase string, detail string) {
+	if !s.snapshotRunning() {
+		return "idle", "国标服务未运行"
+	}
+	deviceID, err := s.onlineChannel(channelID)
+	if err != nil {
+		return "idle", "设备离线或通道未登记"
+	}
+	return s.server.AlarmSubscription(deviceID)
 }
 
 func (s *Service) onlineChannel(channelID string) (string, error) {

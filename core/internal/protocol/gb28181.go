@@ -61,6 +61,20 @@ func newGB28181Adapter(cfg model.DeviceConfig, opts nativeOptions) *GB28181Adapt
 // Device 返回统一设备模型。
 func (a *GB28181Adapter) Device() *model.Device { return a.device }
 
+// MatchesBroadcastChannel 将服务端广播权限限定在该内置国标适配器绑定的单一通道。
+func (a *GB28181Adapter) MatchesBroadcastChannel(id string) bool {
+	return id != "" && a.channel == id && a.baseURL == ""
+}
+
+// AlarmSubscription reads the platform response, independently of whether
+// this camera has actually reported any recognized event.
+func (a *GB28181Adapter) AlarmSubscription() (string, string) {
+	if p, ok := a.local().(interface{ AlarmSubscription(string) (string, string) }); ok {
+		return p.AlarmSubscription(a.channel)
+	}
+	return "idle", ""
+}
+
 // playResponse 兼容常见媒体服务器返回字段。
 type playResponse struct {
 	StreamURL string `json:"stream_url"`

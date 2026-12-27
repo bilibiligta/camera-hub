@@ -85,7 +85,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			err = errors.New("国标对讲服务异常，已保护性恢复")
 		}
 	}()
-	if on {
+	if on && !control.IsScheduledBroadcast(ctx, id, true) {
 		if _, err := control.RequireHumanSession(ctx); err != nil {
 			return err
 		}
@@ -263,7 +263,8 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 			err = errors.New("国标音频服务异常，已保护性恢复")
 		}
 	}()
-	if _, err := control.RequireHumanSession(ctx); err != nil {
+	scheduled := control.IsScheduledBroadcast(ctx, id, false)
+	if _, err := control.RequireHumanSession(ctx); err != nil && !scheduled {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -304,7 +305,7 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 		}
 		return nil
 	}
-	if s.talks[id] != deviceID || !s.server.TalkStatusFor(id).Active {
+	if scheduled || s.talks[id] != deviceID || !s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
 	if err := s.server.WriteTalkAudio(id, alaw); err != nil {

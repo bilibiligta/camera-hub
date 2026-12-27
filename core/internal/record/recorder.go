@@ -222,6 +222,9 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		prefix: time.Now().Format("20060102_150405") + "_" + rand.Text()[:12] + "_"}
 	r.active[id] = item
 	previous := r.buffers[id]
+	if kind == "schedule" && previous != nil && r.finishingEventLocked(previous, time.Now()) {
+		previous = nil
+	}
 	delete(r.failures, id)
 	delete(r.audioWarnings, id)
 	r.mu.Unlock()
@@ -619,7 +622,8 @@ func (r *Recorder) Status(id string) Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if item := r.active[id]; item != nil {
-		return Status{Active: item.ready, Starting: !item.ready, Kind: item.kind, AudioWarning: r.audioWarnings[id]}
+		b := r.buffers[id]
+		return Status{Active: item.ready, Starting: !item.ready, Kind: item.kind, AudioWarning: r.audioWarnings[id], EventPending: b != nil && !b.trigger.IsZero()}
 	}
 	if b := r.buffers[id]; b != nil {
 		return Status{Buffering: true, BufferedSeconds: b.seconds, EventPending: !b.trigger.IsZero(), Partial: b.partial, Failure: r.failures[id], AudioWarning: r.audioWarnings[id]}

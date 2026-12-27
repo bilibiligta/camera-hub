@@ -45,6 +45,15 @@ func (r *Recorder) bufferAllowedLocked(p model.RecordingPlan, now time.Time) boo
 		!r.allowedLocked(p.DeviceID, "schedule", now) && (!p.Audio || p.TemporaryAudio || r.config.Audio)
 }
 
+// 定时任务按时启动。已触发的窗口只保留原定尾段，不延长、也不新开缓存。
+func (r *Recorder) finishingEventLocked(b *eventBuffer, now time.Time) bool {
+	id := b.plan.DeviceID
+	active := r.active[id]
+	return !b.trigger.IsZero() && (active == nil || active.kind == "schedule") &&
+		r.allowedLocked(id, "schedule", now) && r.allowedLocked(id, "motion", now) &&
+		(!b.plan.Audio || b.plan.TemporaryAudio || r.config.Audio)
+}
+
 // 避免为旧版默认允许事件录像的计划静默启动持续取流。仅显式选择预录的设备建立缓存。
 func (r *Recorder) refreshBuffers(parent context.Context) {
 	now := time.Now()
@@ -56,7 +65,7 @@ func (r *Recorder) refreshBuffers(parent context.Context) {
 	var wait []<-chan struct{}
 	for id, b := range r.buffers {
 		p, exists := r.plans[id]
-		if !exists || parent == nil || parent.Err() != nil || !r.bufferAllowedLocked(p, now) ||
+		if !exists || parent == nil || parent.Err() != nil || (!r.bufferAllowedLocked(p, now) && !r.finishingEventLocked(b, now)) ||
 			p.DefaultEventWindow() != b.plan || b.base != r.config.Dir {
 			b.cancel()
 			wait = append(wait, b.done)
@@ -137,6 +146,9 @@ func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, lates
 		b.start = origin.Add(end)
 	} else {
 		b.trigger = time.Time{}
+		if item := r.active[b.plan.DeviceID]; item != nil && item.kind == "schedule" {
+			b.cancel()
+		}
 	}
 	r.mu.Unlock()
 	return min(cutoff, end), nil
@@ -246,8 +258,17 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 			if !watch.Stop() {
 				return errVideoStalled
 			}
-			if err := archiveWindow(run, tmp, dir, parts, from, end, origin.Add(from)); err != nil {
+			name, err := archiveWindow(run, tmp, dir, parts, from, end, origin.Add(from))
+			if err != nil {
 				return err
+			}
+			if p.Audio {
+				warning := archiveAudioWarning(dir, name)
+				r.mu.Lock()
+				if r.buffers[id] == b && r.active[id] == nil && r.plans[id].Audio {
+					r.audioWarnings[id] = warning
+				}
+				r.mu.Unlock()
 			}
 			watch.Reset(recordVideoTimeout)
 			InvalidateStorageUsage(b.base, dir)
@@ -266,7 +287,7 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 	return errVideoStalled
 }
 
-func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from, to time.Duration, stamp time.Time) error {
+func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from, to time.Duration, stamp time.Time) (string, error) {
 	var list strings.Builder
 	var offset time.Duration
 	for _, p := range parts {
@@ -274,7 +295,7 @@ func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from
 			continue
 		}
 		if !partName.MatchString(p.name) {
-			return model.ErrUnsupported
+			return "", model.ErrUnsupported
 		}
 		if list.Len() == 0 {
 			offset = max(0, from-p.from)
@@ -282,11 +303,11 @@ func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from
 		fmt.Fprintf(&list, "file '%s'\nduration %.6f\n", p.name, (p.to - p.from).Seconds())
 	}
 	if list.Len() == 0 || to <= from {
-		return errors.New("预录分片为空")
+		return "", errors.New("预录分片为空")
 	}
 	listFile := filepath.Join(tmp, "window.ffconcat")
 	if err := os.WriteFile(listFile, []byte(list.String()), 0600); err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(listFile)
 	job, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -297,15 +318,15 @@ func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from
 		"-c", "copy", "-movflags", "+faststart", "window.mp4")
 	cmd.Dir, cmd.Env = tmp, recordEnv()
 	if err := cmd.Run(); err != nil {
-		return errors.New("无法合并事件录像")
+		return "", errors.New("无法合并事件录像")
 	}
 	if err := job.Err(); err != nil {
-		return err
+		return "", err
 	}
 	path := filepath.Join(tmp, "window.mp4")
 	if err := os.Chmod(path, 0600); err != nil {
-		return err
+		return "", err
 	}
 	name := stamp.Format("20060102_150405") + "_" + rand.Text()[:12] + "_000000.mp4"
-	return os.Rename(path, filepath.Join(dir, name))
+	return name, os.Rename(path, filepath.Join(dir, name))
 }

@@ -614,6 +614,14 @@ test('设备订阅状态独立刷新，不打断已选筛选条件', async () =>
     assert.ok(b.el('events-observed').innerHTML.includes(label));
     assert.doesNotMatch(b.el('events-feed').innerHTML,/ONVIF 设备上报/);
   }
+  b.algorithm.subscriptions = {one:'retrying'};
+  b.algorithm.subscription_errors = {one:'设备拒绝告警订阅（SIP 403）'};
+  b.algorithm.subscription_epochs = {one:3};
+  await b.poll();
+  assert.match(b.el('events-observed').innerHTML,/SIP 403.*重订 3 次/);
+  b.algorithm.subscription_epochs = {one:4};
+  await b.poll();
+  assert.match(b.el('events-observed').innerHTML,/重订 4 次/);
   assert.equal(b.renders,count);
 });
 

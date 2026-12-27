@@ -7,6 +7,7 @@ go 1.26.0
 toolchain go1.26.6
 
 require (
+	github.com/abema/go-mp4 v1.8.0
 	github.com/google/uuid v1.6.0
 	github.com/mickeyzzc/gb28181-go v0.16.2
 	github.com/pion/logging v0.2.4
@@ -14,7 +15,6 @@ require (
 )
 
 require (
-	github.com/abema/go-mp4 v1.8.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect
 	github.com/pion/dtls/v3 v3.1.16 // indirect

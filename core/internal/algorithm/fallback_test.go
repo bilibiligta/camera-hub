@@ -25,6 +25,60 @@ type reconnectingSource struct {
 	epoch atomic.Uint64
 }
 
+func TestNativeMotionProofSurvivesRoutineSync(t *testing.T) {
+	t.Setenv("CAMERA_HUB_VISION_SOCKET", "configured")
+	synctest.Test(t, func(t *testing.T) {
+		reg, _ := activeRegistry(t)
+		reg.SetEnabledInternal(true)
+		cfg := selectedFallback(t, `{}`)
+		inputs := make(map[string]Input)
+		var first *reconnectingSource
+		for i := range 5 {
+			id := fmt.Sprintf("cam%d", i)
+			s := &reconnectingSource{fakeSource: camera(id, model.ProtocolONVIF)}
+			if i == 0 {
+				first = s
+			}
+			inputs[id] = Input{Device: s.Device(), Adapter: s, Relay: s}
+			cfg.Targets[id] = []string{"local-human", "local-motion", "local-sound"}
+		}
+		out := make(chan model.Event, 64)
+		syncJobs := func() {
+			reg.Sync(t.Context(), inputs, cfg, out)
+			synctest.Wait()
+		}
+		syncJobs()
+		if reg.Scheduled() != 15 || first.registrationCount() != 2 {
+			t.Fatal("expected one video job and one audio job per camera")
+		}
+		for range 54 {
+			first.sendEvent(model.Event{Type: model.EventMotion, Data: map[string]any{"subscription_epoch": uint64(0)}})
+			synctest.Wait()
+			syncJobs()
+			observed, local := reg.Coverage()
+			if !slices.Equal(observed["cam0"], []model.EventType{model.EventMotion}) ||
+				!slices.Equal(local["cam0"], []string{"local-human", "local-sound"}) || len(local["cam1"]) != 3 {
+				t.Fatal("routine sync lost native proof or affected another camera")
+			}
+		}
+		if len(out) != 54 || first.subscriptionCount() != 1 || first.exitCount() != 1 {
+			t.Fatal("stable motion notifications restarted jobs")
+		}
+		first.epoch.Add(1)
+		if epochs := reg.NativeEpochs(); len(epochs) != 5 || epochs["cam0"] != 1 || epochs["cam1"] != 0 {
+			t.Fatal("subscription generations missing")
+		}
+		if !reg.RefreshCoverage() {
+			t.Fatal("reading epochs hid reconnect")
+		}
+		syncJobs()
+		observed, local := reg.Coverage()
+		if len(observed) != 0 || len(local["cam0"]) != 3 {
+			t.Fatal("reconnection did not restore motion")
+		}
+	})
+}
+
 func (s *reconnectingSource) EventEpoch() uint64 { return s.epoch.Load() }
 
 type statusSource struct {

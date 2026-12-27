@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,11 @@ import (
 	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
+)
+
+var (
+	ErrScheduledOpen   = errors.New("广播音频通道未建立")
+	ErrScheduledClosed = errors.New("广播音频通道已中断")
 )
 
 // 本文件落实 v1.7.32「服务端定时广播执行器」所需的进程内特权入口。
@@ -38,6 +44,28 @@ type ScheduledTalk struct {
 	deviceID   string
 	owner      string
 	state      *talkState
+	task       context.Context
+}
+
+type scheduledBroadcastKey struct{}
+
+// IsScheduledBroadcast 只认可已占用对应设备控制锁的国标广播。
+// 不签发人工管理员身份。启动与写帧分开检查，任务取消或释放后旧上下文失效。
+func IsScheduledBroadcast(ctx context.Context, channel string, opening bool) bool {
+	t, _ := ctx.Value(scheduledBroadcastKey{}).(*ScheduledTalk)
+	if t == nil || t.task.Err() != nil || ctx.Err() != nil || ctx.Value(model.TalkModeKey{}) != model.TalkBroadcast {
+		return false
+	}
+	c := t.controller
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.active[t.deviceID]
+	if st == nil || st != t.state || st.sessionID != t.owner || st.pending != opening || !c.safety.TalkEnabled() ||
+		(!st.expiresAt.IsZero() && !time.Now().Before(st.expiresAt)) {
+		return false
+	}
+	gb, ok := st.adapter.(*protocol.GB28181Adapter)
+	return ok && gb.MatchesBroadcastChannel(channel)
 }
 
 // DeviceID 返回通道对应的设备标识，供上层写失败明细。
@@ -53,6 +81,9 @@ func (t *ScheduledTalk) DeviceID() string {
 // 返回 model.ErrConflict 表示设备正被人工会话占用（调用方应跳过该设备并记失败明细）；
 // 返回 model.ErrDisabled 表示被安全态拒绝；返回 model.ErrNotFound/ErrUnsupported 表示设备不可用。
 func (c *TalkController) StartScheduled(ctx context.Context, deviceID, owner string) (*ScheduledTalk, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	deviceID = strings.TrimSpace(deviceID)
 	owner = strings.TrimSpace(owner)
 	if deviceID == "" || owner == "" {
@@ -85,40 +116,55 @@ func (c *TalkController) StartScheduled(ctx context.Context, deviceID, owner str
 	openCtx, cancel := context.WithTimeout(ctx, ScheduledTalkOpenTimeout)
 	state := &talkState{adapter: adapter, sessionID: owner, pending: true, cancel: cancel, continuous: true}
 	c.mu.Lock()
-	if !c.safety.TalkEnabled() || c.lookup(deviceID) != adapter {
+	enabled := c.safety.TalkEnabled()
+	if !enabled || c.lookup(deviceID) != adapter {
 		c.mu.Unlock()
 		cancel()
 		c.control.releaseTalk(deviceID, true)
-		return nil, model.ErrDisabled
+		if !enabled {
+			return nil, model.ErrDisabled
+		}
+		return nil, model.ErrNotFound
 	}
 	c.active[deviceID] = state
 	c.mu.Unlock()
 
 	mode := model.TalkAuto
+	talk := &ScheduledTalk{controller: c, deviceID: deviceID, owner: owner, state: state, task: ctx}
 	if adapter.Device().Protocol == model.ProtocolGB28181 {
 		mode = model.TalkBroadcast
+		openCtx = context.WithValue(openCtx, scheduledBroadcastKey{}, talk)
 	}
 	err := adapter.Talk(context.WithValue(openCtx, model.TalkModeKey{}, mode), true)
+	conflict := errors.Is(err, model.ErrConflict)
+	c.mu.Lock()
 	if err == nil {
 		err = openCtx.Err()
 	}
 	cancel()
-	c.mu.Lock()
 	state.pending = false
-	if err != nil || !c.safety.TalkEnabled() || ctx.Err() != nil {
+	switch {
+	case !c.safety.TalkEnabled():
+		err = model.ErrDisabled
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case errors.Is(err, model.ErrDisabled):
+		err = ErrScheduledOpen
+	}
+	if err != nil {
 		delete(c.active, deviceID)
 		c.mu.Unlock()
-		endTalk(adapter)
-		c.control.releaseTalk(deviceID, true)
-		if err != nil {
-			return nil, err
+		// 同一设备可能有重复别名。通道冲突时不能挂断先前占用者。
+		if !conflict {
+			endTalk(adapter)
 		}
-		return nil, model.ErrDisabled
+		c.control.releaseTalk(deviceID, true)
+		return nil, err
 	}
 	c.armIdleTimer(deviceID, state)
 	diagnostics.RecordAction(diagnostics.ActionBroadcastStart)
 	c.mu.Unlock()
-	return &ScheduledTalk{controller: c, deviceID: deviceID, owner: owner, state: state}, nil
+	return talk, nil
 }
 
 // WriteScheduled 写入一帧 A-law 音频。
@@ -131,28 +177,44 @@ func (c *TalkController) WriteScheduled(ctx context.Context, talk *ScheduledTalk
 	if len(alaw) == 0 || len(alaw) > 1600 || len(alaw)%scheduledTalkFrameBytes != 0 {
 		return model.ErrUnsupported
 	}
+	st := talk.state
+	st.writeMu.Lock()
+	defer st.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := talk.task.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
-	st := c.active[talk.deviceID]
-	if st == nil || st != talk.state || st.sessionID != talk.owner || st.pending ||
-		(!st.expiresAt.IsZero() && time.Now().After(st.expiresAt)) || !c.safety.TalkEnabled() {
+	if !c.safety.TalkEnabled() {
 		c.mu.Unlock()
 		return model.ErrDisabled
+	}
+	if c.active[talk.deviceID] != st || st.sessionID != talk.owner || st.pending ||
+		(!st.expiresAt.IsZero() && time.Now().After(st.expiresAt)) {
+		c.mu.Unlock()
+		return ErrScheduledClosed
 	}
 	sink, ok := st.adapter.(protocol.TalkAudioWriter)
 	c.mu.Unlock()
 	if !ok {
 		return model.ErrUnsupported
 	}
-	st.writeMu.Lock()
-	defer st.writeMu.Unlock()
-	c.mu.Lock()
-	active := c.active[talk.deviceID] == st && !st.pending && c.safety.TalkEnabled() &&
-		(st.expiresAt.IsZero() || !time.Now().After(st.expiresAt))
-	c.mu.Unlock()
-	if !active {
-		return model.ErrDisabled
+	if st.adapter.Device().Protocol == model.ProtocolGB28181 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
+		ctx = context.WithValue(ctx, scheduledBroadcastKey{}, talk)
 	}
 	if err := sink.WriteTalkAudio(ctx, alaw); err != nil {
+		if !c.safety.TalkEnabled() {
+			return model.ErrDisabled
+		}
+		if errors.Is(err, model.ErrDisabled) || errors.Is(err, model.ErrConflict) {
+			return ErrScheduledClosed
+		}
 		return err
 	}
 	// 只有同一通道仍在生效时才续期空闲看门狗，避免为已释放的通道续命。

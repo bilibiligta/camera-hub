@@ -108,8 +108,14 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 	}
 	args := []string{"-nostdin", "-loglevel", "error", "-filter_threads", "1", "-rtsp_transport", "tcp", "-timeout", "15000000", "-fflags", "+discardcorrupt", "-threads", "1", "-allowed_media_types"}
 	if visionMask(detector) != 0 {
+		// 只有移动检测使用全部 2 fps。纯视觉任务在缩放前保留原来的偶数帧，
+		// 避免转换及跨进程复制随后会丢弃的 BGR 数据。
+		sampling := "fps=2,"
+		if !slices.Contains(strings.Split(detector, ","), "local-motion") {
+			sampling += "framestep=2,"
+		}
 		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf",
-			"fps=2,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=bgr24",
+			sampling+"scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=bgr24",
 			"-threads", "1", "-f", "rawvideo", "pipe:1"), nil
 	}
 	switch detector {

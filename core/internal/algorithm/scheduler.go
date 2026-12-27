@@ -342,6 +342,22 @@ func (r *Registry) RefreshCoverage() bool {
 	return changed
 }
 
+// NativeEpochs 只读适配器的当前订阅代次。数值只在同一适配器及通道生命周期内可比。
+func (r *Registry) NativeEpochs() map[string]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	epochs := make(map[string]uint64)
+	for key, j := range r.jobs {
+		if key.kind != deviceEvents || j.ctx.Err() != nil {
+			continue
+		}
+		if provider, ok := j.spec.events.(interface{ EventEpoch() uint64 }); ok {
+			epochs[key.id] = provider.EventEpoch()
+		}
+	}
+	return epochs
+}
+
 // Coverage 分开报告本次订阅实际收到的类型、本地已调度的模型。
 // 已调度不说明取流、解码或推理一定成功。
 func (r *Registry) Coverage() (map[string][]model.EventType, map[string][]string) {

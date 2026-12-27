@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,33 @@ import (
 
 	"camera-hub/internal/model"
 )
+
+func TestVisionFrameStepMatchesMixedVideo(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("FFmpeg unavailable")
+	}
+	render := func(name string) []byte {
+		args, err := analysisArgs("rtsp://localhost/test", "test", name)
+		if err != nil {
+			t.Fatal("invalid analysis arguments")
+		}
+		filter := args[slices.Index(args, "-vf")+1]
+		raw, err := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", "testsrc2=size=960x540:rate=20:duration=3", "-vf", filter, "-threads", "1", "-f", "rawvideo", "pipe:1").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	mixed, solo := render("local-human,local-motion"), render("local-human")
+	if len(mixed) != 6*visionFrameBytes || len(solo) != 3*visionFrameBytes {
+		t.Fatalf("unexpected sampling: %d, %d", len(mixed), len(solo))
+	}
+	for i := range 3 {
+		if !bytes.Equal(mixed[2*i*visionFrameBytes:(2*i+1)*visionFrameBytes], solo[i*visionFrameBytes:(i+1)*visionFrameBytes]) {
+			t.Fatal("vision model would receive a different sample")
+		}
+	}
+}
 
 func TestAnalyzeFrames(t *testing.T) {
 	const size = 160 * 90

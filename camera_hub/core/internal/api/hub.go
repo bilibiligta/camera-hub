@@ -836,6 +836,14 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 	topics := make(map[string][]model.EventType)
 	h.mu.RLock()
 	for id, adapter := range h.adapters {
+		if gb, ok := adapter.(*protocol.GB28181Adapter); ok {
+			phase, detail := gb.AlarmSubscription()
+			subscriptions[id] = phase
+			if detail != "" {
+				failures[id] = detail
+			}
+			continue
+		}
 		if provider, ok := adapter.(interface{ EventFailure() string }); ok {
 			if stage := provider.EventFailure(); stage != "" {
 				failures[id] = stage
@@ -861,6 +869,7 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 		"scheduled":           h.algorithms.Scheduled(),
 		"subscriptions":       subscriptions,
 		"subscription_errors": failures,
+		"subscription_epochs": h.algorithms.NativeEpochs(),
 		"event_topics":        topics,
 		"native_observed":     native,
 		"local_scheduled":     local,

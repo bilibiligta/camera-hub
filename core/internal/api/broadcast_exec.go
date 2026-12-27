@@ -592,6 +592,12 @@ func broadcastExecDeviceReason(err error) string {
 		return "设备被人工会话占用，已跳过"
 	case errors.Is(err, model.ErrDisabled):
 		return "安全态已停用"
+	case errors.Is(err, control.ErrScheduledOpen):
+		return "音频通道未建立"
+	case errors.Is(err, control.ErrScheduledClosed):
+		return "音频通道已中断"
+	case errors.Is(err, model.ErrUnauthorized):
+		return "广播授权被拒绝"
 	case errors.Is(err, model.ErrNotFound):
 		return "设备不存在或已停用"
 	case errors.Is(err, model.ErrUnsupported):

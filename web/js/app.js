@@ -148,6 +148,7 @@
     patch.cryAvailable = !!config.cry_available;
     patch.eventSubscriptions = config.subscriptions || {};
     patch.eventSubscriptionErrors = config.subscription_errors || {};
+    patch.eventSubscriptionEpochs = config.subscription_epochs || {};
     patch.eventTopics = config.event_topics || {};
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
     CH.store.updateSettings(patch);
@@ -388,9 +389,10 @@
     if (CH.auth.state.role !== 'event' && page === 'events') {
       tasks.push(api.loadAlgorithms().then(function (data) {
         if (!current() || CH.router.currentView() !== page || !data) return;
-        var statuses = data.subscriptions || {}, topics = data.event_topics || {}, failures = data.subscription_errors || {};
-        if (JSON.stringify(failures) !== JSON.stringify(CH.store.state.settings.eventSubscriptionErrors || {}) || JSON.stringify(topics) !== JSON.stringify(CH.store.state.settings.eventTopics || {}) || JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
-          CH.store.updateSettings({eventSubscriptions: statuses, eventTopics: topics, eventSubscriptionErrors: failures});
+        var coverage = {eventSubscriptions:data.subscriptions || {},eventTopics:data.event_topics || {},
+          eventSubscriptionErrors:data.subscription_errors || {},eventSubscriptionEpochs:data.subscription_epochs || {}};
+        if (Object.keys(coverage).some(key => JSON.stringify(coverage[key]) !== JSON.stringify(CH.store.state.settings[key] || {}))) {
+          CH.store.updateSettings(coverage);
         }
       }));
     }
@@ -405,6 +407,7 @@
         if (safety.automation_enabled !== settings.automationEnabled) patch.automationEnabled = !!safety.automation_enabled;
         if (algorithm.scheduled !== settings.algorithmScheduled) patch.algorithmScheduled = algorithm.scheduled;
         var coverage = {eventSubscriptions: algorithm.subscriptions || {}, eventTopics: algorithm.event_topics || {},
+          eventSubscriptionErrors:algorithm.subscription_errors || {},eventSubscriptionEpochs:algorithm.subscription_epochs || {},
           nativeObserved: algorithm.native_observed || {}, localScheduled: algorithm.local_scheduled || {},
           algorithmPaused: algorithm.paused || '', cryAvailable: !!algorithm.cry_available,
           visionAvailable: algorithm.vision_available || {}};

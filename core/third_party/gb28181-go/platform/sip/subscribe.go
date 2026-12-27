@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ghettovoice/gosip/sip"
@@ -23,7 +24,9 @@ import (
 const subscribeRefreshFraction = 80
 
 // subCheckInterval is how often the refresh loop scans for due subscriptions.
-const subCheckInterval = 30 * time.Second
+const subCheckInterval = time.Second
+const subRetryDelay = 30 * time.Second
+const alarmAnswerTimeout = 10 * time.Second
 
 // maxAlarmsPerDevice / maxPositionsPerDevice bound the in-memory rings
 // exposed via the REST API (latest first).
@@ -34,10 +37,13 @@ const (
 
 // gbSubscription tracks one active SUBSCRIBE (device + subject).
 type gbSubscription struct {
-	deviceID  string
-	subject   manscdp.CmdType
-	expires   time.Duration
-	refreshAt time.Time
+	deviceID      string
+	subject       manscdp.CmdType
+	expires       time.Duration
+	refreshAt     time.Time
+	validUntil    time.Time
+	phase, detail string
+	retired       chan struct{}
 }
 
 // subscriptionSubjects returns the configured subjects for a device.
@@ -67,31 +73,41 @@ func (s *Server) subscribeExpires() time.Duration {
 // Called on REGISTER (and re-REGISTER) — the refresh loop keeps them alive.
 func (s *Server) subscribeDevice(deviceID string) {
 	for _, subject := range s.subscriptionSubjects() {
-		if err := s.sendSubscribe(deviceID, subject); err != nil {
-			slog.Debug("gb28181: subscribe failed", "device", deviceID, "subject", subject, "error", err)
+		if err := s.sendSubscribe(deviceID, subject, nil); err != nil {
+			slog.Debug("gb28181: subscribe failed", "subject", subject)
 		}
 	}
 }
 
-// sendSubscribe sends one SIP SUBSCRIBE with the MANSCDP body and Expires
-// header, and records the refresh deadline. Fire-and-forget: devices answer
-// 200 (or 481 on expiry — the refresh loop re-subscribes either way).
-func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType) error {
-	s.mu.Lock()
-	srv := s.gosipSrv
-	s.mu.Unlock()
-	if srv == nil {
-		return fmt.Errorf("gb28181: SIP server not started")
-	}
+// Every REGISTER and refresh owns a distinct transaction. Reserve the new
+// generation before sending, and discard refresh work queued before a reconnect.
+func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previous *gbSubscription) error {
 	dev, ok := s.deviceMgr.Device(deviceID)
-	if !ok {
-		return fmt.Errorf("gb28181: device %q not registered", deviceID)
+	if !ok || dev.Status.Load() != platform.DeviceOnline {
+		return platform.ErrDeviceOffline
 	}
 	dev.Mu.RLock()
 	netAddr := dev.NetAddr
 	dev.Mu.RUnlock()
 
 	expires := s.subscribeExpires()
+	sub := &gbSubscription{deviceID: deviceID, subject: subject, expires: expires, retired: make(chan struct{}), phase: "connecting", detail: "等待告警订阅应答"}
+	key := deviceID + "|" + string(subject)
+	s.subMu.Lock()
+	old := s.subscriptions[key]
+	current, registered := s.deviceMgr.Device(deviceID)
+	if (previous != nil && old != previous) || !registered || current != dev || dev.Status.Load() != platform.DeviceOnline {
+		s.subMu.Unlock()
+		return nil
+	}
+	if old != nil {
+		close(old.retired)
+		if old.phase == "subscribed" {
+			sub.detail = "等待告警续订应答"
+		}
+	}
+	s.subscriptions[key] = sub
+	s.subMu.Unlock()
 	body, err := manscdp.Encode(manscdp.Subscribe{
 		CmdType:  subject,
 		SN:       int(time.Now().UnixNano() % 100000),
@@ -99,27 +115,96 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType) error {
 		Interval: 5, // MobilePosition report period (s); ignored otherwise
 	})
 	if err != nil {
+		s.finishSubscription(sub, nil, "告警订阅请求生成失败")
 		return err
 	}
 
 	serverHost := s.localIPFor(netAddr)
 	eventHdr := &sip.GenericHeader{HeaderName: "Event", Contents: string(subject)}
 	expHdr := sip.Expires(int(expires.Seconds()))
-	if err := s.sendRequestTo(sip.SUBSCRIBE, deviceID, netAddr, serverHost,
-		eventHdr, &expHdr, "Application/MANSCDP+xml", string(body)); err != nil {
+	tx, err := s.sendRequestTo(sip.SUBSCRIBE, deviceID, netAddr, serverHost,
+		eventHdr, &expHdr, "Application/MANSCDP+xml", string(body))
+	if err != nil {
+		s.finishSubscription(sub, nil, "告警订阅发送失败")
 		return err
 	}
-
-	s.subMu.Lock()
-	s.subscriptions[deviceID+"|"+string(subject)] = &gbSubscription{
-		deviceID:  deviceID,
-		subject:   subject,
-		expires:   expires,
-		refreshAt: time.Now().Add(expires * subscribeRefreshFraction / 100),
+	if subject == manscdp.CmdAlarm {
+		go s.awaitAlarmAnswer(sub, tx.Responses())
+	} else {
+		s.subMu.Lock()
+		sub.refreshAt = time.Now().Add(expires * subscribeRefreshFraction / 100)
+		s.subMu.Unlock()
 	}
-	s.subMu.Unlock()
-	slog.Debug("gb28181: SUBSCRIBE sent", "device", deviceID, "subject", subject, "expires", expires)
 	return nil
+}
+
+func (s *Server) awaitAlarmAnswer(sub *gbSubscription, responses <-chan sip.Response) {
+	timeout := time.NewTimer(alarmAnswerTimeout)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-sub.retired:
+			return
+		case <-timeout.C:
+			s.finishSubscription(sub, nil, "告警订阅应答超时")
+			return
+		case resp, ok := <-responses:
+			if !ok {
+				s.finishSubscription(sub, nil, "告警订阅未收到最终应答")
+				return
+			}
+			if resp.IsProvisional() {
+				continue
+			}
+			s.finishSubscription(sub, resp, "")
+			return
+		}
+	}
+}
+
+func (s *Server) finishSubscription(sub *gbSubscription, resp sip.Response, detail string) {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if s.subscriptions[sub.deviceID+"|"+string(sub.subject)] != sub || sub.phase != "connecting" {
+		return
+	}
+	now := time.Now()
+	sub.phase, sub.detail, sub.refreshAt = "retrying", detail, now.Add(subRetryDelay)
+	if resp == nil {
+		return
+	}
+	code := resp.StatusCode()
+	if !resp.IsSuccess() {
+		sub.detail = fmt.Sprintf("设备拒绝告警订阅（SIP %d）", code)
+		return
+	}
+	if h := resp.GetHeaders("Expires"); len(h) > 0 {
+		seconds, err := strconv.ParseUint(strings.TrimSpace(h[0].Value()), 10, 32)
+		if err != nil || seconds == 0 {
+			sub.detail = fmt.Sprintf("告警订阅有效期无效（SIP %d）", code)
+			return
+		}
+		sub.expires = min(sub.expires, time.Duration(seconds)*time.Second)
+	}
+	sub.validUntil = now.Add(sub.expires)
+	sub.refreshAt = now.Add(sub.expires / 100 * subscribeRefreshFraction)
+	sub.phase, sub.detail = "subscribed", fmt.Sprintf("设备已接受告警订阅（SIP %d）", code)
+}
+
+func (s *Server) AlarmSubscription(deviceID string) (string, string) {
+	if !s.cfg.AlarmSubscriptionOn() {
+		return "idle", "告警订阅未启用"
+	}
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	sub := s.subscriptions[deviceID+"|"+string(manscdp.CmdAlarm)]
+	if sub == nil {
+		return "idle", "尚未发起告警订阅"
+	}
+	if sub.phase == "subscribed" && !time.Now().Before(sub.validUntil) {
+		return "retrying", "告警订阅已到期"
+	}
+	return sub.phase, sub.detail
 }
 
 // subscribeLoop renews subscriptions before they expire until ctx cancels.
@@ -135,7 +220,7 @@ func (s *Server) subscribeLoop(ctx context.Context) {
 			s.subMu.Lock()
 			var due []*gbSubscription
 			for _, sub := range s.subscriptions {
-				if now.After(sub.refreshAt) {
+				if !sub.refreshAt.IsZero() && !now.Before(sub.refreshAt) {
 					due = append(due, sub)
 				}
 			}
@@ -145,19 +230,40 @@ func (s *Server) subscribeLoop(ctx context.Context) {
 				if !ok || dev.Status.Load() != platform.DeviceOnline { // offline: re-REGISTER resubscribes
 					continue
 				}
-				if err := s.sendSubscribe(sub.deviceID, sub.subject); err != nil { //nolint:contextcheck // gosip request path carries no ctx; localIPFor's probe dial is packetless
-					slog.Debug("gb28181: subscription refresh failed", "device", sub.deviceID, "subject", sub.subject, "error", err)
+				if err := s.sendSubscribe(sub.deviceID, sub.subject, sub); err != nil {
+					slog.Debug("gb28181: subscription refresh failed", "subject", sub.subject)
 				}
 			}
 		}
 	}
 }
 
+// SuspendSubscriptions retires outstanding transactions on heartbeat loss.
+// A device may come back via Keepalive without issuing another REGISTER.
+func (s *Server) SuspendSubscriptions(deviceID string) {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	for key, sub := range s.subscriptions {
+		if sub.deviceID != deviceID {
+			continue
+		}
+		close(sub.retired)
+		s.subscriptions[key] = &gbSubscription{
+			deviceID: deviceID, subject: sub.subject, phase: "idle", detail: "设备离线",
+			refreshAt: time.Now(), retired: make(chan struct{}),
+		}
+	}
+}
+
+// DropSubscriptions removes pending work on server shutdown.
+func (s *Server) DropSubscriptions(deviceID string) { s.unsubscribeDevice(deviceID) }
+
 // unsubscribeDevice drops a device's subscriptions (unregister / teardown).
 func (s *Server) unsubscribeDevice(deviceID string) {
 	s.subMu.Lock()
 	for key, sub := range s.subscriptions {
 		if sub.deviceID == deviceID {
+			close(sub.retired)
 			delete(s.subscriptions, key)
 		}
 	}
@@ -289,21 +395,21 @@ func (s *Server) GB28181Positions(deviceID string) []platform.GBPosition {
 // sendRequestTo assembles and sends a request to a device, mirroring
 // SendMessage's addressing but with a configurable method and extra headers
 // (SUBSCRIBE needs Event + Expires). contentType/body are set when non-empty.
-func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) error {
+func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) (sip.ClientTransaction, error) {
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
 	if srv == nil {
-		return fmt.Errorf("gb28181: SIP server not started")
+		return nil, fmt.Errorf("gb28181: SIP server not started")
 	}
 
 	devHost, devPortStr, err := net.SplitHostPort(netAddr)
 	if err != nil {
-		return fmt.Errorf("gb28181: invalid device address %q: %w", netAddr, err)
+		return nil, fmt.Errorf("gb28181: invalid device address")
 	}
 	devPort, err := strconv.Atoi(devPortStr)
 	if err != nil {
-		return fmt.Errorf("gb28181: invalid device port %q: %w", devPortStr, err)
+		return nil, fmt.Errorf("gb28181: invalid device port")
 	}
 	portVal := sip.Port(devPort)
 
@@ -319,7 +425,7 @@ func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serv
 
 	req, err := s.buildRequest(method, serverHost, from, to, recipient, "", contentType, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if eventHdr != nil {
 		req.AppendHeader(eventHdr)
@@ -327,8 +433,5 @@ func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serv
 	if expiresHdr != nil {
 		req.AppendHeader(expiresHdr)
 	}
-	if _, err := srv.Request(req); err != nil {
-		return fmt.Errorf("gb28181: send %s to %s: %w", method, deviceID, err)
-	}
-	return nil
+	return srv.Request(req)
 }

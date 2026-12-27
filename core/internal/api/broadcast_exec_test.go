@@ -991,6 +991,31 @@ func checkDisconnectedBroadcast(t *testing.T, media bool) {
 	t.Fatal("断开后任务未完成")
 }
 
+func TestScheduledBroadcastTransportFailureIsNotSafetyStop(t *testing.T) {
+	server, _, _ := newTestServer(t)
+	gb := newExecFakeAdapter("test-gb")
+	gb.device.Protocol = model.ProtocolGB28181
+	gb.talkErr = model.ErrUnauthorized
+	xm := newExecFakeAdapter("test-mi")
+	xm.device.Protocol = model.ProtocolXiaomi
+	xm.writeErr = model.ErrDisabled
+	offline := newExecFakeAdapter("test-offline")
+	offline.talkErr = model.ErrDisabled
+	for _, adapter := range []*execFakeAdapter{gb, xm, offline} {
+		execAttachAdapter(t, server, adapter)
+	}
+	task := newScheduledExecTask(t, server, "混合设备", []string{gb.device.ID, xm.device.ID, offline.device.ID}, time.Now().Add(-time.Second), nil)
+	server.runDueBroadcastTasks(t.Context(), execOpts([]byte{1}, time.Millisecond), time.Now())
+	got := execTaskByID(t, server, task.ID)
+	if !server.hub.Safety().TalkEnabled() || got.Status != "failed" || got.FailedDevices != 3 || strings.Contains(got.Error, "安全态") ||
+		!strings.Contains(got.Error, "广播授权") || !strings.Contains(got.Error, "音频通道未建立") || !strings.Contains(got.Error, "音频通道已中断") {
+		t.Fatalf("incorrect reason for mixed failures: %s", got.Error)
+	}
+	if xm.ends.Load() != 1 || gb.ends.Load() != 1 || offline.ends.Load() != 1 {
+		t.Fatal("failed broadcasts did not release their channels")
+	}
+}
+
 func TestBroadcastImmediateServerExecution(t *testing.T) {
 	server, auth, _ := newTestServer(t)
 	header := adminHeader(t, auth)

@@ -1,0 +1,76 @@
+package gb28181
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mickeyzzc/gb28181-go/device"
+)
+
+func TestAlarmSubscriptionLoopback(t *testing.T) {
+	cam := loopback(t, "tcp4")
+	cam.register()
+	next := func() device.SipMessage {
+		t.Helper()
+		cam.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			m := cam.next()
+			if m.Method == "SUBSCRIBE" && strings.Contains(m.Body, "<CmdType>Alarm</CmdType>") {
+				return m
+			}
+			if m.Method != "" {
+				cam.send(device.Build200OK(m, "", ""))
+			}
+		}
+	}
+	check := func(want, match string) {
+		t.Helper()
+		until := time.Now().Add(time.Second)
+		for {
+			phase, detail := cam.svc.AlarmSubscription(testChannel)
+			if strings.Contains(detail, testDevice) || strings.Contains(detail, testChannel) || strings.Contains(detail, "private") {
+				t.Fatal("subscription detail exposed device data")
+			}
+			if phase == want && strings.Contains(detail, match) {
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatalf("expected %s, got %s", want, phase)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	first := next()
+	cam.catalog()
+	check("connecting", "等待")
+	resp := device.Build200OK(first, "", "")
+	resp.StatusCode = 100
+	cam.send(resp)
+	check("connecting", "等待")
+	resp.StatusCode = 200
+	resp.Expires = "2"
+	cam.send(resp)
+	check("subscribed", "200")
+	renew := next()
+	check("connecting", "续订")
+	resp = device.Build200OK(renew, "", "")
+	resp.StatusCode = 403
+	cam.send(resp)
+	check("retrying", "403")
+	cam.svc.devices.MarkOffline(testDevice)
+	cam.svc.server.SuspendSubscriptions(testDevice)
+	check("idle", "离线")
+	cam.svc.devices.Touch(testDevice)
+	retry := next()
+	check("connecting", "等待")
+	cam.send(device.Build200OK(retry, "", ""))
+	check("subscribed", "200")
+	if cam.svc.sessions.SessionCount() != 0 {
+		t.Fatal("subscription opened media")
+	}
+	if err := cam.svc.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	check("idle", "未运行")
+}
