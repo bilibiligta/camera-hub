@@ -4,6 +4,10 @@
 
 ## 恢复与分工
 
+### 2026-12-27 v1.7.40 发布核验
+
+加载项、集成与 Linux 双架构产物已同步。发布提交 `ae9205f`，远端 main、带注释的标签及[正式版](https://github.com/bilibiligta/camera-hub/releases/tag/v1.7.40)已核实。Go vet、核心与国标嵌套模块全量竞态、282 项 Node 及 6 个 Python 脚本通过。[主分支 CI](https://github.com/bilibiligta/camera-hub/actions/runs/52103404669)、[主分支 HAOS](https://github.com/bilibiligta/camera-hub/actions/runs/52103404678)、[标签 CI](https://github.com/bilibiligta/camera-hub/actions/runs/52103653176)、[标签 HAOS](https://github.com/bilibiligta/camera-hub/actions/runs/52103653146)均成功。加载项已发布与用户主机已安装分别核对。下一步核查设备是否接受 SIP 告警订阅、事件实报与真实音频输出。
+
 ### 2026-12-27 v1.7.40 国标广播、告警和录像交接
 
 v1.7.39 已正式发布并在授权 HAOS 实例直接升级成功。加载项设置与设备清单核对一致。空库时原版本静音文件上传出现服务端存储错误，升级后上传、回读和删除测试文件通过，原有媒体保留。未向现场设备播音。现场历史录像首次只检查开头 16 KiB 会漏判音轨，已按完整初始化区重新检查。后续检查以实际轨道与音频解码为准，不按固定偏移推断缺失。
