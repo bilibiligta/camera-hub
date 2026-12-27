@@ -10,7 +10,8 @@ const originalFiles = [
   { path: 'docs/local-requirements/original.txt', hash: '48ec7260645454295a97b5a7691f878d736b6214e915e22d1c4c1ee2103b7074' },
   { path: 'docs/local-requirements/2026-12-25.txt', hash: '489f0c3cb71486038504f51594b650b77fe36eab687164d3f19985d858299f57' },
   { path: 'docs/local-requirements/2026-12-27-original.txt', hash: '8d01541fcf9a6f792aa93ecd86c282861b3ed6965ae62a1d840a45aeffeb3c7d' },
-  { path: 'docs/local-requirements/2026-12-27.txt', hash: '42ae925e14ba3b37a627c57d36405058f92e1b9286646386131d8c982a6f8ab7' }
+  { path: 'docs/local-requirements/2026-12-27.txt', hash: '42ae925e14ba3b37a627c57d36405058f92e1b9286646386131d8c982a6f8ab7' },
+  { path: 'docs/local-requirements/2026-12-27-gb.txt', hash: 'f7cf7b24a29447fc78054847e2f0a19bc708121818f2b92b2f32de474c40fec8' }
 ]
 const product = 'docs/PRODUCT_REQUIREMENTS.md'
 const history = 'docs/REQUIREMENTS_HISTORY.md'
@@ -42,6 +43,7 @@ function check(read = readFile, local = false) {
   const revisions = log.split('\n').filter(row => row.startsWith('| U'))
   requireMatch(digest(revisions.slice(0, 7).join('\n')) === firstSeven, history)
   requireMatch(digest(revisions.slice(0, 13).join('\n')) === 'd2a1e21ee86afed18a546a16caa7c472c8802d71b6418a5c847c202b7ab6553b', history)
+  requireMatch(revisions[13]?.includes('GB28181') && revisions[13].includes('ONVIF'), history)
   revisions.forEach((row, index) => requireMatch(row.startsWith('| U' + String(index + 1).padStart(2, '0') + ' '), history))
   const instructions = contents('AGENTS.md')
   for (const marker of [product, history, 'node deploy/check-requirements.cjs --local', '上下文压缩', '并行']) {
