@@ -337,6 +337,11 @@
     logout: logout,
     restore: restore,
     handleUnauthorized: handleUnauthorized,
+    passwordChanged: function () {
+      clearSession(false);
+      CH.ui.toast('平台密码已修改，请重新登录', 'success');
+      openModal('login');
+    },
     bindHeaderButton: bindHeaderButton
   };
 })(window);

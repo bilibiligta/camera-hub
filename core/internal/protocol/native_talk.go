@@ -280,10 +280,7 @@ func (n *nativeMedia) openMultitrans(ctx context.Context, src string) (func([]by
 		return nil, closeLink, model.ErrUnsupported
 	}
 	res, err = request("2", nil, res.Header["Session"][0])
-	var body struct {
-		Code *int `json:"error_code"`
-	}
-	if err != nil || res.StatusCode != base.StatusOK || json.Unmarshal(res.Body, &body) != nil || body.Code == nil || *body.Code != 0 {
+	if err != nil || res.StatusCode != base.StatusOK || !multitransTalkAccepted(res.Body) {
 		return nil, closeLink, model.ErrUnsupported
 	}
 	if !stop() || ctx.Err() != nil {
@@ -304,4 +301,24 @@ func (n *nativeMedia) openMultitrans(ctx context.Context, src string) (func([]by
 		return err
 	})
 	return write, closeLink, err
+}
+
+// 只接受直接状态或与本次 seq=0 对应的响应封装，不从任意子对象中查找成功码。
+func multitransTalkAccepted(raw []byte) bool {
+	var reply struct {
+		Code   *int   `json:"error_code"`
+		Type   string `json:"type"`
+		Seq    *int   `json:"seq"`
+		Params struct {
+			Code *int `json:"error_code"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(raw, &reply) != nil ||
+		(reply.Type != "" && reply.Type != "response") ||
+		(reply.Seq != nil && *reply.Seq != 0) ||
+		(reply.Code != nil && *reply.Code != 0) ||
+		(reply.Params.Code != nil && *reply.Params.Code != 0) {
+		return false
+	}
+	return reply.Code != nil || (reply.Type == "response" && reply.Seq != nil && reply.Params.Code != nil)
 }

@@ -54,6 +54,21 @@ func TestSharedConversionAndBudget(t *testing.T) {
 	if _, err = other.convert(t.Context(), opts, true, false); !errors.Is(err, ErrBudget) {
 		t.Fatal("video conversion exceeded budget")
 	}
+	stop1 := first.Subscribe(func(*description.Media, *rtp.Packet) {})
+	stop2 := first.Subscribe(func(*description.Media, *rtp.Packet) {})
+	stop1()
+	if first.Readers() != 1 || b.count.Load() != 1 {
+		t.Fatal("removing one viewer stopped a shared conversion")
+	}
+	stop2()
+	select {
+	case <-first.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle conversion retained the only video slot")
+	}
+	if _, err = other.convert(t.Context(), opts, true, false); err != nil {
+		t.Fatal("next device cannot acquire released quota", err)
+	}
 	p.Close()
 	if b.count.Load() != 0 {
 		t.Fatal("slot leaked on removal")

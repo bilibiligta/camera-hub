@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"slices"
 	"strconv"
@@ -67,8 +68,18 @@ func (a *ONVIFAdapter) Events(ctx context.Context) (<-chan model.Event, error) {
 
 // runSubscription 返回当前订阅是否至少成功拉取过一次消息。
 func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Event, attempt *subscriptionAttempt) bool {
+	failed := func(stage string, err error) {
+		switch {
+		case errors.Is(err, model.ErrInvalidCredentials):
+			stage += "，请检查 ONVIF 账号与权限"
+		case errors.Is(err, model.ErrUnsupported):
+			stage += "，设备未提供此服务"
+		}
+		attempt.failure.Store(&stage)
+	}
 	services, err := a.resolveServices(ctx)
 	if err != nil {
+		failed("无法查询设备能力", err)
 		return false
 	}
 	if !attempt.queried.Load() && a.discoverEventTopics(ctx, services.events, attempt) {
@@ -78,15 +89,18 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 	subscription, err := a.soap(ctx, services.events, createPullPoint,
 		`<tev:CreatePullPointSubscription><tev:InitialTerminationTime>PT60S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>`)
 	if err != nil {
+		failed("创建事件订阅失败", err)
 		return false
 	}
 	// 相对引用以已校验的事件服务为基准，它的端口和目录可能与设备服务不同。
 	eventService, err := url.Parse(services.events)
 	if err != nil {
+		failed("事件服务地址无效", err)
 		return false
 	}
 	manager, err := resolveONVIFURL(eventService, subscription.Reference, false)
 	if err != nil {
+		failed("订阅回执地址无效", err)
 		return false
 	}
 	endpoint := manager.String()
@@ -105,6 +119,7 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 			result, err := a.soap(ctx, endpoint, subscriptionManager+"RenewRequest",
 				`<wsnt:Renew><wsnt:TerminationTime>PT60S</wsnt:TerminationTime></wsnt:Renew>`, params...)
 			if err != nil {
+				failed("事件续订失败", err)
 				return pulled
 			}
 			renewAt = nextRenewal(result)
@@ -118,9 +133,11 @@ func (a *ONVIFAdapter) runSubscription(ctx context.Context, out chan<- model.Eve
 		}
 		response, err := a.soap(ctx, endpoint, pullMessages, body, params...)
 		if err != nil {
+			failed("拉取设备事件失败", err)
 			return pulled
 		}
 		pulled = true
+		attempt.failure.Store(nil)
 		attempt.phase.Store(subscribed)
 		// 部分设备只在 PullMessages 中返回实际租期。
 		if response.TerminationTime != "" {

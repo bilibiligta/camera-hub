@@ -37,6 +37,7 @@ type broadcastSession struct {
 	cancel     context.CancelFunc
 	ready      chan struct{}
 	done       chan struct{}
+	rejected   atomic.Bool
 	// secured marks a GB35114-armed sender (level B/C negotiated on this
 	// dialog).
 	secured bool
@@ -49,7 +50,11 @@ type BroadcastHandle struct {
 	notify   <-chan sip.Response
 	ready    <-chan struct{}
 	done     <-chan struct{}
+	session  *broadcastSession
 }
+
+// RejectedSDP marks an incompatible device INVITE, distinct from MESSAGE status.
+func (h *BroadcastHandle) RejectedSDP() bool { return h.session.rejected.Load() }
 
 // Done closes when either endpoint tears down this specific dialog.
 func (h *BroadcastHandle) Done() <-chan struct{} { return h.done }
@@ -133,7 +138,7 @@ func (s *Server) StartBroadcast(deviceID, sourceID string, audio <-chan []byte) 
 		_ = s.StopBroadcast(deviceID)
 		return nil, fmt.Errorf("gb28181: send Broadcast notify: %w", err)
 	}
-	return &BroadcastHandle{s: s, deviceID: deviceID, notify: tx.Responses(), ready: bs.ready, done: bs.done}, nil
+	return &BroadcastHandle{s: s, deviceID: deviceID, notify: tx.Responses(), ready: bs.ready, done: bs.done, session: bs}, nil
 }
 
 // Caller holds s.mu. A remote BYE requires only a response, never another BYE.
@@ -205,8 +210,17 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	}
 	ip, port, ok := sdpAudioAddress([]byte(body))
 	if !ok {
-		slog.Warn("gb28181: broadcast INVITE SDP carries no usable audio address")
+		slog.Warn("gb28181: incompatible broadcast INVITE audio SDP")
 		s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
+		s.mu.Lock()
+		for _, id := range []string{deviceID, channelID} {
+			if s.broadcasts[id] == bs && bs.inviteReq == nil {
+				bs.rejected.Store(true)
+				s.detachBroadcast(id)
+				break
+			}
+		}
+		s.mu.Unlock()
 		return true
 	}
 

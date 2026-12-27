@@ -86,6 +86,7 @@
       var declared = Array.isArray(topics) ? topics.map(function (kind) { return CH.store.eventType(kind)?.label; }).filter(Boolean) : [];
       var status = (state.settings.eventSubscriptions || {})[device.ID];
       var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[status];
+      if (status === 'retrying' && state.settings.eventSubscriptionErrors?.[device.ID]) phase += ' · ' + state.settings.eventSubscriptionErrors[device.ID];
       var parts = [];
       if (native.size) parts.push('设备原生 ' + Array.from(native).join('、'));
       if (local.size) parts.push('本地分析 ' + Array.from(local).join('、'));
@@ -199,7 +200,7 @@
     var eventOnly = CH.auth.state.role === 'event';
     var status = s.rulesUnavailable ? '提醒规则加载失败，请重新加载页面。'
       : stopped ? '已停用，恢复安全默认后可修改规则。'
-      : s.settings.automationEnabled ? '自动化已开启。' : '自动化已关闭。请在录像管理中开启自动化联动，设备订阅与提醒规则才会生效。';
+      : s.settings.automationEnabled ? '自动化已开启。' : '自动化联动已关闭。设备订阅和已启用的本地分析仍可接收事件。';
     var settingsCard = eventOnly ? '<section class="card card-pad">当前账号仅可查看事件。</section>' :
       '<section class="card"><div class="card-head"><h2>提醒规则</h2>' +
         (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +

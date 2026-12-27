@@ -63,6 +63,7 @@ jobs:
               sleep 1
             done
             if ! "$ready"; then docker logs --tail 50 "$mode"; exit 1; fi
+            docker exec -u abc "$mode" sh -ec 'umask 077; f=$(mktemp /data/broadcast-media/test.XXXXXX); rm "$f"'
             if [ "$mode" = legacy ]; then docker exec legacy grep -q retained /data/camera-hub/config.yaml; fi
             docker stop -t 15 "$mode"
           done
@@ -88,6 +89,7 @@ jobs:
           docker run -d --name ai -v "$PWD/ai:/data" camera-hub-addon:ci
           for i in {1..120}; do
             if docker exec ai sh -ec 'test -S /run/camera-hub-ai.*/vision.sock && wget -q -O /dev/null http://127.0.0.1:8020/'; then
+              docker exec -u abc ai sh -ec 'test -w /share/camera-hub/models'
               docker stop -t 15 ai
               exit 0
             fi

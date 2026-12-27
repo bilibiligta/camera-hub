@@ -257,21 +257,21 @@ func (s *Server) StartTalkContext(ctx context.Context, cameraID, deviceID, chann
 // WriteTalkAudio packetizes one G.711 A-law frame as RTP/PCMA and sends it
 // to the device. On GB35114 sessions the frame is first signed (level B,
 // signature over the plaintext, carried in an RFC 8285 extension) and then
-// encrypted (level C). Silently drops frames after StopTalk raced a writer.
-func (s *Server) WriteTalkAudio(channelID string, alaw []byte) {
+// encrypted (level C). Success means the local UDP write completed.
+func (s *Server) WriteTalkAudio(channelID string, alaw []byte) error {
 	if len(alaw) == 0 || len(alaw) > talkMaxFrame {
-		return
+		return fmt.Errorf("gb28181: invalid talk frame size")
 	}
 	s.talkMu.Lock()
 	t := s.talks[channelID]
 	s.talkMu.Unlock()
 	if t == nil {
-		return
+		return net.ErrClosed
 	}
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return
+		return net.ErrClosed
 	}
 	t.seq++
 	seq, ts, ssrc := t.seq, t.ts, t.ssrc
@@ -280,8 +280,7 @@ func (s *Server) WriteTalkAudio(channelID string, alaw []byte) {
 		sig, err := t.signer(alaw, ssrc, ts)
 		if err != nil {
 			t.mu.Unlock()
-			slog.Debug("gb28181: talk AU signing failed", "channel", channelID, "error", err)
-			return
+			return fmt.Errorf("gb28181: talk signing failed")
 		}
 		sigDER = sig
 	}
@@ -303,15 +302,13 @@ func (s *Server) WriteTalkAudio(channelID string, alaw []byte) {
 		packet.Header.ExtensionProfile = rtp.ExtensionProfileTwoByte
 		if err := packet.SetExtension(platform.RTPExtAUSignature, sigDER); err != nil {
 			t.mu.Unlock()
-			slog.Debug("gb28181: talk RTP extension failed", "channel", channelID, "error", err)
-			return
+			return fmt.Errorf("gb28181: talk RTP extension failed")
 		}
 	}
 	pkt, err := packet.Marshal()
 	if err != nil {
 		t.mu.Unlock()
-		slog.Debug("gb28181: talk RTP marshal failed", "channel", channelID, "error", err)
-		return
+		return fmt.Errorf("gb28181: talk RTP marshal failed")
 	}
 	// G.711 is one sample per byte at 8kHz — the sample count equals the
 	// payload length.
@@ -321,19 +318,20 @@ func (s *Server) WriteTalkAudio(channelID string, alaw []byte) {
 		t.packets++
 		t.bytesSent += int64(len(alaw))
 	}
-	t.mu.Unlock()
 	if err != nil {
-		slog.Debug("gb28181: talk audio send failed", "channel", channelID, "error", err)
-		return
+		t.mu.Unlock()
+		return fmt.Errorf("gb28181: talk UDP write failed")
 	}
 	// Liveness log at most once a minute.
 	if time.Since(t.lastMetric) > time.Minute {
-		t.mu.Lock()
 		t.lastMetric = time.Now()
 		pk, by := t.packets, t.bytesSent
 		t.mu.Unlock()
-		slog.Debug("gb28181: talk streaming", "channel", channelID, "packets", pk, "audio_bytes", by)
+		slog.Debug("gb28181: talk streaming", "packets", pk, "audio_bytes", by)
+		return nil
 	}
+	t.mu.Unlock()
+	return nil
 }
 
 // StopTalk tears the intercom down: in-dialog BYE, socket close, cleanup.
@@ -541,25 +539,56 @@ func (s *Server) sendVoiceBye(inviteReq sip.Request, inviteResp sip.Response, in
 	return nil
 }
 
-// sdpAudioAddress extracts the connection address and m=audio media port
-// from an SDP body (talk answers carry audio, not video, media lines).
+// Both voice paths send UDP RTP payload type 8, mono PCMA at 8 kHz.
+// Do not acknowledge incompatible media and then silently send PCMA.
 func sdpAudioAddress(sdp []byte) (string, uint16, bool) {
 	host := ""
 	port := 0
+	audio, inMedia, receive := false, false, true
 	for _, line := range splitCRLF(string(sdp)) {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "c=IN IP4 ") {
-			host = strings.TrimSpace(strings.TrimPrefix(line, "c=IN IP4"))
-		} else if strings.HasPrefix(line, "m=audio ") {
+		if strings.HasPrefix(line, "m=") {
+			if audio {
+				break
+			}
+			inMedia = true
 			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if p, err := strconv.Atoi(fields[1]); err == nil {
-					port = p
+			if len(fields) == 0 || fields[0] != "m=audio" {
+				continue
+			}
+			if len(fields) < 4 || !strings.EqualFold(fields[2], "RTP/AVP") {
+				return "", 0, false
+			}
+			for _, pt := range fields[3:] {
+				if pt == "8" {
+					audio = true
 				}
+			}
+			if !audio {
+				return "", 0, false
+			}
+			port, _ = strconv.Atoi(fields[1])
+			continue
+		}
+		if inMedia && !audio {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "c=IN IP4 "):
+			host = strings.TrimSpace(strings.TrimPrefix(line, "c=IN IP4"))
+		case line == "a=inactive" || line == "a=sendonly":
+			receive = false
+		case line == "a=recvonly" || line == "a=sendrecv":
+			receive = true
+		case audio && strings.HasPrefix(line, "a=rtpmap:"):
+			f := strings.Fields(line)
+			if f[0] == "a=rtpmap:8" && (len(f) < 2 || (!strings.EqualFold(f[1], "PCMA/8000") && !strings.EqualFold(f[1], "PCMA/8000/1"))) {
+				return "", 0, false
 			}
 		}
 	}
-	if host == "" || port <= 0 || port > 65535 || net.ParseIP(host) == nil {
+	ip := net.ParseIP(host).To4()
+	if !receive || port <= 0 || port > 65535 || ip == nil || ip.IsUnspecified() {
 		return "", 0, false
 	}
 	return host, uint16(port), true

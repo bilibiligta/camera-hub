@@ -29,8 +29,6 @@ import (
 	"time"
 
 	"camera-hub/internal/control"
-	"camera-hub/internal/diagnostics"
-	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/record"
 )
@@ -543,6 +541,10 @@ func (s *Server) handleEmbedRecordingPlay(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusForbidden, errors.New(embedResultMessage(embedCheckDeviceDenied)))
 		return
 	}
+	if r.Method == http.MethodPost {
+		s.openRecordingReplay(w, r, deviceID, name)
+		return
+	}
 	dir := s.hub.RecordDir()
 	if s.hub.Recorder().IsWriting(dir, deviceID, name) {
 		handleError(w, model.ErrConflict)
@@ -551,35 +553,6 @@ func (s *Server) handleEmbedRecordingPlay(w http.ResponseWriter, r *http.Request
 	file, err := record.OpenRecording(dir, deviceID, name)
 	if err != nil {
 		handleError(w, err)
-		return
-	}
-	if r.Method == http.MethodPost {
-		offer := readPreviewOffer(w, r)
-		if offer == nil {
-			_ = file.Close()
-			return
-		}
-		s.hub.detectorMu.Lock()
-		life := s.hub.runCtx
-		s.hub.detectorMu.Unlock()
-		if life == nil || life.Err() != nil {
-			_ = file.Close()
-			handleError(w, model.ErrDisabled)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		defer cancel()
-		response, err := media.Replay(ctx, life, file, offer, s.hub.transcodeLimiter)
-		if errors.Is(err, media.ErrBudget) {
-			writeError(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		if err != nil || len(response) == 0 || len(response) > maxSDP {
-			writeError(w, http.StatusBadGateway, errors.New("录像回放协商失败，请检查录像编码与文件完整性"))
-			return
-		}
-		diagnostics.RecordAction(diagnostics.ActionPlayback)
-		writePreviewAnswer(w, response)
 		return
 	}
 	_ = file.Close()

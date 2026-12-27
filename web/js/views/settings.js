@@ -77,6 +77,7 @@
           CH.auth.firstRunHTML() +
           '<div class="row mt-3">' +
             '<button class="button" type="button" id="auth-open">' + CH.icon('key') + '使用用户名密码登录</button>' +
+            (isAdmin ? '<button class="button" type="button" id="change-password">修改平台密码</button>' : '') +
             (CH.auth.state.firstRun ? '<button class="button" type="button" id="auth-setup">' + CH.icon('shield') + '首次设置管理员账号</button>' : '') +
           '</div>' +
           '<div class="mt-3">' + CH.ui.infoHint(
@@ -379,7 +380,51 @@
     refresh();
   }
 
+  function changePassword() {
+    if (!CH.auth.requireAdmin('修改平台密码')) return;
+    var session = CH.api.getToken();
+    function current() { return session && CH.auth.isAdmin() && CH.api.getToken() === session; }
+    u.openModal({
+      title: '修改平台密码', icon: 'key', tone: 'info', danger: false,
+      subtitle: '修改后，此账号在所有浏览器中退出登录。摄像头密码和 HA 授权保持不变。',
+      confirmText: '修改并重新登录',
+      body: '<label class="field">原密码<input id="password-current" type="password" autocomplete="current-password"></label>' +
+        '<label class="field mt-3">新密码<input id="password-next" type="password" autocomplete="new-password" placeholder="至少 12 个字符"></label>' +
+        '<label class="field mt-3">确认新密码<input id="password-repeat" type="password" autocomplete="new-password"></label>' +
+        '<p id="password-error" role="alert" class="mt-3"></p>',
+      onConfirm: async function (modal) {
+        if (!current()) return false;
+        var old = modal.querySelector('#password-current');
+        var next = modal.querySelector('#password-next').value;
+        var error = modal.querySelector('#password-error');
+        function fail(message) { error.textContent = message; return true; }
+        if (!old.value) return fail('请输入原密码');
+        if (Array.from(next).length < 12) return fail('新密码至少 12 个字符');
+        if (next === old.value) return fail('新密码不能与原密码相同');
+        if (next !== modal.querySelector('#password-repeat').value) return fail('两次输入的新密码不一致');
+        error.textContent = '';
+        var result = await CH.api.changePassword(old.value, next);
+        if (!current()) return false;
+        if (result.ok) {
+          CH.auth.passwordChanged();
+          return false;
+        }
+        old.value = '';
+        if (result.status === 401) {
+          CH.auth.handleUnauthorized();
+          return false;
+        }
+        if (result.status === 400) return fail('请检查原密码是否正确');
+        if (result.status === 422) return fail('请使用更强的新密码，避免用户名、常用密码或重复字符');
+        if (result.status === 429) return fail('尝试次数过多，请在 5 分钟后重试');
+        if (result.status === 500) return fail('保存失败，请检查平台账号文件是否可写');
+        return fail('未确认修改结果，请检查网络和登录状态');
+      }
+    });
+  }
+
   function mount() {
+    document.getElementById('change-password')?.addEventListener('click', changePassword);
     var issue = document.getElementById('ha-issue');
     if (issue && CH.auth.isAdmin()) {
       var area = document.getElementById('ha-grants');

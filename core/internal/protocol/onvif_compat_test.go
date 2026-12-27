@@ -30,6 +30,9 @@ import (
 type onvifMemoryTransport func(http.ResponseWriter, *http.Request, string)
 
 func (serve onvifMemoryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
 	defer r.Body.Close()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {

@@ -13,8 +13,47 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestIdleXiaomiReleasesNativeSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var busy atomic.Bool
+		busy.Store(true)
+		var deletes atomic.Int32
+		transport := onvifMemoryTransport(func(w http.ResponseWriter, r *http.Request, _ string) {
+			switch r.Method {
+			case http.MethodPatch:
+			case http.MethodGet:
+				if busy.Load() {
+					io.WriteString(w, `{"consumers":[{}]}`)
+				} else {
+					io.WriteString(w, `{"consumers":[]}`)
+				}
+			case http.MethodDelete:
+				deletes.Add(1)
+			}
+		})
+		client := &Go2RTCClient{BaseURL: "http://relay.invalid", HTTP: &http.Client{Transport: transport}, MemoryOnly: true}
+		l := NewTranscodeLimiter(1)
+		if _, err := l.Preview(t.Context(), client, "xiaomi"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(26 * time.Second)
+		synctest.Wait()
+		if deletes.Load() != 0 || l.Used() != 1 {
+			t.Fatal("active relay released")
+		}
+		busy.Store(false)
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if deletes.Load() != 1 || !l.TryAcquire() {
+			t.Fatal("idle Xiaomi preview blocked native conversion")
+		}
+		l.Release()
+	})
+}
 
 // 新发起的 WebRTC 协商可能尚无消费者。只有确认通道空闲或已经丢失，
 // 才能把这一个名额交给新设备。模拟 go2rtc 的空切片及 nil 切片两种响应。

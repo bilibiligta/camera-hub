@@ -22,6 +22,23 @@ function client() {
   return { api, calls, respond: fn => {reply = fn;}, expired: () => expired };
 }
 
+test('model imports, password changes and recording playback remain on authenticated routes',async()=>{
+  const {api,calls}=client();
+  await api.loadLocalModels();
+  assert.equal(calls[0].url,'/api/v1/local-models');
+  assert.equal((await api.importLocalModel('../other','payload')).status,400);
+  await api.importLocalModel('yunet','onnx');
+  assert.equal(calls[1].opts.headers['Content-Type'],'application/octet-stream');
+  assert.equal(calls[1].url,'/api/v1/local-models?role=yunet');
+  await api.changePassword('old','new');
+  assert.equal(calls[2].url,'/api/v1/auth/password');
+  assert.deepEqual(JSON.parse(calls[2].opts.body),{current_password:'old',new_password:'new'});
+  await assert.rejects(api.replaySignal('../file.mp4','sdp'));
+  await api.replaySignal('cam/clip.mp4','sdp');
+  assert.equal(calls[3].url,'/api/v1/recordings/cam/clip.mp4/webrtc');
+  for(const call of calls) assert.ok(call.opts.headers.Authorization);
+});
+
 test('all authenticated requests stay on the local API, including playback and talk',async()=>{
   const { api, calls } = client();
   for (const base of ['https://elsewhere.invalid', '//elsewhere.invalid', '/\\elsewhere.invalid', '/../escape', '/?foo', '/a%0a/']) {

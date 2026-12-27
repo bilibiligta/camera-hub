@@ -188,6 +188,17 @@
     var url = apiURL(archiveIndex !== undefined ? PREFIX + '/devices/' + encodeURIComponent(id) + '/archive-play?index=' + archiveIndex + startQuery
       : gbChannel ? PREFIX + '/gb28181/channels/' + encodeURIComponent(gbChannel) + '/webrtc'
       : ENDPOINTS.webrtc(id) + (profile === 'sub' ? '?profile=sub' : ''));
+    return postSDP(url, sdp, caller);
+  }
+
+  async function replaySignal(recordingId, sdp, caller) {
+    if (typeof recordingId !== 'string' || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\.mp4$/i.test(recordingId) || recordingId.includes('..')) {
+      throw apiError('无效的录像文件', 400);
+    }
+    return postSDP(apiURL(ENDPOINTS.recordingsDelete(recordingId) + '/webrtc'), sdp, caller);
+  }
+
+  async function postSDP(url, sdp, caller) {
     var opts = {
       method: 'POST',
       headers: { 'Content-Type': 'application/sdp', 'Accept': 'application/sdp' },
@@ -315,23 +326,32 @@
   /* 上传走 multipart：boundary 必须由浏览器自己生成，所以不能复用 request() 的 JSON 分支，
    * 也不能手动设 Content-Type。失败一律转成 {ok:false,error,status}，页面只负责显示中文原因。 */
   function uploadMedia(file, signal) {
+    return uploadBinary(file, signal, ENDPOINTS.broadcastMedia, false);
+  }
+
+  function importLocalModel(role, file, signal) {
+    if (!['yunet','sface','cover','cry'].includes(role)) return Promise.resolve({ok:false, status:400, error:'未知模型类型'});
+    return uploadBinary(file, signal, PREFIX + '/local-models?role=' + role, true);
+  }
+
+  function uploadBinary(file, signal, endpoint, model) {
     var token = getToken();
     if (!token) return Promise.resolve({ ok: false, error: '请先登录', status: 401 });
     var url;
-    try { url = apiURL(ENDPOINTS.broadcastMedia); } catch (err) {
+    try { url = apiURL(endpoint); } catch (err) {
       return Promise.resolve({ ok: false, error: err.message, status: 0 });
     }
     // FormData 是宿主全局（与 fetch/AbortController 同级），不挂在 window 上，不能写 global.FormData。
-    var form = new FormData();
-    form.append('file', file, (file && file.name) || 'audio');
+    var form = model ? file : new FormData();
+    if (!model) form.append('file', file, (file && file.name) || 'audio');
     var opts = {
       method: 'POST', body: form,
       headers: { Accept: 'application/json', Authorization: 'Bearer ' + token },
       credentials: 'same-origin', cache: 'no-store', mode: 'same-origin', redirect: 'error'
     };
+    if (model) opts.headers['Content-Type'] = 'application/octet-stream';
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    // 单文件上限 10MB，nas/手机热点的上行可能很慢，给 60 秒。
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 60000) : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, model ? 180000 : 60000) : null;
     function cancel() { controller.abort(); }
     if (controller) {
       opts.signal = controller.signal;
@@ -457,6 +477,10 @@
       clearToken: clearToken,
       request: request,
       webrtcSignal: webrtcSignal,
+      replaySignal: replaySignal,
+      changePassword: function(currentPassword, newPassword) {
+        return write('POST', PREFIX + '/auth/password', {current_password:currentPassword,new_password:newPassword}, null, {skipAuthChallenge:true});
+      },
       mediaRequest: mediaRequest,
       login: login,
       setup: setup,
@@ -494,6 +518,8 @@
       loadSafetyStatus: function () { return read(ENDPOINTS.safetyStatus); },
       loadEventRules: function () { return read(ENDPOINTS.eventRules); },
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
+      loadLocalModels: function () { return read(PREFIX + '/local-models'); },
+      importLocalModel: importLocalModel,
       loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
       loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
       loadDiagnostics: function () { return read(ENDPOINTS.diagnostics); },

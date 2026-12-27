@@ -70,7 +70,7 @@ func conversionInput(src string, file *os.File, opts PreviewOptions, video, audi
 		args = append(args, "-rtsp_transport", "tcp", "-timeout", "12000000", "-allowed_media_types", tracks,
 			"-analyzeduration", "750000", "-probesize", "524288", "-i", src)
 	}
-	in := &Input{Close: cleanup}
+	in := &Input{Close: cleanup, converted: file == nil}
 	var sockets []*net.UDPConn
 	add := func(m *description.Media) error {
 		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

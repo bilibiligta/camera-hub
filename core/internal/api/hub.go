@@ -832,9 +832,15 @@ func (h *Hub) Settings() map[string]interface{} {
 // algorithmView 生成前端约定的算法配置视图（action 永远为 notify）。
 func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 	subscriptions := make(map[string]string)
+	failures := make(map[string]string)
 	topics := make(map[string][]model.EventType)
 	h.mu.RLock()
 	for id, adapter := range h.adapters {
+		if provider, ok := adapter.(interface{ EventFailure() string }); ok {
+			if stage := provider.EventFailure(); stage != "" {
+				failures[id] = stage
+			}
+		}
 		if provider, ok := adapter.(interface{ EventTopics() []model.EventType }); ok {
 			if kinds := provider.EventTopics(); len(kinds) > 0 {
 				topics[id] = kinds
@@ -849,18 +855,19 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 	cfg = model.NormalizeAlgorithm(cfg)
 	native, local := h.algorithms.Coverage()
 	return map[string]interface{}{
-		"enabled":          cfg.Enabled,
-		"model":            cfg.Model,
-		"confidence":       cfg.Confidence,
-		"scheduled":        h.algorithms.Scheduled(),
-		"subscriptions":    subscriptions,
-		"event_topics":     topics,
-		"native_observed":  native,
-		"local_scheduled":  local,
-		"vision_available": algorithm.VisionAvailable(context.Background()),
-		"targets":          cfg.Targets,
-		"paused":           cfg.Paused,
-		"devices":          cfg.Devices, "cry_available": algorithm.CryAvailable(),
+		"enabled":             cfg.Enabled,
+		"model":               cfg.Model,
+		"confidence":          cfg.Confidence,
+		"scheduled":           h.algorithms.Scheduled(),
+		"subscriptions":       subscriptions,
+		"subscription_errors": failures,
+		"event_topics":        topics,
+		"native_observed":     native,
+		"local_scheduled":     local,
+		"vision_available":    algorithm.VisionAvailable(context.Background()),
+		"targets":             cfg.Targets,
+		"paused":              cfg.Paused,
+		"devices":             cfg.Devices, "cry_available": algorithm.CryAvailable(),
 		"action": cfg.Action,
 	}
 }

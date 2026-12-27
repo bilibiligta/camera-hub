@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,6 +28,19 @@ func TestRecordingMedia(t *testing.T) {
 		}
 	}
 	url := "/api/v1/recordings/cam-1/" + name
+	for _, tc := range []struct {
+		method, path, auth string
+		status             int
+	}{
+		{"POST", url + "/webrtc", "", 401},
+		{"POST", url + "/webrtc", header, 400},
+		{"DELETE", url + "/webrtc", header, 405},
+		{"POST", "/api/v1/recordings/cam-1/other.mp4/webrtc", header, 404},
+	} {
+		if got := doRequest(t, server, tc.method, tc.path, tc.auth, "").Code; got != tc.status {
+			t.Fatalf("replay %s: got %d, want %d", tc.method, got, tc.status)
+		}
+	}
 	if w := doRequest(t, server, "GET", url, "", ""); w.Code != 401 {
 		t.Errorf("未认证读取返回 %d", w.Code)
 	}
@@ -65,6 +79,39 @@ func TestRecordingMedia(t *testing.T) {
 	}
 	if w := doRequest(t, server, "GET", url, header, ""); w.Code != 404 {
 		t.Errorf("删除录像后仍可读取 %d", w.Code)
+	}
+}
+
+func TestRecordingBrowserReplay(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	server, auth, dir := newTestServer(t)
+	defer server.hub.Close()
+	hits := rejectRelay(t, server.hub)
+	server.hub.Recorder().SetDir(dir)
+	server.hub.Start(t.Context())
+	if err := os.MkdirAll(filepath.Join(dir, "test"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	token := strings.TrimPrefix(adminHeader(t, auth), "Bearer ")
+	for _, tc := range []struct{ name, codec, profile string }{
+		{"20261201_120000.mp4", "libx264", "baseline"},
+		{"20261201_120100.mp4", "libx265", "main"},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-nostdin",
+				"-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+				"-t", "4", "-c:v", tc.codec, "-profile:v", tc.profile, "-threads", "1", "-g", "10", "-c:a", "aac",
+				"-movflags", "+frag_keyframe+empty_moov+default_base_moof", filepath.Join(dir, "test", tc.name))
+			if err := cmd.Run(); err != nil {
+				t.Fatal(err)
+			}
+			receiveEmbeddedAV(t, server, token, "/api/v1/recordings/test/"+tc.name+"/webrtc")
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatal("replay contacted relay")
 	}
 }
 

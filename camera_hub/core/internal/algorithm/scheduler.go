@@ -77,7 +77,7 @@ type job struct {
 	epoch    uint64
 }
 
-// Sync 按设备差异调度。设备原生告警独立于本地检测开关，二者都受自动化总开关约束。
+// Sync 按设备差异调度。原生订阅和已选本地检测独立于联动，安全停止仍优先。
 // Hub 在自动化开关、设备和算法设置变化后调用；返回时被移除任务已退出。
 func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.AlgorithmConfig, out chan<- model.Event) {
 	r.update.Lock()
@@ -127,7 +127,7 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 }
 
 func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out chan<- model.Event, plugins bool) {
-	if r.safety == nil || !r.safety.AutomationEnabled() {
+	if r.safety == nil || r.safety.Snapshot().SafetyStopped {
 		r.stopIf(func(jobKey, *job) bool { return true })
 		return
 	}
@@ -162,7 +162,7 @@ func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out
 		}
 		return true
 	})
-	if ctx.Err() != nil || out == nil || !r.safety.AutomationEnabled() {
+	if ctx.Err() != nil || out == nil || r.safety.Snapshot().SafetyStopped {
 		return
 	}
 	r.mu.Lock()
@@ -233,7 +233,7 @@ func (r *Registry) run(key jobKey, j *job) {
 		r.mu.Unlock()
 		close(j.done)
 	}()
-	for j.ctx.Err() == nil && r.safety.AutomationEnabled() {
+	for j.ctx.Err() == nil && !r.safety.Snapshot().SafetyStopped {
 		// 断流时释放本轮产生的全部资源，避免重连期间保留上次会话。
 		attempt, cancel := context.WithCancel(j.ctx)
 		err := r.start(attempt, key, j)

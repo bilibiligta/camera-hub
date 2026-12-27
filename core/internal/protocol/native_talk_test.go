@@ -77,6 +77,28 @@ func TestNativeMultitrans(t *testing.T) {
 	exerciseMultitrans(t, false, false)
 }
 
+func TestMultitransTalkAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"error_code":0}`, true},
+		{`{"type":"response","seq":0,"params":{"error_code":0}}`, true},
+		{`{"type":"response","seq":0,"error_code":-1,"params":{"error_code":0}}`, false},
+		{`{"type":"response","seq":0,"error_code":0,"params":{"error_code":-1}}`, false},
+		{`{"type":"notification","seq":0,"params":{"error_code":0}}`, false},
+		{`{"type":"response","seq":1,"params":{"error_code":0}}`, false},
+		{`{"params":{"error_code":0}}`, false},
+		{`{"other":{"error_code":0}}`, false},
+		{`{"error_code":"0"}`, false},
+		{`{}`, false},
+	} {
+		if multitransTalkAccepted([]byte(tc.body)) != tc.ok {
+			t.Error("unexpected talk response verdict")
+		}
+	}
+}
+
 func exerciseMultitrans(t *testing.T, direct, denied bool) {
 	server, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -121,6 +143,9 @@ func exerciseMultitrans(t *testing.T, direct, denied bool) {
 					return
 				}
 				response = `{"error_code": 0}`
+				if direct {
+					response = `{"type":"response","seq":0,"params":{"error_code":0}}`
+				}
 				if denied {
 					response = "{\"code\":1,\"message\":\"private-marker\"}"
 				}

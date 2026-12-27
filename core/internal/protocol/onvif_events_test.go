@@ -17,6 +17,26 @@ import (
 	"camera-hub/internal/model"
 )
 
+func TestONVIFUnquotedTopicAttribute(t *testing.T) {
+	transport := onvifMemoryTransport(func(w http.ResponseWriter, r *http.Request, body string) {
+		if strings.Contains(body, getEventProperties) {
+			respondONVIF(w, `<GetEventPropertiesResponse><TopicSet><CellMotionDetector><People Topic=true/><Motion Topic=true/></CellMotionDetector></TopicSet></GetEventPropertiesResponse>`)
+		} else {
+			respondONVIF(w, `<PullMessagesResponse test=true/>`)
+		}
+	})
+	a := NewONVIFAdapter(model.DeviceConfig{ID: "unit", ONVIFEndpoint: "camera.invalid"}, &http.Client{Transport: transport}, nil)
+	defer a.Close()
+	attempt := a.begin()
+	if !a.discoverEventTopics(t.Context(), a.endpoint.String(), attempt) ||
+		!slices.Equal(a.EventTopics(), []model.EventType{model.EventHuman, model.EventMotion}) {
+		t.Fatal("missing declared topics")
+	}
+	if _, err := a.soap(t.Context(), a.endpoint.String(), pullMessages, pullBody); err == nil {
+		t.Fatal("relaxed parser leaked into actual notifications")
+	}
+}
+
 func TestONVIFNotificationDataRefinesGenericTopic(t *testing.T) {
 	tests := []struct {
 		name      string

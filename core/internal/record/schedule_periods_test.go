@@ -1,6 +1,7 @@
 package record
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"camera-hub/internal/model"
@@ -31,6 +33,118 @@ func weeklySchedule(t *testing.T) Schedule {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestActiveScheduleAppliesMediaChanges(t *testing.T) {
+	for _, change := range []string{"audio", "profile", "segment", "retention", "manual"} {
+		t.Run(change, func(t *testing.T) {
+			r, _, admin := testRecorder(t)
+			r.config.Audio = true
+			if err := r.safety.SetAutomation(admin, true); err != nil {
+				t.Fatal(err)
+			}
+			p, _ := r.Plan("test")
+			if err := r.SavePlan(p, &Schedule{Enabled: true, Continuous: true}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			item := &recording{cancel: cancel, done: make(chan struct{}), kind: "schedule"}
+			switch change {
+			case "audio":
+				p.Audio = true
+			case "profile":
+				p.Profile = "sub"
+			case "segment":
+				p.SegmentMinutes = 2
+			case "retention":
+				p.RetentionDays++
+			case "manual":
+				item.kind = "manual"
+				p.Audio = true
+			}
+			r.active["test"] = item
+			go func() { <-ctx.Done(); r.finish("test", item, nil) }()
+			if err := r.SavePlan(p, nil); err != nil {
+				t.Fatal(err)
+			}
+			if changed := ctx.Err() != nil; changed != (change != "retention" && change != "manual") {
+				t.Fatal("wrong recording lifecycle after policy update")
+			}
+		})
+	}
+}
+
+func TestScheduleRunsImmediatelyOnBoot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, adapter, admin := testRecorder(t)
+		adapter.latency = time.Minute
+		if err := r.safety.SetAutomation(admin, true); err != nil {
+			t.Fatal(err)
+		}
+		p, _ := r.Plan("test")
+		if err := r.SavePlan(p, &Schedule{Enabled: true, Continuous: true}); err != nil {
+			t.Fatal(err)
+		}
+		<-r.planChanged // Simulate a restored plan without any recent edit.
+		go r.runSchedules(t.Context())
+		synctest.Wait()
+		if !r.Status("test").Starting {
+			t.Fatal("missed active window at boot")
+		}
+	})
+}
+
+func TestScheduleStartsOnServerMinuteAndRefreshesAudio(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, adapter, admin := testRecorder(t)
+		r.config.Audio = true
+		adapter.latency = time.Minute
+		if err := r.safety.SetAutomation(admin, true); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now().Truncate(time.Minute).Add(time.Minute)
+		s := Schedule{Enabled: true, Days: Weekdays{int(start.Weekday())},
+			Start: start.Format("15:04"), End: start.Add(time.Minute).Format("15:04")}
+		p, _ := r.Plan("test")
+		if err := r.SavePlan(p, &s); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(start) - 1300*time.Millisecond)
+		go r.runSchedules(t.Context())
+		synctest.Wait()
+		if r.Status("test").Starting {
+			t.Fatal("started before the selected minute")
+		}
+		time.Sleep(time.Until(start))
+		synctest.Wait()
+		r.mu.Lock()
+		old := r.active["test"]
+		r.mu.Unlock()
+		if old == nil {
+			t.Fatal("missed local clock boundary")
+		}
+		p.Audio = true
+		if err := r.SavePlan(p, nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		r.mu.Lock()
+		next := r.active["test"]
+		r.mu.Unlock()
+		if next == nil || next == old || !time.Now().Equal(start) {
+			t.Fatal("audio edit did not immediately reopen the scheduled source")
+		}
+	})
+}
+
+func TestScheduleMatchesServerZoneAcrossWeekBoundary(t *testing.T) {
+	zone := time.FixedZone("UTC+8", 8*3600)
+	s := Schedule{Enabled: true, Days: Weekdays{1}, Start: "00:00", End: "00:30"}
+	sunday := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+	if s.active(sunday) || !s.active(sunday.In(zone)) || s.active(sunday.Add(30*time.Minute).In(zone)) {
+		t.Fatal("schedule used UTC instead of server-local day or end boundary")
+	}
 }
 
 func TestWeeklySchedule(t *testing.T) {

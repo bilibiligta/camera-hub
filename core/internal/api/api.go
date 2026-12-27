@@ -69,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/setup", s.handleSetup)
 	mux.HandleFunc("/api/v1/devices", s.authRequired(s.handleDevices))
 	mux.HandleFunc("/api/v1/diagnostics", s.authRequired(s.handleDiagnostics))
+	mux.HandleFunc("/api/v1/local-models", s.authRequired(s.handleLocalModels))
 	mux.HandleFunc("/api/v1/devices/", s.authRequired(s.handleDevice))
 	mux.HandleFunc("/api/v1/ptz/", s.authRequired(s.handlePTZ))
 	// 小米云台兼容入口；前端主路径仍走 /api/v1/devices/{id}/ptz（在 handleDevicePTZ 内分发）。
@@ -97,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/settings", s.authRequired(s.handleSettings))
 	mux.HandleFunc("/api/v1/auth/session", s.handleAuthSession)
 	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("/api/v1/auth/password", s.authRequired(s.handleChangePassword))
 	mux.HandleFunc("/api/v1/safety/status", s.authRequired(s.handleSafetyStatus))
 	mux.HandleFunc("/api/v1/safety/stop", s.authRequired(s.handleSafetyStop))
 	mux.HandleFunc("/api/v1/safety/restore", s.authRequired(s.handleSafetyRestore))

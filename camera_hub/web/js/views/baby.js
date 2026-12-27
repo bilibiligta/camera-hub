@@ -69,7 +69,6 @@
     var status = '本地分析已关闭';
     if (s.algorithmUnavailable) status = '未能读取算法配置，请重新加载页面';
     else if (CH.safety.stopped()) status = '平台已停用，检测暂停';
-    else if (!s.automationEnabled) status = '请在录像管理中开启自动化联动';
     else if (s.algorithmEnabled) status = rows.length + ' 台设备 · 已调度 ' + total + ' 项本地分析';
     return '<strong>' + status + '</strong>' +
       (Number.isInteger(jobs) && jobs >= 0 ? '<div class="field-hint">已调度 ' + jobs + ' 个任务，含设备告警订阅。调度数不代表成功解码数。</div>' : '');
@@ -97,11 +96,11 @@
     var cameras = devices().map(function (d, i) { return cameraHTML(d, i, s, disabled); }).join('');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
     var config = '<section class="card"><div class="card-head"><h2>按设备补充检测</h2>' +
-      (admin ? '<a class="button button-sm" href="#/recording">自动化联动</a>' :
+      (admin ? '<button type="button" id="model-manage" class="button button-sm">模型管理</button>' :
         '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad"><div class="analysis-status" id="algo-status" role="status">' + statusHTML() + '</div>' +
       '<div class="setting-row" style="padding-left:0;padding-right:0"><div class="setting-text"><strong>启用本地分析</strong>' +
-      '<p id="algo-priority">只勾选设备缺少的检测项。收到同类设备告警后自动暂停对应分析。</p></div>' +
+      '<p id="algo-priority">只勾选设备缺少的检测项。ONVIF、XM 订阅收到同类告警后暂停对应分析。</p></div>' +
       u.switchHTML('algo-enabled', '启用', s.algorithmEnabled, '', disabled) + '</div>' +
       '<p id="algo-service" class="field-hint mt-3">' + serviceStatus() + '</p>' +
       '<div class="analysis-list" tabindex="0" aria-label="各摄像头检测项">' +
@@ -167,7 +166,58 @@
     }
   }
 
+  var closeModels;
+  function manageModels() {
+    if (!CH.auth.requireAdmin('管理本地模型')) return;
+    var token = CH.api.getToken(), controller = new AbortController(), busy = false, serial = 0;
+    var active = () => !controller.signal.aborted && CH.auth.isAdmin() && token === CH.api.getToken();
+    closeModels = u.openModal({
+      title:'模型管理', subtitle:'导入本机文件，按设备选择检测项', icon:'check', danger:false,
+      body:'<p class="field-hint">移动和普通声音无需模型。人形使用内置 HOG。仅导入可信 ONNX 文件，导入成功后重启服务加载。原文件不会被覆盖。</p>' +
+        '<div data-model-list></div><p role="status" data-model-status>正在读取模型…</p>',
+      cancelText:'关闭', confirmText:'刷新状态',
+      onClose:function(){controller.abort();closeModels=null;},
+      onConfirm:async function(modal){if (!busy) await refresh(modal);return true;},
+      onOpen:function(modal){refresh(modal);}
+    });
+    async function refresh(modal, message) {
+      var version = ++serial, list = modal.querySelector('[data-model-list]'), status = modal.querySelector('[data-model-status]');
+      try {
+        var response = await CH.api.loadLocalModels();
+        if (!active() || version !== serial) return;
+        var items = response.items;
+        list.innerHTML = items.map(function(m,i){
+          var label = m.ready ? '已就绪' : m.installed ? '已安装，待加载或配置' : '未安装';
+          var remote = {yunet:'face_detection_yunet',sface:'face_recognition_sface'}[m.role];
+          return '<section class="model-entry"><div class="row-between"><strong>'+u.esc(m.name)+'</strong><small>'+label+'</small></div>'+
+            '<p class="field-hint">'+u.esc(m.detail)+'</p><code>'+u.esc(m.filename)+'</code>' +
+            '<div class="row">'+(remote ? '<a class="button button-sm" target="_blank" rel="noopener noreferrer" href="https://github.com/opencv/opencv_zoo/tree/main/models/'+remote+'">官方模型下载</a>' : '')+
+            (response.enabled && !m.installed ? '<input type="file" accept=".onnx" aria-label="选择'+u.esc(m.name)+'文件" data-model-file="'+i+'"><button type="button" class="button button-sm" data-model-import="'+i+'">校验并导入</button>' : '')+'</div></section>';
+        }).join('');
+        status.textContent = message || (response.enabled ? '文件仅保存到本地模型目录。' : '模型目录不可用。请启用本地 AI 并检查目录权限。');
+        list.querySelectorAll('[data-model-import]').forEach(function(btn){
+          btn.addEventListener('click',async function(){
+            if (busy || !active()) return;
+            var i = Number(btn.dataset.modelImport), m = items[i], file = list.querySelector('[data-model-file="'+i+'"]').files[0];
+            if (!file || !/\.onnx$/i.test(file.name) || !file.size || file.size > m.max_bytes) {
+              status.textContent = '请选择有效的 ONNX 文件，大小不超过 '+(m.max_bytes>>20)+' MB。'; return;
+            }
+            busy = true; btn.disabled = true; status.textContent = '正在上传并校验模型…';
+            try {
+              var r = await CH.api.importLocalModel(m.role,file,controller.signal);
+              if (!active()) return;
+              if (r.ok) await refresh(modal,'已导入，重启服务后请刷新检查就绪状态。');
+              else status.textContent = r.error || '模型导入失败。';
+            } catch (_) { if (active()) status.textContent = '导入失败，请检查网络和目录权限。'; }
+            finally {busy=false;btn.disabled=false;}
+          });
+        });
+      } catch (_) { if (active() && version === serial) status.textContent = '读取失败，请刷新重试。'; }
+    }
+  }
+
   function mount() {
+    document.getElementById('model-manage')?.addEventListener('click', manageModels);
     var slider = document.getElementById('algo-confidence');
     slider.addEventListener('input', function () {
       document.getElementById('algo-confidence-value').textContent = slider.value + '%';
@@ -196,6 +246,7 @@
   }
 
   function unmount() {
+    if (closeModels) closeModels();
     subscriptions.forEach(function (off) { off(); });
     subscriptions = [];
   }

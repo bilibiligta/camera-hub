@@ -147,6 +147,7 @@
     patch.visionAvailable = config.vision_available || {};
     patch.cryAvailable = !!config.cry_available;
     patch.eventSubscriptions = config.subscriptions || {};
+    patch.eventSubscriptionErrors = config.subscription_errors || {};
     patch.eventTopics = config.event_topics || {};
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
     CH.store.updateSettings(patch);
@@ -387,9 +388,9 @@
     if (CH.auth.state.role !== 'event' && page === 'events') {
       tasks.push(api.loadAlgorithms().then(function (data) {
         if (!current() || CH.router.currentView() !== page || !data) return;
-        var statuses = data.subscriptions || {}, topics = data.event_topics || {};
-        if (JSON.stringify(topics) !== JSON.stringify(CH.store.state.settings.eventTopics || {}) || JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
-          CH.store.updateSettings({eventSubscriptions: statuses, eventTopics: topics});
+        var statuses = data.subscriptions || {}, topics = data.event_topics || {}, failures = data.subscription_errors || {};
+        if (JSON.stringify(failures) !== JSON.stringify(CH.store.state.settings.eventSubscriptionErrors || {}) || JSON.stringify(topics) !== JSON.stringify(CH.store.state.settings.eventTopics || {}) || JSON.stringify(statuses) !== JSON.stringify(CH.store.state.settings.eventSubscriptions || {})) {
+          CH.store.updateSettings({eventSubscriptions: statuses, eventTopics: topics, eventSubscriptionErrors: failures});
         }
       }));
     }

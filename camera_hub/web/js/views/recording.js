@@ -486,20 +486,74 @@
     dialog.style.cssText = 'width:min(820px,94vw);max-height:90vh;color:inherit;margin:auto;overflow:auto';
     dialog.innerHTML = '<div class="row-between"><strong>本地录像回放</strong>' +
       '<button class="button" type="button">关闭</button></div>' +
-      '<p role="status">正在加载录像…</p><video hidden controls playsinline muted style="width:100%;max-height:68vh"></video>';
+      '<p role="status">正在加载录像…</p><video hidden controls playsinline preload="metadata" style="width:100%;max-height:68vh"></video>' +
+      '<div hidden data-stage class="player-stage" style="aspect-ratio:16/9;position:relative"></div>' +
+      '<div class="row mt-2"><button type="button" class="button button-sm" data-compatible>兼容播放</button>' +
+      '<button type="button" class="button button-sm" data-sound hidden>开启声音</button></div>';
     var video = dialog.querySelector('video'), text = dialog.querySelector('p');
     var controller = new AbortController();
-    var objectURL;
+    var objectURL, player;
+    var stage = dialog.querySelector('[data-stage]'), compat = dialog.querySelector('[data-compatible]');
+    var sound = dialog.querySelector('[data-sound]');
+    function releaseFile() {
+      controller.abort();
+      video.onplaying = video.onerror = null;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      video.hidden = true;
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      objectURL = null;
+    }
+    function releasePlayer() {
+      if (player) {
+        player.setAudioEnabled?.(false);
+        player.dispose();
+        player = null;
+      }
+      sound.hidden = true;
+      sound.textContent = '开启声音';
+    }
+    var listening = false;
+    sound.onclick = function () {
+      if (!player?.setAudioEnabled) return;
+      listening = player.setAudioEnabled(!listening);
+      sound.textContent = listening ? '关闭声音' : '开启声音';
+    };
+    compat.onclick = function () {
+      if (!dialog.open || compat.disabled) return;
+      releaseFile();
+      releasePlayer();
+      listening = false;
+      stage.hidden = false;
+      compat.disabled = true;
+      text.textContent = '正在连接兼容回放…';
+      function failed() {
+        text.textContent = '兼容回放失败，请稍后重试或下载原文件。';
+        compat.disabled = false;
+        compat.textContent = '重试兼容播放';
+        sound.hidden = true;
+      }
+      try {
+        player = CH.WebRTCPlayer.attach({container:stage, recordingId:id,
+          deviceId:'recording:' + id.split('/')[0], autoRecover:false,
+          onStatus:function (state) {
+            if (!dialog.open) return;
+            if (state === 'error') failed();
+            if (state === 'live') {
+              text.textContent = '兼容播放中';
+              sound.hidden = false;
+            }
+          }});
+      } catch (_) { failed(); }
+    };
     var close = function () { dialog.close(); };
     dialog.querySelector('button').onclick = close;
     global.addEventListener('hashchange', close);
     dialog.addEventListener('close', function () {
       global.removeEventListener('hashchange', close);
-      controller.abort();
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-      if (objectURL) URL.revokeObjectURL(objectURL);
+      releaseFile();
+      releasePlayer();
       dialog.remove();
       if (currentPlayback === dialog) currentPlayback = null;
     }, { once: true });
@@ -507,15 +561,15 @@
     currentPlayback = dialog;
     dialog.showModal();
     mediaRequest(id, false, controller.signal).then(function (res) { return res.blob(); }).then(function (blob) {
-      if (!dialog.open) return;
-      text.textContent = '';
+      if (!dialog.open || controller.signal.aborted) return;
+      text.textContent = '点击播放，含音轨的录像将播放声音。';
+      video.onplaying = function () { text.textContent = ''; };
       video.hidden = false;
       objectURL = URL.createObjectURL(blob);
-      video.onerror = function () { text.textContent = '此浏览器无法解码该分片，请导出后使用本地播放器打开。'; };
+      video.onerror = function () { text.textContent = '浏览器无法解码原文件，请选择兼容播放。'; };
       video.src = objectURL;
-      video.play().catch(function () { /* 浏览器可能要求用户点击播放。 */ });
     }).catch(function (err) {
-      if (err.name !== 'AbortError') text.textContent = err.message || '录像加载失败';
+      if (!controller.signal.aborted && err.name !== 'AbortError') text.textContent = err.message || '录像加载失败';
     });
   }
 

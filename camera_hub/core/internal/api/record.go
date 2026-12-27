@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"camera-hub/internal/diagnostics"
+	"camera-hub/internal/media"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 	"camera-hub/internal/record"
@@ -298,6 +300,14 @@ func (s *Server) handleRecordings(w http.ResponseWriter, r *http.Request) {
 // handleRecordingDelete 兼容既有删除路由。认证通过后才可按字节范围读取，媒体不可缓存。
 func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/recordings/"), "/")
+	if len(parts) == 3 && parts[2] == "webrtc" {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, errors.New("仅支持 POST"))
+			return
+		}
+		s.openRecordingReplay(w, r, parts[0], parts[1])
+		return
+	}
 	if len(parts) != 2 {
 		handleError(w, model.ErrNotFound)
 		return
@@ -348,4 +358,45 @@ func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, errors.New("仅支持 GET、HEAD 或 DELETE"))
 	}
+}
+
+// 管理界面和嵌入接口分别完成鉴权后，共用文件校验与按需回放。
+func (s *Server) openRecordingReplay(w http.ResponseWriter, r *http.Request, id, name string) {
+	recorder := s.hub.Recorder()
+	dir := recorder.Config().Dir
+	if recorder.IsWriting(dir, id, name) {
+		handleError(w, model.ErrConflict)
+		return
+	}
+	file, err := record.OpenRecording(dir, id, name)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	offer := readPreviewOffer(w, r)
+	if offer == nil {
+		_ = file.Close()
+		return
+	}
+	s.hub.detectorMu.Lock()
+	life := s.hub.runCtx
+	s.hub.detectorMu.Unlock()
+	if life == nil || life.Err() != nil {
+		_ = file.Close()
+		handleError(w, model.ErrDisabled)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	response, err := media.Replay(ctx, life, file, offer, s.hub.transcodeLimiter)
+	if errors.Is(err, media.ErrBudget) {
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if err != nil || len(response) == 0 || len(response) > maxSDP {
+		writeError(w, http.StatusBadGateway, errors.New("录像回放协商失败，请检查录像编码与文件完整性"))
+		return
+	}
+	diagnostics.RecordAction(diagnostics.ActionPlayback)
+	writePreviewAnswer(w, response)
 }

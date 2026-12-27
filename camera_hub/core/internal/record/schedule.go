@@ -327,13 +327,20 @@ func (r *Recorder) SavePlan(plan model.RecordingPlan, schedule *Schedule) error 
 	if !plan.Audio {
 		delete(r.audioWarnings, id)
 	}
-	if item := r.active[id]; item != nil && (!plan.Enabled || (item.kind == "motion" && plan.DisableEvents) || (old.Audio && !plan.Audio) || (item.kind == "schedule" && !r.schedules[id].active(time.Now()))) {
+	// FFmpeg 运行中不能切换音轨、输入或分片时长。先封口，再按新计划重新调度。
+	mediaChanged := old.Audio != plan.Audio || (old.Profile == "sub") != (plan.Profile == "sub") ||
+		old.SegmentMinutes != plan.SegmentMinutes
+	if item := r.active[id]; item != nil && (!plan.Enabled || (item.kind == "motion" && plan.DisableEvents) || (old.Audio && !plan.Audio) || (item.kind == "schedule" && (mediaChanged || !r.schedules[id].active(time.Now())))) {
 		item.cancel()
 		r.mu.Unlock()
 		<-item.done
-		return nil
+	} else {
+		r.mu.Unlock()
 	}
-	r.mu.Unlock()
+	select {
+	case r.planChanged <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -371,16 +378,19 @@ func (r *Recorder) reconcile(ctx context.Context, now time.Time) {
 }
 
 func (r *Recorder) runSchedules(ctx context.Context) {
-	r.refreshBuffers(ctx)
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			r.ForceStopAll()
 			return
-		case now := <-ticker.C:
-			r.reconcile(ctx, now)
+		case <-r.planChanged:
+		case <-timer.C:
 		}
+		r.reconcile(ctx, time.Now())
+		// 对齐服务器当地时间的分钟边界，保留 5 秒健康轮询作为断流恢复。
+		now := time.Now()
+		timer.Reset(min(5*time.Second, time.Minute-time.Duration(now.Second())*time.Second-time.Duration(now.Nanosecond())))
 	}
 }

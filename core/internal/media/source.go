@@ -23,9 +23,10 @@ type Sink func(*description.Media, *rtp.Packet)
 
 // Input owns an already negotiated stream. Run returns on disconnect or cancellation.
 type Input struct {
-	Medias []*description.Media
-	Run    func(context.Context, Sink) error
-	Close  func()
+	converted bool
+	Medias    []*description.Media
+	Run       func(context.Context, Sink) error
+	Close     func()
 }
 
 func (in *Input) release() {
@@ -378,6 +379,17 @@ func (s *Stream) Subscribe(sink Sink) func() {
 		delete(s.sinks, id)
 		s.updateFanoutLocked()
 		s.last = time.Now()
+		if s.input.converted && len(s.sinks) == 0 && len(s.readers) == 0 {
+			// 转码仅供观看，不与录像/分析共享。给快速切换留出短暂的重新挂接时间。
+			idleSince := s.last
+			time.AfterFunc(300*time.Millisecond, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.last == idleSince && len(s.sinks) == 0 && len(s.readers) == 0 {
+					s.cancel()
+				}
+			})
+		}
 		s.mu.Unlock()
 	}
 }

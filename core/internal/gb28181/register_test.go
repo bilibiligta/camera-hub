@@ -472,6 +472,32 @@ func TestLoopbackManualPTZAndTalk(t *testing.T) {
 	}
 }
 
+func TestBroadcastRejectsIncompatibleInvite(t *testing.T) {
+	cam := loopback(t, "udp4")
+	cam.register()
+	cam.catalog()
+	ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+	ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkAuto)
+	started := make(chan error, 1)
+	go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+	cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
+	invite := cam.request("INVITE")
+	invite.ContentType = "application/sdp"
+	invite.Body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9000 RTP/AVP 0\r\na=recvonly\r\n"
+	cam.send(invite)
+	if res := cam.wait("", ""); res.StatusCode != 488 {
+		t.Fatalf("expected incompatible INVITE rejection, got %d", res.StatusCode)
+	}
+	select {
+	case err := <-started:
+		if err == nil || !strings.Contains(err.Error(), "INVITE") || !strings.Contains(err.Error(), "PCMA") {
+			t.Fatal("incompatible offer not reported at INVITE stage")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("incompatible INVITE mistaken for missing INVITE")
+	}
+}
+
 func TestBroadcastTalkLoopback(t *testing.T) {
 	for _, mode := range []string{model.TalkBroadcast, model.TalkAuto} {
 		for _, transport := range []string{"udp4", "tcp4"} {

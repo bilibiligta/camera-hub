@@ -238,6 +238,49 @@ function archivePage(options={}) {
   return page;
 }
 
+test('recorded audio is available on manual playback without autoplay', async()=>{
+  const page=archivePage(), events={}, button={}, status={};
+  const video={hidden:true,play(){assert.fail('must wait for user playback');},pause(){},removeAttribute(){},load(){}};
+  const stage={}, compat={}, sound={}, attached=[], audio=[];
+  page.CH.WebRTCPlayer={attach(opts){
+    attached.push(opts);
+    return {dispose(){opts.closed=true;},setAudioEnabled(value){audio.push(value);return value;}};
+  }};
+  const dialog={style:{},setAttribute(){},querySelector:key=>({button,p:status,video,
+    '[data-stage]':stage,'[data-compatible]':compat,'[data-sound]':sound})[key],
+    addEventListener:(type,fn)=>{events[type]=fn;}, showModal(){this.open=true;},
+    close(){this.open=false;events.close();}, remove(){}};
+  page.document.body={appendChild(){}};
+  page.document.createElement=()=>dialog;
+  page.window.addEventListener=page.window.removeEventListener=()=>{};
+  page.CH.api.mediaRequest=async()=>new Response(new Uint8Array([1]),{headers:{'Content-Type':'video/mp4'}});
+  page.click({replay:clips()[0].ID});
+  await new Promise(resolve=>setImmediate(resolve));
+  try {
+    assert.match(dialog.innerHTML,/<video [^>]*controls[^>]*playsinline/);
+    assert.doesNotMatch(dialog.innerHTML,/\b(?:muted|autoplay)\b/);
+    assert.equal(video.hidden,false);
+    assert.ok(video.src);
+    video.onerror();
+    assert.match(status.textContent,/兼容播放/);
+    assert.equal(attached.length,0);
+    compat.onclick();
+    assert.equal(attached[0].recordingId,clips()[0].ID);
+    assert.equal(attached[0].deviceId,'recording:a');
+    assert.equal(attached[0].autoRecover,false);
+    assert.equal(video.hidden,true);
+    attached[0].onStatus('error');
+    compat.onclick();
+    assert.equal(attached[0].closed,true);
+    attached[1].onStatus('live');
+    assert.equal(sound.hidden,false);
+    sound.onclick();
+    assert.equal(audio.at(-1),true);
+  } finally {dialog.close();}
+  assert.equal(attached[1].closed,true);
+  assert.equal(audio.at(-1),false);
+});
+
 test('only the current filtered page can be selected, stale rows and invalid IDs never reach the API',async()=>{
   const records=clips(32);
   records[0].ID='a/../bad.mp4';

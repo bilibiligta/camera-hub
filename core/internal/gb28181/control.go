@@ -63,7 +63,7 @@ var rejection = regexp.MustCompile("device rejected: status ([456][0-9]{2}) ")
 
 func talkRejection(err error) (string, bool) {
 	if strings.Contains(err.Error(), "no usable audio") {
-		return "设备未返回音频端口", true
+		return "设备的 INVITE 应答缺少可接收 UDP PCMA 8 kHz 的音频端口", true
 	}
 	if match := rejection.FindStringSubmatch(err.Error()); match != nil {
 		code := match[1]
@@ -193,6 +193,11 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			diagnostics.Record("gb28181", "error", reason)
 			return errors.New("国标" + reason)
 		}
+		if h.RejectedSDP() {
+			reason := "语音广播 INVITE 回邀不支持接收 UDP PCMA 8 kHz（平台返回 SIP 488）"
+			diagnostics.Record("gb28181", "error", reason)
+			return errors.New("国标" + reason)
+		}
 		if status == 0 {
 			diagnostics.Record("gb28181", "error", "语音广播 MESSAGE 未匹配到最终响应，也未收到音频 INVITE")
 		} else {
@@ -302,7 +307,10 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 	if s.talks[id] != deviceID || !s.server.TalkStatusFor(id).Active {
 		return model.ErrConflict
 	}
-	s.server.WriteTalkAudio(id, alaw)
+	if err := s.server.WriteTalkAudio(id, alaw); err != nil {
+		diagnostics.Record("gb28181", "error", "点对点对讲 RTP 发送失败")
+		return errors.New("国标对讲 RTP 发送失败，请检查音频连接")
+	}
 	return nil
 }
 

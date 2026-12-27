@@ -18,7 +18,9 @@ services:
   camera-hub:
     environment:
       CAMERA_HUB_VISION_SOCKET: /vision/vision.sock
+      CAMERA_HUB_VISION_MODELS: /models
     volumes:
+      - "${CAMERA_HUB_MODELS_PATH:-./models}:/models"
       - type: volume
         source: vision
         target: /vision

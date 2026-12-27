@@ -219,10 +219,12 @@ func isWeakPassword(username, password string) bool {
 		return true
 	}
 	if len(password) > 0 {
-		first := password[0]
+		var first rune
 		allSame := true
-		for i := 1; i < len(password); i++ {
-			if password[i] != first {
+		for i, ch := range password {
+			if i == 0 {
+				first = ch
+			} else if ch != first {
 				allSame = false
 				break
 			}
@@ -412,6 +414,20 @@ func bearerToken(header string) string {
 	return strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
 }
 
+// 登录与更改密码共用同一账号的失败计数和锁定窗口，调用方持有写锁。
+func (a *Authenticator) failedPasswordLocked(key string) {
+	attempt := a.attempts[key]
+	if attempt == nil {
+		attempt = &loginAttempt{}
+		a.attempts[key] = attempt
+	}
+	attempt.Failures++
+	if attempt.Failures >= maxFailedAttempts {
+		attempt.LockedUntil = time.Now().Add(lockDuration)
+		attempt.Failures = 0
+	}
+}
+
 // Login 校验用户名密码，成功后签发 256bit 随机会话 token（空闲 30min / 绝对 24h）。
 // 连续 5 次失败锁定该用户名 5 分钟；不存在的用户名走哑哈希等价计算防枚举；
 // 对外错误统一，不区分"用户不存在"与"密码错误"。
@@ -436,16 +452,7 @@ func (a *Authenticator) Login(username, password string) (string, string, model.
 	}
 	matched := target.verify(password)
 	if !exists || !matched {
-		attempt := a.attempts[key]
-		if attempt == nil {
-			attempt = &loginAttempt{}
-			a.attempts[key] = attempt
-		}
-		attempt.Failures++
-		if attempt.Failures >= maxFailedAttempts {
-			attempt.LockedUntil = time.Now().Add(lockDuration)
-			attempt.Failures = 0
-		}
+		a.failedPasswordLocked(key)
 		return "", "", "", model.ErrInvalidCredentials
 	}
 	delete(a.attempts, key)

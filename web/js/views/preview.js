@@ -47,29 +47,17 @@
         '<div class="player-shell">' +
           stage +
           '<div class="player-stats" id="preview-stats" hidden></div>' +
-          '<div class="player-bar">' +
+          '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
+          '<div class="player-bar player-top">' +
             '<div class="segmented" id="stream-switch" aria-label="码流切换">' +
               '<button type="button" data-profile="main" aria-pressed="' + (s.streamProfile === 'main') + '">主码流</button>' +
               '<button type="button" data-profile="sub" ' + (d.SubStreamURL ? '' : 'disabled title="尚未配置子码流"') + ' aria-pressed="' + (s.streamProfile === 'sub') + '">子码流</button>' +
             '</div>' +
-            '<button type="button" class="button" id="preview-toggle" ' + (streamUsable ? '' : 'disabled ') + '>停止播放</button>' +
-            '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') + ' aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" title="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '">' + CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') + '<span>' + (previewAudioEnabled ? '声音开' : '静音') + '</span></button>' +
-            '<button type="button" class="button" id="preview-retry" hidden>重新连接</button>' +
             '<button type="button" class="button" id="preview-info" aria-expanded="false" aria-controls="preview-stats">统计</button>' +
             '<span class="spacer"></span>' +
-            '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + (s.streamProfile === 'sub' ? '子码流' : '主码流') + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
-            '<button type="button" class="button" id="preview-fullscreen" aria-label="进入全屏" title="进入全屏">全屏</button>' +
+            '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
           '</div>' +
-        '</div>' +
-      '</section>';
-
-    var g = ptzGates();
-    var ptzPanel =
-      '<section class="card card-pad" id="ptz-panel">' +
-        '<div class="row-between"><h2 style="margin:0;font-size:15px">云台</h2>' +
-          '<span class="badge" id="ptz-gate"></span>'  +
-        '</div>' +
-        '<div class="ptz-stage">' +
+        '<div class="ptz-stage" id="preview-pad" role="group" aria-label="云台方向和变倍" hidden>' +
           '<div class="ptz-controls">' +
             '<div class="pad">' +
               ptzPadButton('up', 'pad-up') + ptzPadButton('left', 'pad-left') +
@@ -80,6 +68,24 @@
               '<div class="zoom-label">变倍</div>' + ptzPadButton('zoomIn', '') + ptzPadButton('zoomOut', '') +
             '</div>' +
           '</div>' +
+        '</div>' +
+          '<div class="player-bar player-bottom">' +
+            '<button type="button" class="button" id="preview-toggle" ' + (streamUsable ? '' : 'disabled ') + '>停止播放</button>' +
+            '<button class="player-audio-btn" type="button" data-audio-toggle="' + u.esc(d.ID) + '" aria-pressed="' + !!previewAudioEnabled + '" ' + (streamUsable ? '' : 'disabled ') + ' aria-label="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '" title="' + (previewAudioEnabled ? '关闭预览声音' : '开启预览声音') + '">' + CH.icon(previewAudioEnabled ? 'volume' : 'volumeOff') + '<span>' + (previewAudioEnabled ? '声音开' : '静音') + '</span></button>' +
+            '<button type="button" class="button" id="preview-ptz" aria-controls="preview-pad" aria-expanded="false">云台</button>' +
+        '<button class="ptt-button" id="ptt-button" type="button" aria-label="按住说话，松开结束" disabled>' +
+          CH.icon('mic') + '<span>按住说话</span>' +
+        '</button>' +
+            '<button type="button" class="button" id="preview-fullscreen" aria-label="进入全屏" title="进入全屏">全屏</button>' +
+          '</div>' +
+        '</div>' +
+      '</section>';
+
+    var g = ptzGates();
+    var ptzPanel =
+      '<section class="card card-pad" id="ptz-panel">' +
+        '<div class="row-between"><h2 style="margin:0;font-size:15px">云台</h2>' +
+          '<span class="badge" id="ptz-gate"></span>'  +
         '</div>' +
         '<div class="card-foot" id="ptz-status" role="status">状态：' + (g.reason || '待命 · 未执行任何动作') + '</div>' +
         '<div class="mt-3">' + CH.ui.infoHint(
@@ -101,9 +107,6 @@
           (mode ? '<select id="talk-mode" aria-label="对讲方式">' + mode + '</select>' : '') +
           '<span id="talk-badge" class="badge">等待画面</span>' +
         '</div>' +
-        '<button class="ptt-button mt-3" id="ptt-button" type="button" disabled>' +
-          CH.icon('mic') + '<span>按住说话</span>' +
-        '</button>' +
         '<div class="ptt-status mt-3">麦克风未启用</div>' +
         '<div class="volume-row mt-4"><div class="row-between"><label class="small strong" for="talk-volume">对讲音量</label><span class="mono" id="talk-volume-label">' + s.settings.talkVolume + '%</span></div><input id="talk-volume" type="number" min="0" step="1" value="' + s.settings.talkVolume + '"' + (CH.auth.isAdmin() ? '' : ' disabled') + '></div>' +
         (stopped ? '<div class="mt-3">' + CH.ui.infoHint(
@@ -145,6 +148,7 @@
         try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       }
     }
+    btn.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     btn.addEventListener('pointerdown', function (e) {
       if (e.button === 0 && e.isPrimary !== false) press(e, '');
     });
@@ -190,6 +194,8 @@
     if (btn) {
       btn.classList.toggle('is-talking', !!live);
       btn.disabled = !!reason || !!ptzTarget;
+      btn.title = reason || (ptzTarget ? '请先停止云台' : '按住说话，松开结束');
+      btn.setAttribute('aria-pressed', String(!!talkSession));
       var label = btn.querySelector('span');
       if (label) label.textContent = live ? '对讲中…松开结束' : (talkSession ? '正在连接…松开取消' : '按住说话');
     }
@@ -386,6 +392,8 @@
     clearTimeout(preview.cooldownTimer);
     if (ms > 0) preview.cooldownTimer = setTimeout(ptzUpdatePadUI, Math.min(ms, 1000));
     else cooldowns.delete(id);
+    var toggle = document.getElementById('preview-ptz');
+    if (toggle) toggle.title = g.reason || '按住方向键移动，松开停止';
     var gate = document.getElementById('ptz-gate');
     if (gate) {
       gate.textContent = g.allowed ? '人工可控' : g.reason;
@@ -427,7 +435,7 @@
     var retry = document.getElementById('preview-retry');
     var failed = state === 'error' || state === 'closed';
     if (label) label.textContent = d.Online ? '正在播放' : (failed ? '画面不可用' : '正在连接');
-    if (retry) retry.hidden = !failed;
+    if (retry) retry.hidden = !failed || !!view.userStopped;
     refreshControls();
   }
 
@@ -455,7 +463,7 @@
     d.Online = false;
     var view = preview = {
       id: d.ID, device: d, profile: CH.store.state.streamProfile, state: 'connecting',
-      savingVolume: false, subscriptions: [], userStopped: false
+      savingVolume: false, subscriptions: [], userStopped: false, generation: 0
     };
     CH.ui.bindDevicePicker(function () {
       if (preview !== view) return;
@@ -467,18 +475,49 @@
         var profile = btn.getAttribute('data-profile');
         if (!current(view) || btn.disabled || profile === view.profile) return;
         CH.store.set({ streamProfile: profile }, 'stream');
-        CH.router.render();
+        view.profile = profile;
+        document.querySelectorAll('#stream-switch button').forEach(function (item) {
+          item.setAttribute('aria-pressed', String(item.getAttribute('data-profile') === profile));
+        });
+        connect();
       });
     });
     var retry = document.getElementById('preview-retry');
     if (retry) retry.addEventListener('click', function () {
-      if (current(view) && !retry.hidden) CH.router.render();
+      if (current(view) && !retry.hidden) connect();
     });
 
     bindVolume(view);
+    var pad = document.getElementById('preview-pad');
+    var ptzToggle = document.getElementById('preview-ptz');
+    function showPad(open) {
+      if (!pad || !ptzToggle) return;
+      if (!open && current(view)) ptzRelease('collapse');
+      pad.hidden = !open;
+      ptzToggle.setAttribute('aria-expanded', String(open));
+      ptzToggle.textContent = open ? '收起' : '云台';
+      ptzToggle.setAttribute('aria-label', open ? '收起云台' : '展开云台');
+    }
+    showPad(false);
+    if (ptzToggle && pad) ptzToggle.addEventListener('click', function () {
+      if (!current(view)) return;
+      if (pad.hidden && stats && !stats.hidden && info) info.click();
+      showPad(pad.hidden);
+    });
+    view.escapeHandler = function (e) {
+      if (!current(view) || e.key !== 'Escape') return;
+      stopControls('escape');
+      if (view.windowFull) setWindowFull(false);
+      if (pad && !pad.hidden) {
+        showPad(false);
+        ptzToggle.focus?.();
+      }
+    };
+    document.addEventListener('keydown', view.escapeHandler);
     var info = document.getElementById('preview-info');
     var stats = document.getElementById('preview-stats');
     if (info && stats) info.addEventListener('click', function () {
+      if (stats.hidden) showPad(false);
       stats.hidden = !stats.hidden;
       info.setAttribute('aria-expanded', String(!stats.hidden));
       clearTimeout(view.statsTimer);
@@ -497,36 +536,69 @@
       refresh();
     });
     var playToggle = document.getElementById('preview-toggle');
+    function disconnect() {
+      stopControls('playback');
+      view.generation++;
+      if (view.player) view.player.dispose();
+      view.player = null;
+    }
+    // 只替换视频连接，保留全屏元素、方向盘和对讲方式。
+    function connect() {
+      if (!current(view) || !d.Enabled || !stage) return;
+      disconnect();
+      if (!CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) { playerStatus(view, 'error'); return; }
+      view.userStopped = false;
+      if (playToggle) playToggle.textContent = '停止播放';
+      playerStatus(view, 'connecting');
+      var generation = view.generation;
+      view.player = CH.WebRTCPlayer.attach({
+        container: stage, deviceId: view.id, autoRecover: true, profile: view.profile,
+        onStatus: function (state) {
+          if (generation === view.generation) playerStatus(view, state);
+        }
+      });
+    }
     if (playToggle) playToggle.addEventListener('click', function () {
       if (!current(view)) return;
-      if (view.player) { view.userStopped = true; view.player.dispose(); view.player = null; view.state = 'closed'; playToggle.textContent = '开始播放'; playerStatus(view, 'closed'); return; }
-      var stage = document.getElementById('player-stage');
-      if (!stage || !CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) return;
-      view.userStopped = false;
-      playToggle.textContent = '停止播放'; view.state = 'connecting';
-      view.player = CH.WebRTCPlayer.attach({container:stage, deviceId:view.id, autoRecover:true, profile:view.profile, onStatus:function(state){playerStatus(view,state);}});
+      if (!view.player) { connect(); return; }
+      view.userStopped = true;
+      disconnect();
+      playToggle.textContent = '开始播放';
+      playerStatus(view, 'closed');
     });
 
     var fullscreen = document.getElementById('preview-fullscreen');
+    var shell = document.querySelector('.player-shell');
+    function setWindowFull(active) {
+      if (!current(view) || !shell) return;
+      view.windowFull = active;
+      shell.classList.toggle('is-window-full', active);
+      updateFullscreenButton();
+    }
     function updateFullscreenButton() {
       if (!fullscreen) return;
-      var active = !!document.fullscreenElement;
+      var active = !!document.fullscreenElement || view.windowFull;
       fullscreen.textContent = active ? '退出全屏' : '全屏';
       fullscreen.setAttribute('aria-label', active ? '退出全屏' : '进入全屏');
       fullscreen.title = active ? '退出全屏' : '进入全屏';
     }
     if (fullscreen) fullscreen.addEventListener('click', async function () {
-      var shell = document.querySelector('.player-shell');
-      if (!shell) return;
+      if (!current(view) || !shell) return;
+      stopControls('fullscreen');
       try {
-        if (document.fullscreenElement) await document.exitFullscreen();
+        if (view.windowFull) setWindowFull(false);
+        else if (document.fullscreenElement) await document.exitFullscreen();
         else if (shell.requestFullscreen) await shell.requestFullscreen();
-        else CH.ui.toast('当前浏览器不支持全屏', 'warn');
-      } catch (_) { CH.ui.toast('当前浏览器不支持全屏', 'warn'); }
+        else setWindowFull(true);
+      } catch (_) { if (!document.fullscreenElement) setWindowFull(true); }
       updateFullscreenButton();
     });
-    view.fullscreenHandler = updateFullscreenButton;
-    document.addEventListener('fullscreenchange', updateFullscreenButton);
+    view.fullscreenHandler = function () {
+      if (!current(view)) return;
+      stopControls('fullscreen');
+      updateFullscreenButton();
+    };
+    document.addEventListener('fullscreenchange', view.fullscreenHandler);
     updateFullscreenButton();
 
     // 本机播放音量与对讲、录像和摄像头麦克风互相独立。
@@ -562,15 +634,7 @@
     });
     refreshControls();
     var stage = document.getElementById('player-stage');
-    if (!d.Enabled || !stage) return;
-    if (!CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) { playerStatus(view, 'error'); return; }
-    view.player = CH.WebRTCPlayer.attach({
-      container: stage,
-      deviceId: view.id,
-      autoRecover: true,
-      profile: view.profile,
-      onStatus: function (state) { playerStatus(view, state); }
-    });
+    connect();
   }
 
   function unmount() {
@@ -583,6 +647,7 @@
 
     clearTimeout(view.statsTimer);
     if (view.fullscreenHandler && document.removeEventListener) document.removeEventListener('fullscreenchange', view.fullscreenHandler);
+    if (view.escapeHandler && document.removeEventListener) document.removeEventListener('keydown', view.escapeHandler);
     stopControls('navigation');
     if (view.player) view.player.dispose();
   }

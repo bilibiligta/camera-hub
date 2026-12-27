@@ -208,8 +208,11 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		syncJobs()
-		if r.Scheduled() != 0 || s.subscription(1).Err() == nil {
-			t.Fatal("automation off did not stop forwarding")
+		if r.Scheduled() != 1 || s.subscription(1).Err() != nil {
+			t.Fatal("automation off interrupted native event reception")
+		}
+		if e := <-out; e.Type != model.EventHuman {
+			t.Fatal("native event lost with automation off")
 		}
 		if err := r.safety.SetAutomation(admin, true); err != nil {
 			t.Fatal(err)
@@ -217,25 +220,25 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 		syncJobs()
 		cancel()
 		synctest.Wait()
-		if r.Scheduled() != 0 || s.subscriptionCount() != 3 || s.subscription(2).Err() == nil {
+		if r.Scheduled() != 0 || s.subscriptionCount() != 2 || s.subscription(1).Err() == nil {
 			t.Fatal("parent shutdown leaked task")
 		}
 		ctx = t.Context()
 		syncJobs()
 		out = make(chan model.Event, 1)
 		syncJobs()
-		if s.subscriptionCount() != 5 || s.subscription(3).Err() == nil {
+		if s.subscriptionCount() != 4 || s.subscription(2).Err() == nil {
 			t.Fatal("replaced output was not reattached")
 		}
 		r.CloseAll()
 		r.CloseAll()
 		syncJobs()
-		if s.subscriptionCount() != 6 || r.Scheduled() != 1 {
+		if s.subscriptionCount() != 5 || r.Scheduled() != 1 {
 			t.Fatal("could not restart after stop")
 		}
 		r.safety.StopAll()
 		syncJobs()
-		if r.Scheduled() != 0 || s.subscription(5).Err() == nil {
+		if r.Scheduled() != 0 || s.subscription(4).Err() == nil {
 			t.Fatal("safety stop ignored")
 		}
 	})

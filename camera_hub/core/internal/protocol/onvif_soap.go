@@ -150,14 +150,25 @@ func (a *ONVIFAdapter) soap(ctx context.Context, endpoint, action, body string, 
 	if err != nil || len(payload) > maxSOAPResponse {
 		return nil, errors.New("ONVIF 响应读取失败或过大")
 	}
-	var envelopeResponse struct {
+	type soapEnvelope struct {
 		XMLName xml.Name `xml:"Envelope"`
 		Body    struct {
 			Fault    *onvifFault
 			Response onvifResponse `xml:",any"`
 		}
 	}
+	var envelopeResponse soapEnvelope
 	err = xml.Unmarshal(payload, &envelopeResponse)
+	// Some cameras serialize boolean TopicSet attributes without quotes.
+	// Relax only the metadata probe. Never reuse a partially decoded envelope
+	// or relax authentication, service discovery, controls or actual alerts.
+	var syntax *xml.SyntaxError
+	if action == getEventProperties && errors.As(err, &syntax) && strings.Contains(syntax.Msg, "unquoted") {
+		dec := xml.NewDecoder(bytes.NewReader(payload))
+		dec.Strict = false
+		envelopeResponse = soapEnvelope{}
+		err = dec.Decode(&envelopeResponse)
+	}
 	if err == nil && envelopeResponse.Body.Fault != nil {
 		return nil, envelopeResponse.Body.Fault.err()
 	}

@@ -64,6 +64,7 @@ type Recorder struct {
 	audioWarnings map[string]string
 	plans         map[string]model.RecordingPlan
 	schedules     map[string]Schedule
+	planChanged   chan struct{}
 	pausedUntil   map[string]time.Time
 	plansFile     string
 }
@@ -89,6 +90,7 @@ func NewRecorder(adapters map[string]protocol.Adapter, safety *control.SafetySta
 		audioWarnings: make(map[string]string),
 		plans:         make(map[string]model.RecordingPlan),
 		schedules:     make(map[string]Schedule),
+		planChanged:   make(chan struct{}, 1),
 		pausedUntil:   make(map[string]time.Time),
 	}
 }

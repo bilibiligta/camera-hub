@@ -21,8 +21,14 @@ class Element {
   dataset = {};
   attrs = {};
   disabled = false;
-  classList = { add() {}, remove() {}, toggle() {} };
+  classes = new Set();
+  classList = {
+    add: name => this.classes.add(name), remove: name => this.classes.delete(name),
+    toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name)
+  };
+  click() { this.fire('click'); }
   addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(cb => cb !== fn); }
   fire(type, fields = {}) {
     const event = { type, button: 0, pointerId: 1, preventDefault() {}, ...fields };
     for (const fn of this.listeners[type] || []) fn(event);
@@ -75,7 +81,11 @@ function browser(opts = {}) {
   };
   const directions = ['up', 'left', 'right', 'down', 'zoomIn', 'zoomOut'];
   document.getElementById = name => dom[name];
-  document.querySelector = selector => selector === '.ptt-status' && dom.talkStatus;
+  document.querySelector = selector => ({'.ptt-status':dom.talkStatus,'.player-shell':dom.shell})[selector];
+  document.exitFullscreen = async () => {
+    document.fullscreenElement = null;
+    document.fire('fullscreenchange');
+  };
   document.querySelectorAll = selector => ({
     '.pad-button[data-dir]': directions.map(name => dom[name]),
     '#stream-switch button': [dom.main, dom.sub],
@@ -87,8 +97,14 @@ function browser(opts = {}) {
     render() {
       view.unmount();
       const html = view.render();
-      dom = { talkStatus: new Element(), audio: new Element() };
+      s.html = html;
+      dom = { talkStatus: new Element(), audio: new Element(), shell: new Element() };
+      if (!opts.windowOnly) dom.shell.requestFullscreen = async () => {
+        document.fullscreenElement = dom.shell;
+        document.fire('fullscreenchange');
+      };
       for (const [, name] of html.matchAll(/\bid="([^"]+)"/g)) dom[name] = new Element();
+      dom['preview-stats'].hidden = true;
       for (const dir of directions) {
         dom[dir] = new Element();
         dom[dir].dataset.dir = dir;
@@ -138,6 +154,77 @@ function browser(opts = {}) {
   scripts[1].runInContext(ctx);
   CH.router.render();
   return s;
+}
+
+test('画内工具均在全屏容器内部，模式和音量设置仍在外部', () => {
+  const b = browser();
+  const shell = b.html.split('class="player-shell">')[1].split('</section>')[0];
+  for (const id of ['preview-ptz','preview-pad','pad-stop','ptt-button','preview-toggle','preview-info','preview-fullscreen','stream-switch']) {
+    assert(shell.includes('id="' + id + '"'), id);
+    assert.equal(b.html.split('id="' + id + '"').length, 2);
+  }
+  assert.match(shell, /data-audio-toggle=/);
+  assert.doesNotMatch(shell, /id="talk-(mode|volume)"/);
+  assert(b.el('talk-mode') && b.el('talk-volume'));
+  assert.equal(b.el('preview-pad').hidden,true);
+  b.leave();
+});
+
+test('收起云台、切换统计或 Esc 都立即停止移动，方向盘和统计互斥', async () => {
+  for (const action of ['collapse','stats','escape']) {
+    const b = browser();
+    b.live();
+    const toggle = b.el('preview-ptz');
+    toggle.click();
+    assert.equal(toggle.getAttribute('aria-expanded'),'true');
+    assert.equal(b.el('preview-pad').hidden,false);
+    b.el('left').fire('pointerdown',{pointerType:'touch'});
+    await flush();
+    if (action==='stats') b.el('preview-info').click();
+    if (action==='collapse') toggle.click();
+    if (action==='escape') b.document.fire('keydown',{key:'Escape'});
+    await flush();
+    assert.equal(b.el('preview-pad').hidden,true);
+    assert.equal(toggle.getAttribute('aria-expanded'),'false');
+    assert.deepEqual(b.stops,['one']);
+    toggle.click();
+    assert.equal(b.el('preview-stats').hidden,true);
+    b.leave();
+    assert.equal(b.document.listeners.keydown.length,0);
+  }
+});
+
+for (const windowOnly of [true,false]) {
+  test('原生或窗口全屏切换码流保留工具，停止旧对讲并忽略过期回调 ' + windowOnly, async () => {
+    const b = browser({windowOnly});
+    b.live();
+    const full = b.el('preview-fullscreen');
+    full.click();
+    await flush();
+    if (windowOnly) assert(b.el('shell').classes.has('is-window-full'));
+    else assert.equal(b.document.fullscreenElement,b.el('shell'));
+    assert.equal(full.textContent,'退出全屏');
+    const ptt = b.el('ptt-button');
+    ptt.fire('pointerdown',{pointerType:'touch'});
+    await flush();
+    assert.equal(ptt.getAttribute('aria-pressed'),'true');
+    b.el('sub').click();
+    assert.equal(b.sessions[0].closed,1);
+    assert.equal(b.el('preview-fullscreen'),full);
+    assert.equal(b.players[1].profile,'sub');
+    b.players[0].onStatus('live');
+    assert.equal(ptt.disabled,true);
+    b.live();
+    ptt.fire('keydown',{key:'Enter'});
+    await flush();
+    if (windowOnly) b.document.fire('keydown',{key:'Escape'});
+    else await b.document.exitFullscreen();
+    assert.equal(b.sessions[1].closed,1);
+    assert.equal(full.textContent,'全屏');
+    assert(!b.el('shell').classes.has('is-window-full'));
+    b.leave();
+    assert.equal(b.document.listeners.fullscreenchange.length,0);
+  });
 }
 
 test('手动停止后重新播放仍启用断流恢复，停止期间不重建连接', () => {

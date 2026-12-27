@@ -2,6 +2,8 @@
 
 ## 工作区与权限
 
+- 每次启动和压缩恢复必须核对 `docs/REQUIREMENTS.md` 顶部的 2026-12-27 确认项、需求历史 U08 起的修订及本机同日原件。以 v1.7.30 的已知可用对讲和多设备预览为回归基线，逐项对比实际链路。未经用户修订不得移除旧能力。夜间只有在保存设备快照并能确认设备音量很低时才可实机发声，否则只做无声检查。测试后恢复并核对。精简输出和重复验证，保留有效证据。
+
 - 主 Agent 和每一个子 Agent 在新会话、交接或上下文压缩后，先在仓库根目录运行 `node deploy/check-requirements.cjs --local`，然后重新读 `docs/REQUIREMENTS_HISTORY.md`、本机 `docs/local-requirements/` 的原附件和全部补充原话。迁移环境如无私有资料，以不带 `--local` 的命令核验脱敏基准，明确记录缺失，不能宣称已核对原话。原话不得推送、打包或写入日志。不得把摘要、开发默认值或历史实现改写成用户的要求。
 
 - 以当前项目根目录为工作区。本机记忆文件不提交。每次新会话、交接或上下文压缩后，先重新读取本文件，运行 `git status --short --branch`、`git log -1 --oneline --decorate`，再读 `docs/PRODUCT_REQUIREMENTS.md`、`docs/REQUIREMENTS.md`、`docs/DEVELOPMENT_PROGRESS.md`、`docs/REAL_DEVICE_TODO.md` 及本机已有的 `docs/PROJECT_MEMORY.md`。以工作树、代码和验证记录核对进展，不能从历史摘要或版本号推断验收通过。

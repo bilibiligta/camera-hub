@@ -617,7 +617,7 @@ test('本地与媒体库混排，上传失败不发残缺任务，重试复用�
   page.click('media-append');
   await page.el('start').click();
   assert.equal(page.submitted.length,0);
-  assert.match(page.el('status').textContent,/上传失败/);
+  assert.match(page.el('status').textContent,/上传失败.*写权限/);
   await page.el('start').click();
   assert.deepEqual(uploads,['first.wav','last.wav','last.wav']);
   assert.deepEqual(page.submitted[0].media_ids,['clip-1','clip-3','m-gate']);

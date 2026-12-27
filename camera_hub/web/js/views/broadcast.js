@@ -333,6 +333,15 @@
       }
     }
 
+    function uploadError(result) {
+      if (!result?.status) return '网络异常或上传超时，请检查连接。';
+      if (result.status === 401 || result.status === 403) return '请检查登录状态和管理员权限。';
+      if (result.status === 413) return '单个音频文件不能超过 10 MB。';
+      if (result.status >= 500) return '广播存储读写失败，请检查目录写权限和磁盘空间。';
+      if (result.status === 400 && /最多|总容量/.test(result.error)) return '媒体库已满，请删除不再使用的音频。';
+      return '请检查文件格式、大小和音频内容。';
+    }
+
     function removeMedia(ids) {
       if (!ids.length) { mediaStatus('请先选择要删除的音频'); return; }
       if (!global.confirm('确认删除所选的 ' + ids.length + ' 个音频？删除后关联历史任务将无法直接重发。')) return;
@@ -388,7 +397,8 @@
         for (const file of files) {
           if (disposed) return;
           mediaStatus('正在上传 ' + (uploaded+1) + ' / ' + files.length);
-          if (!(await api.uploadMedia(file))?.ok) return '已上传 ' + uploaded + ' 个，其余未上传，请重新选择。';
+          const result = await api.uploadMedia(file);
+          if (!result?.ok) return '已上传 ' + uploaded + ' 个，其余未上传。' + uploadError(result);
           uploaded++;
         }
         input.value = '';
@@ -533,7 +543,7 @@
             if (job.controller.signal.aborted) return;
             const item = result?.data?.item;
             if (!result?.ok || !item?.id) {
-              status('上传失败，任务未创建。请检查媒体库容量后重试。');
+              status('上传失败，任务未创建。' + uploadError(result));
               return;
             }
             media.push({name:clip.file.name,size:clip.file.size,...item});

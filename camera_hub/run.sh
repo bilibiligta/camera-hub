@@ -63,6 +63,14 @@ CONF_DIR="/data/camera-hub"
 # RECORD_PATH 在 /data 内；RECORDING_PATH 可能是 /share 下由 Samba/NFS 加载项挂载的 NAS 目录
 mkdir -p "${CONF_DIR}" "${RECORD_PATH}" "${RECORDING_PATH}"
 
+# 1.7.37 的默认父目录 /data 不允许 abc 自行创建广播库。
+# 保持现有目录与文件，单独处理加载项自有目录，绝不递归更改挂载点。
+if [ ! -L /data/broadcast-media ]; then
+  mkdir -p /data/broadcast-media
+  chown abc:abc /data/broadcast-media
+  chmod 700 /data/broadcast-media
+fi
+
 # go2rtc 最小可用配置：流由核心通过 API 动态管理。
 # 仅当文件不存在时生成，用户可在 /data 中自行覆盖。
 if [ ! -f "${CONF_DIR}/go2rtc.yaml" ]; then
@@ -171,6 +179,15 @@ if [ "$(read_option 'local_ai' 'false')" = true ]; then
   ai_dir="$(mktemp -d /run/camera-hub-ai.XXXXXX)"
   chown abc:abc "$ai_dir"
   models=/share/camera-hub/models
+  if [ ! -e "$models" ]; then
+    if { [ -d /share ] || mkdir -m 755 /share; } &&
+       { [ -d /share/camera-hub ] || mkdir -m 755 /share/camera-hub; } && mkdir "$models"; then
+      chown abc:abc "$models"
+    else
+      warn "Cannot create local model folder. Check share permissions."
+    fi
+  fi
+  export CAMERA_HUB_VISION_MODELS="$models"
   worker=/opt/camera-hub/vision/worker.py
   export CAMERA_HUB_VISION_SOCKET="$ai_dir/vision.sock"
   if [ -f "$models/baby_cry.onnx" ]; then

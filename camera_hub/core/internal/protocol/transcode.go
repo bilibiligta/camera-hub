@@ -19,6 +19,7 @@ import (
 type TranscodeLimiter struct {
 	previewMu sync.Mutex
 	previews  map[string]time.Time
+	timers    map[string]*time.Timer
 	slots     chan struct{}
 }
 
@@ -27,7 +28,7 @@ func NewTranscodeLimiter(max int) *TranscodeLimiter {
 	if max <= 0 {
 		max = 1
 	}
-	return &TranscodeLimiter{slots: make(chan struct{}, max), previews: make(map[string]time.Time)}
+	return &TranscodeLimiter{slots: make(chan struct{}, max), previews: make(map[string]time.Time), timers: make(map[string]*time.Timer)}
 }
 
 // TryAcquire 尝试占用一个转码额度；额度用尽返回 false。
@@ -92,7 +93,7 @@ func (l *TranscodeLimiter) Preview(ctx context.Context, client *Go2RTCClient, id
 			if time.Since(since) < 25*time.Second || !relay.reclaimPreview(ctx, old) {
 				continue
 			}
-			delete(l.previews, old)
+			l.forgetLocked(old)
 			reused = true
 			break
 		}
@@ -117,7 +118,34 @@ func (l *TranscodeLimiter) Preview(ctx context.Context, client *Go2RTCClient, id
 		return "", err
 	}
 	l.previews[name] = time.Now()
+	// 原生设备不访问小米中继，不能等下一次小米请求才归还共享转码额度。
+	if old := l.timers[name]; old != nil {
+		old.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(25*time.Second, func() {
+		l.previewMu.Lock()
+		defer l.previewMu.Unlock()
+		if l.timers[name] != timer {
+			return
+		}
+		if relay.reclaimPreview(context.Background(), name) {
+			l.forgetLocked(name)
+			l.Release()
+			return
+		}
+		timer.Reset(10 * time.Second)
+	})
+	l.timers[name] = timer
 	return name, nil
+}
+
+func (l *TranscodeLimiter) forgetLocked(name string) {
+	if timer := l.timers[name]; timer != nil {
+		timer.Stop()
+		delete(l.timers, name)
+	}
+	delete(l.previews, name)
 }
 
 // 已确认空闲时同步注销转码别名，避免旧地址再次触发转码并超出并发上限。
@@ -171,7 +199,7 @@ func (l *TranscodeLimiter) DropPreview(id string) bool {
 	defer l.previewMu.Unlock()
 	name := ".camera-hub-h264-" + id
 	if _, ok := l.previews[name]; ok {
-		delete(l.previews, name)
+		l.forgetLocked(name)
 		l.Release()
 		return true
 	}

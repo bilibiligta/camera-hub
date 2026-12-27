@@ -110,7 +110,7 @@
       var state = CH.store && CH.store.state;
       if (!state) return true;
       if (opts.gbChannel) return !state.gb28181 || state.gb28181.enabled;
-      if (opts.archiveIndex) return true;
+      if (opts.archiveIndex || opts.recordingId) return true;
       if (state.selectedDeviceId && state.selectedDeviceId !== deviceId) return false;
       if (opts.profile && state.streamProfile && opts.profile !== state.streamProfile) return false;
       return state.devices.some(function (d) { return d.ID === deviceId && d.Enabled; });
@@ -428,7 +428,9 @@
         setStatus('connecting', '正在协商音视频…');
         if (!active()) return;
         signalController = typeof AbortController === 'function' ? new AbortController() : null;
-        var pending = CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal, opts.archiveIndex, opts.archiveStart);
+        var pending = opts.recordingId
+          ? CH.api.replaySignal(opts.recordingId, sdp, signalController && signalController.signal)
+          : CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal, opts.archiveIndex, opts.archiveStart);
         signaling = true;
         var answerSDP = await pending;
         signaling = false;
@@ -451,6 +453,10 @@
             transcode_busy:'兼容转码已满，请尝试子码流或稍后重试',
             media_format:'设备媒体格式无法播放，请检查编码设置'
           }[err.mediaCode]);
+          return;
+        }
+        if (signaling && opts.recordingId) {
+          setStatus('error', '录像回放失败，请检查文件和编码');
           return;
         }
         if (signaling && opts.archiveIndex) {

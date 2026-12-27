@@ -106,7 +106,7 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 		u.RawQuery != "" || u.Fragment != "" || u.Path != "/"+id || !deviceIDPattern.MatchString(id) {
 		return nil, model.ErrUnsupported
 	}
-	args := []string{"-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "15000000", "-fflags", "+discardcorrupt", "-threads", "1", "-allowed_media_types"}
+	args := []string{"-nostdin", "-loglevel", "error", "-filter_threads", "1", "-rtsp_transport", "tcp", "-timeout", "15000000", "-fflags", "+discardcorrupt", "-threads", "1", "-allowed_media_types"}
 	if visionMask(detector) != 0 {
 		return append(args, "video", "-i", src, "-map", "0:v:0", "-an", "-vf",
 			"fps=2,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,format=bgr24",
