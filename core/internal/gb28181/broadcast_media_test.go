@@ -58,6 +58,8 @@ func TestBroadcastNegotiatedG711(t *testing.T) {
 			invite.Body = fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d %s %d\r\na=rtpmap:%d %s/8000\r\na=recvonly\r\n%s", port, transport, tc.pt, tc.pt, tc.codec, setup)
 			if tc.codec == "PCMA" {
 				invite.Body = strings.Replace(invite.Body, "a=recvonly", "a=sendonly", 1)
+				// An unrelated SDP host must never receive this camera's audio.
+				invite.Body = strings.Replace(invite.Body, "c=IN IP4 127.0.0.1", "c=IN IP4 192.0.2.1", 1)
 			}
 			cam.send(invite)
 			answer := cam.wait("", "")

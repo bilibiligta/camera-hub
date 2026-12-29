@@ -273,6 +273,13 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 		return true
 	}
 	offer, reason := parseVoiceOffer(body, true)
+	// Some cameras advertise another interface in the reverse INVITE.
+	// Never contact that address. Pin media to the already matched REGISTER
+	// and signaling peer, retaining only the negotiated media port.
+	if reason == "" && peer.To4() != nil && !peer.Equal(net.ParseIP(offer.host)) &&
+		(offer.port >= 1024 || (offer.transport == "TCP/RTP/AVP" && offer.setup == "active")) {
+		offer.host = peer.String()
+	}
 	socket := &voiceSocket{offer: offer}
 	fail := func(detail string) {
 		s.mu.Lock()
