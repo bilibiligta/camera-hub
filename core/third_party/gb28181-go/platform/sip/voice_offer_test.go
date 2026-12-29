@@ -19,7 +19,7 @@ func TestVoiceOfferCompatibility(t *testing.T) {
 		{"8000 RTP/AVP 0\r\na=rtpmap:0 PCMA/8000", "", "编码", 0},
 		{"8000 RTP/AVP 111\r\na=rtpmap:111 PCMA/16000", "", "编码", 0},
 		{"8000 RTP/AVP 111\r\na=rtpmap:111 PCMA/8000/2", "", "编码", 0},
-		{"8000 RTP/AVP 8\r\na=sendonly", "", "方向", 0},
+		{"8000 RTP/AVP 8\r\na=sendonly", "PCMA", "", 8},
 		{"8000 RTP/AVP 8\r\na=inactive", "", "方向", 0},
 		{"8000 RTP/SAVP 8", "", "传输", 0},
 		{"8000 TCP/RTP/AVP 0", "", "角色", 0},

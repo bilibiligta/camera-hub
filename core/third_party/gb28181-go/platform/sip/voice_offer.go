@@ -72,7 +72,10 @@ func parseVoiceOffer(body string, broadcast bool) (voiceOffer, string) {
 	if direction == "a=inactive" {
 		return o, "音频方向为 inactive，设备停用音频"
 	}
-	if direction == "a=sendonly" {
+	// Some single-channel devices describe the platform's direction in the
+	// reverse INVITE. Only an already authorized, REGISTER-bound Broadcast
+	// can use this convention. A direct talk answer must still receive.
+	if direction == "a=sendonly" && !broadcast {
 		return o, "音频方向为 sendonly，设备仅发送"
 	}
 	switch o.transport {

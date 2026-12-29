@@ -56,6 +56,9 @@ func TestBroadcastNegotiatedG711(t *testing.T) {
 			invite := cam.request("INVITE")
 			invite.ContentType = "application/sdp"
 			invite.Body = fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d %s %d\r\na=rtpmap:%d %s/8000\r\na=recvonly\r\n%s", port, transport, tc.pt, tc.pt, tc.codec, setup)
+			if tc.codec == "PCMA" {
+				invite.Body = strings.Replace(invite.Body, "a=recvonly", "a=sendonly", 1)
+			}
 			cam.send(invite)
 			answer := cam.wait("", "")
 			if answer.StatusCode != 200 || !strings.Contains(answer.Body, fmt.Sprintf("%s %d\r\na=rtpmap:%d %s/8000", transport, tc.pt, tc.pt, tc.codec)) || !strings.Contains(answer.Body, "a=sendonly") {
