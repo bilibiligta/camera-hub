@@ -186,6 +186,17 @@ func (p *Pool) Open(ctx context.Context, key string, open Opener) (*Stream, erro
 		p.mu.Unlock()
 		setup, end := context.WithTimeout(ctx, 18*time.Second)
 		stop := context.AfterFunc(owner, end)
+		// An adapter panic or Goexit unwinds the opening request. Publish a
+		// failure to shared readers and Close without swallowing the panic.
+		published := false
+		defer func() {
+			if !published {
+				stop()
+				end()
+				cancel()
+				p.finishOpen(key, e, ErrSource)
+			}
+		}()
 		input, err := open(setup)
 		e.interrupted = ctx.Err() != nil
 		if err == nil && setup.Err() != nil {
@@ -205,13 +216,8 @@ func (p *Pool) Open(ctx context.Context, key string, open Opener) (*Stream, erro
 				input.release()
 			}
 		}
-		p.mu.Lock()
-		e.err = err
-		if err != nil && p.entries[key] == e {
-			delete(p.entries, key)
-		}
-		close(e.ready)
-		p.mu.Unlock()
+		p.finishOpen(key, e, err)
+		published = true
 		if err != nil {
 			return nil, err
 		}
@@ -229,6 +235,16 @@ func (p *Pool) Open(ctx context.Context, key string, open Opener) (*Stream, erro
 		}
 		return e.stream, nil
 	}
+}
+
+func (p *Pool) finishOpen(key string, e *entry, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e.err = err
+	if err != nil && p.entries[key] == e {
+		delete(p.entries, key)
+	}
+	close(e.ready)
 }
 
 func (p *Pool) Close() {

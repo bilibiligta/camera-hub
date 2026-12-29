@@ -1591,7 +1591,7 @@ func (s *Server) requestCatalog(deviceID string) error {
 }
 
 // teardownDevice stops every session of a device and notifies the bound
-// cameras (used on unregister / keepalive OFF).
+// cameras on unregister. Keepalive OFF retains the registration instead.
 func (s *Server) teardownDevice(deviceID string) {
 	s.OnDeviceOffline(deviceID)
 	s.unsubscribeDevice(deviceID)
@@ -1657,8 +1657,11 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 		// stop its sessions instead of waiting for the heartbeat timeout.
 		if p.Status != "" && p.Status != "OK" {
 			slog.Info("gb28181: keepalive reports device down", "device", p.DeviceID, "status", p.Status)
-			s.teardownDevice(p.DeviceID)
 			s.deviceMgr.MarkOffline(p.DeviceID)
+			// OFF keeps the registration. Retire in-flight requests but
+			// retain the subjects so the next OK can resume via subscribeLoop.
+			s.SuspendSubscriptions(p.DeviceID)
+			s.OnDeviceOffline(p.DeviceID)
 			if s.db != nil {
 				if err := s.db.MarkDeviceOffline(context.Background(), p.DeviceID); err != nil {
 					slog.Warn("gb28181: failed to mark device offline in DB", "device", p.DeviceID, "error", err)

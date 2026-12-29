@@ -126,18 +126,45 @@ func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, lates
 	r.mu.Lock()
 	b.seconds = min(b.plan.EventPreSeconds, int((latest-oldest)/time.Second))
 	delete(r.failures, b.plan.DeviceID)
-	if b.trigger.IsZero() {
+	// 最后一个关键帧分片可能同时覆盖 30 分钟边界和延录终点。
+	// 立即写完已齐的尾段，否则断流后不会再有下一条 CSV 来推进窗口。
+	for !b.trigger.IsZero() {
+		start := b.start.Sub(origin)
+		from := max(start, oldest)
+		end := b.trigger.Sub(origin) + post
+		if !b.handoff.IsZero() {
+			end = min(end, b.handoff.Sub(origin))
+		}
 		r.mu.Unlock()
-		return cutoff, nil
-	}
-	start := b.start.Sub(origin)
-	from := max(start, oldest)
-	end := b.trigger.Sub(origin) + post
-	if !b.handoff.IsZero() {
-		end = min(end, b.handoff.Sub(origin))
+		end = eventClipEnd(from, end, latest, parts)
+		if latest < end {
+			return min(cutoff, start), nil
+		}
+		if end <= from {
+			return 0, errNoVideoFrame
+		}
+		if err := archive(from, end); err != nil {
+			return 0, err
+		}
+		r.mu.Lock()
+		b.partial = from-start > time.Second
+		b.archivedUntil = origin.Add(end)
+		if b.trigger.Add(post).After(b.archivedUntil) && (b.handoff.IsZero() || b.handoff.After(b.archivedUntil)) {
+			b.start = b.archivedUntil
+			continue
+		}
+		b.trigger = time.Time{}
+		b.handoff = time.Time{}
+		if item := r.active[b.plan.DeviceID]; item != nil && item.kind == "schedule" {
+			b.cancel()
+		}
+		cutoff = min(cutoff, end)
 	}
 	r.mu.Unlock()
+	return cutoff, nil
+}
 
+func eventClipEnd(from, end, latest time.Duration, parts []cachePart) time.Duration {
 	// 原码复制会回退到关键帧。长事件优先在已封口的片段边界切换，
 	// 让下一段从新的关键帧开始，避免前一组画面重复出现在两个文件里。
 	limit := from + maxEventClip
@@ -159,31 +186,7 @@ func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, lates
 			}
 		}
 	}
-	if latest < end {
-		return min(cutoff, start), nil
-	}
-	if end <= from {
-		return 0, errNoVideoFrame
-	}
-	if err := archive(from, end); err != nil {
-		return 0, err
-	}
-
-	// 合并期间不持锁。若有新告警或长窗口尚未结束，从已落盘的终点续录。
-	r.mu.Lock()
-	b.partial = from-start > time.Second
-	b.archivedUntil = origin.Add(end)
-	if b.trigger.Add(post).After(b.archivedUntil) && (b.handoff.IsZero() || b.handoff.After(b.archivedUntil)) {
-		b.start = b.archivedUntil
-	} else {
-		b.trigger = time.Time{}
-		b.handoff = time.Time{}
-		if item := r.active[b.plan.DeviceID]; item != nil && item.kind == "schedule" {
-			b.cancel()
-		}
-	}
-	r.mu.Unlock()
-	return min(cutoff, end), nil
+	return end
 }
 
 func (r *Recorder) runBuffer(ctx context.Context, b *eventBuffer) {

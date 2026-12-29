@@ -203,11 +203,16 @@ func (c *testCamera) wait(method, contains string) device.SipMessage {
 
 func (c *testCamera) register() {
 	c.t.Helper()
+	c.registerWithOnlineCount(0)
+}
+
+func (c *testCamera) registerWithOnlineCount(existing int) {
+	c.t.Helper()
 	c.send(c.request("REGISTER"))
 	res := c.wait("", "")
 	challenge, err := device.ParseChallenge(res.WWWAuthenticate)
-	if err != nil || res.StatusCode != 401 || len(c.svc.Devices()) != 0 {
-		c.t.Fatal("未认证时应返回 Digest 挑战，设备不能上线")
+	if err != nil || res.StatusCode != 401 || len(c.svc.Devices()) != existing {
+		c.t.Fatal("未认证时应返回 Digest 挑战，设备列表不能变化")
 	}
 	req := c.request("REGISTER")
 	req.Authorization = device.BuildAuthorizationHeader(challenge, testDevice, c.svc.cfg.Password, req.RequestURI, "REGISTER")

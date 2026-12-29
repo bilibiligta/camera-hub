@@ -116,6 +116,27 @@ func TestLongEventKeyframeBoundary(t *testing.T) {
 	}
 }
 
+func TestLongEventFinalPartContainsTail(t *testing.T) {
+	r, _, _ := testRecorder(t)
+	origin := time.Now()
+	b := &eventBuffer{
+		plan:  model.RecordingPlan{DeviceID: "test", EventPreSeconds: 150, EventPostSeconds: 150},
+		start: origin, trigger: origin.Add(1651 * time.Second),
+	}
+	var clips [][2]time.Duration
+	archive := func(a, z time.Duration) error {
+		clips = append(clips, [2]time.Duration{a, z})
+		return nil
+	}
+	// The stream ends after a GOP spanning the 30-minute limit and the event end.
+	cut := 1799 * time.Second
+	last := 1802 * time.Second
+	_, err := r.advanceWindow(b, origin, 0, last, archive, cachePart{to: cut}, cachePart{from: cut, to: last})
+	if err != nil || !b.trigger.IsZero() || len(clips) != 2 || clips[0] != [2]time.Duration{0, cut} || clips[1] != [2]time.Duration{cut, 1801 * time.Second} {
+		t.Fatalf("tail left pending until another GOP: %v, %v", clips, err)
+	}
+}
+
 func TestPostOnlySchedulePriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, _, admin := testRecorder(t)

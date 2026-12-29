@@ -60,7 +60,6 @@ type jobSpec struct {
 	relay     Relay
 	modelName string
 	threshold float64
-	fallback  bool
 	detector  Detector
 	device    model.Device
 }
@@ -112,14 +111,14 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 				continue
 			}
 			wanted[jobKey{kind: localAnalysis, id: id, name: modelName}] = jobSpec{
-				adapter: in.Adapter, relay: in.Relay, modelName: modelName, threshold: cfg.Confidence, fallback: cfg.Targets != nil,
+				adapter: in.Adapter, relay: in.Relay, modelName: modelName, threshold: cfg.Confidence,
 			}
 		}
 		if len(video) > 0 {
 			slices.Sort(video)
 			wanted[jobKey{kind: localAnalysis, id: id, name: "video"}] = jobSpec{
 				adapter: in.Adapter, relay: in.Relay, modelName: strings.Join(slices.Compact(video), ","),
-				threshold: cfg.Confidence, fallback: cfg.Targets != nil,
+				threshold: cfg.Confidence,
 			}
 		}
 	}
@@ -131,13 +130,13 @@ func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out
 		r.stopIf(func(jobKey, *job) bool { return true })
 		return
 	}
-	// 先排除已由同一订阅覆盖的检测项，再比较任务，避免一次配置保存重启所有解码器。
+	// 新旧配置只决定检测范围，同一订阅已覆盖的项目均可释放解码器。
 	r.mu.Lock()
 	for k, spec := range wanted {
 		nativeKey := jobKey{kind: deviceEvents, id: k.id}
 		sub, ok := wanted[nativeKey]
 		old := r.jobs[nativeKey]
-		if !spec.fallback || !ok || old == nil || old.parent != ctx.Done() || old.out != out ||
+		if k.kind != localAnalysis || !ok || old == nil || old.parent != ctx.Done() || old.out != out ||
 			!reflect.ValueOf(sub).Comparable() || sub != old.spec {
 			continue
 		}
@@ -168,7 +167,7 @@ func (r *Registry) reconcile(ctx context.Context, wanted map[jobKey]jobSpec, out
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, spec := range wanted {
-		if spec.fallback {
+		if k.kind == localAnalysis {
 			native := r.jobs[jobKey{kind: deviceEvents, id: k.id}]
 			spec.modelName = uncovered(spec.modelName, native)
 			if spec.modelName == "" {
@@ -294,7 +293,7 @@ func (r *Registry) confirmNative(key jobKey, src *job, kind model.EventType, dat
 	}
 	src.observed[kind] = true
 	for k, j := range r.jobs {
-		if k.kind != localAnalysis || k.id != key.id || !j.spec.fallback {
+		if k.kind != localAnalysis || k.id != key.id {
 			continue
 		}
 		if remaining := uncovered(j.spec.modelName, src); remaining != j.spec.modelName {

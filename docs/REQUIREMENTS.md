@@ -1,6 +1,8 @@
 # Camera Hub 需求、问题与进度
 
-最后核对日期为 2026-12-28。完整目标和变更依据见[产品需求基准](PRODUCT_REQUIREMENTS.md)和[历史修订](REQUIREMENTS_HISTORY.md)，代码与目标的对应关系见[开发交接](DEVELOPMENT_PROGRESS.md)。用户最近一次明确表达的要求优先。保留未完成项，区分代码、自动化和实机验收。
+最后核对日期为 2026-12-30。完整目标和变更依据见[产品需求基准](PRODUCT_REQUIREMENTS.md)和[历史修订](REQUIREMENTS_HISTORY.md)，代码与目标的对应关系见[开发交接](DEVELOPMENT_PROGRESS.md)。用户最近一次明确表达的要求优先。保留未完成项，区分代码、自动化和实机验收。
+
+按 U19 持续组织多 Agent 开发和测试。主 Agent 独立复核，完整回归通过后直接发布，无需逐轮确认。
 
 ## 2026-12-28 优先修订
 

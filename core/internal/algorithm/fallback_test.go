@@ -81,6 +81,48 @@ func TestNativeMotionProofSurvivesRoutineSync(t *testing.T) {
 
 func (s *reconnectingSource) EventEpoch() uint64 { return s.epoch.Load() }
 
+func TestLegacySelectionRespectsNativeCoverage(t *testing.T) {
+	for _, devices := range []string{"", "a"} {
+		t.Run("devices="+devices, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reg, _ := activeRegistry(t)
+				reg.SetEnabledInternal(true)
+				a := &reconnectingSource{fakeSource: camera("a", model.ProtocolONVIF)}
+				b := camera("b", model.ProtocolONVIF)
+				in := inputsFor(b)
+				in["a"] = Input{Device: a.Device(), Adapter: a, Relay: a}
+				cfg := model.AlgorithmConfig{Enabled: true, Model: "local-motion,local-sound", Devices: devices}
+				out := make(chan model.Event, 2)
+				syncJobs := func() {
+					reg.Sync(t.Context(), in, cfg, out)
+					synctest.Wait()
+				}
+				syncJobs()
+				a.sendEvent(model.Event{Type: model.EventMotion})
+				synctest.Wait()
+				syncJobs()
+				_, local := reg.Coverage()
+				if !slices.Equal(local["a"], []string{"local-sound"}) || a.exitCount() != 1 || a.registrationCount() != 2 {
+					t.Fatal("legacy motion decoder retained after native motion")
+				}
+				a.sendEvent(model.Event{Type: model.EventSound})
+				synctest.Wait()
+				if a.exitCount() != 2 || len(out) != 2 {
+					t.Fatal("native sound did not release the remaining decoder")
+				}
+				a.epoch.Add(1)
+				syncJobs()
+				if a.registrationCount() != 4 || a.subscriptionCount() != 1 {
+					t.Fatal("subscription change did not restore both selections")
+				}
+				if devices == "" && b.registrationCount() != 2 || devices != "" && b.registrationCount() != 0 {
+					t.Fatal("changed selection on another device")
+				}
+			})
+		})
+	}
+}
+
 type statusSource struct {
 	*fakeSource
 	retrying atomic.Bool

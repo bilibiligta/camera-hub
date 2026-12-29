@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mickeyzzc/gb28181-go/device"
+	"github.com/mickeyzzc/gb28181-go/manscdp"
 )
 
 func TestAlarmSubscriptionLoopback(t *testing.T) {
@@ -67,6 +68,23 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 	resp.StatusCode = 403
 	cam.send(resp)
 	check("retrying", "403")
+	// An authenticated REGISTER should retry immediately, without waiting
+	// for the rejected transaction's backoff or losing the catalog.
+	cam.registerWithOnlineCount(1)
+	resub := next()
+	check("connecting", "等待")
+	cam.send(device.Build200OK(resub, "", ""))
+	check("subscribed", "200")
+
+	// A device may report OFF and then OK without a new REGISTER.
+	cam.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 5, DeviceID: testDevice, Status: "OFF"})
+	check("idle", "离线")
+	cam.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 6, DeviceID: testDevice, Status: "OK"})
+	resumed := next()
+	check("connecting", "等待")
+	cam.send(device.Build200OK(resumed, "", ""))
+	check("subscribed", "200")
+
 	cam.svc.devices.MarkOffline(testDevice)
 	cam.svc.server.SuspendSubscriptions(testDevice)
 	check("idle", "离线")
