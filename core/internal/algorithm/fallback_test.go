@@ -111,6 +111,12 @@ func TestLegacySelectionRespectsNativeCoverage(t *testing.T) {
 					t.Fatal("native sound did not release the remaining decoder")
 				}
 				a.epoch.Add(1)
+				if observed, _ := reg.Coverage(); len(observed["a"]) != 0 {
+					t.Fatal("status attributed old coverage to the new subscription")
+				}
+				if !reg.RefreshCoverage() {
+					t.Fatal("status read consumed the fallback restart signal")
+				}
 				syncJobs()
 				if a.registrationCount() != 4 || a.subscriptionCount() != 1 {
 					t.Fatal("subscription change did not restore both selections")
@@ -155,6 +161,9 @@ func TestNativeDisconnectWhileHubBlocked(t *testing.T) {
 		s.sendEvent(model.Event{Type: model.EventBabyCry})
 		synctest.Wait()
 		s.retrying.Store(true)
+		if observed, _ := reg.Coverage(); len(observed["xm"]) != 0 {
+			t.Fatal("disconnected subscription still advertised coverage")
+		}
 		if !reg.RefreshCoverage() {
 			t.Fatal("disconnect was hidden by a blocked event delivery")
 		}
@@ -223,6 +232,37 @@ func TestNativeBacklogAcrossReconnect(t *testing.T) {
 			if source.registrationCount() != 0 {
 				t.Fatal("reconnect activated an unselected camera")
 			}
+		}
+	})
+}
+
+func TestClosedSubscriptionRestoresFallbackBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, _ := activeRegistry(t)
+		reg.SetEnabledInternal(true)
+		s := camera("door", model.ProtocolXM)
+		cfg := selectedFallback(t, `{"door":["local-motion","local-sound"]}`)
+		out := make(chan model.Event, 1)
+		syncJobs := func() {
+			reg.Sync(t.Context(), inputsFor(s), cfg, out)
+			synctest.Wait()
+		}
+		syncJobs()
+		s.sendEvent(model.Event{Type: model.EventMotion})
+		synctest.Wait()
+		if s.exitCount() != 1 {
+			t.Fatal("native motion did not release the decoder")
+		}
+		s.closeEvents()
+		synctest.Wait()
+		if !reg.RefreshCoverage() {
+			t.Fatal("closed subscription did not request fallback")
+		}
+		syncJobs()
+		native, local := reg.Coverage()
+		if len(native) != 0 || !slices.Equal(local["door"], []string{"local-motion", "local-sound"}) ||
+			s.registrationCount() != 3 || s.subscriptionCount() != 1 || s.exitCount() != 1 {
+			t.Fatal("fallback waited for a new subscription or restarted unaffected audio")
 		}
 	})
 }

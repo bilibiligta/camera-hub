@@ -370,6 +370,10 @@ func (r *Registry) Coverage() (map[string][]model.EventType, map[string][]string
 		}
 		switch k.kind {
 		case deviceEvents:
+			// 状态页可能早于定时巡检看到断线。撤销旧证据，但保留重新调度信号。
+			if len(j.observed) != 0 {
+				r.checkEpochLocked(j)
+			}
 			for kind := range j.observed {
 				observed[k.id] = append(observed[k.id], kind)
 			}

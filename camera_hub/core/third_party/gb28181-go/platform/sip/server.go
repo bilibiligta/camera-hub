@@ -1297,6 +1297,11 @@ func (s *Server) notifyCameraBye(deviceID, channelID string) {
 // offline (heartbeat timeout) and marks the bound cameras' recorders as
 // reconnecting. Called from the DeviceManager offline callback.
 func (s *Server) OnDeviceOffline(deviceID string) {
+	// Voice dialogs and pending reverse invitations are owned by the host,
+	// independently of live video receivers and per-channel BYE messages.
+	if host, ok := s.enroller().(interface{ OnGB28181DeviceOffline(string) }); ok {
+		host.OnGB28181DeviceOffline(deviceID)
+	}
 	s.sessionMgr.ByeDevice(deviceID)
 	for _, ch := range s.deviceMgr.Channels(deviceID) {
 		// ByeDevice does not transmit BYE. Discard obsolete dialog state

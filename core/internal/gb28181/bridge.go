@@ -51,6 +51,12 @@ func (b mediaBridge) GB28181AudioWriter(id string) func(string, []byte, []byte, 
 func (mediaBridge) EnsureGB28181Camera(string, string, string, string) error { return nil }
 func (mediaBridge) OnGB28181Invite(string)                                   {}
 
+// Release voice on heartbeat timeout, explicit OFF, deregistration and
+// signaling address changes. A preview BYE alone must not end talk.
+func (b mediaBridge) OnGB28181DeviceOffline(deviceID string) {
+	b.s.stopDeviceTalks(deviceID)
+}
+
 // Wake readers promptly on a remote BYE. A later INVITE may already own
 // the channel when this notification arrives, so check ownership first.
 func (b mediaBridge) OnGB28181Bye(id string) {

@@ -145,7 +145,6 @@ func NewService(cfg model.GB28181Config, registrar StreamRegistrar, sink EventSi
 		diagnostics.Record("gb28181", "warn", "设备 "+deviceID+" SIP 心跳超时，已标记离线")
 		_ = s.store.MarkDeviceOffline(context.Background(), deviceID)
 		s.server.OnDeviceOffline(deviceID)
-		s.stopDeviceTalks(deviceID)
 	})
 	s.store.setCallbacks(
 		func(device gbsip.GB28181Device) {

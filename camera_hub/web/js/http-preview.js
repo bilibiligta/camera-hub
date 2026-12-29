@@ -33,6 +33,7 @@
       if (frameRequest !== null) video.cancelVideoFrameCallback?.(frameRequest);
       clearTimeout(timer);
       global.removeEventListener('pagehide', dispose);
+      document.removeEventListener('visibilitychange', visibilityChanged);
       video.removeEventListener('playing', playing);
       video.removeEventListener('timeupdate', progressed);
       video.removeEventListener('error', mediaError);
@@ -74,10 +75,20 @@
       if (live) deadline();
       else playing();
     }
+    function visibilityChanged() {
+      if (closed || !live || document.hidden) return;
+      // 回到前台时给合成器一次完整的出帧等待时间。
+      deadline();
+      if (frameRequest === null && typeof video.requestVideoFrameCallback === 'function') {
+        frameRequest = video.requestVideoFrameCallback(presented);
+      }
+    }
     function progressed() {
       // 代理仍在返回字节时，解码器也可能已经停住。只用播放进度续期。
       if (closed || video.paused || video.seeking || video.currentTime <= lastTime) return;
       lastTime = video.currentTime;
+      // 后台可能暂停合成回调。仅已出图且播放时钟仍前进的会话可以续期。
+      if (live && document.hidden) { deadline(); return; }
       // 只在播放进度变化时抽查下一帧，避免多路预览逐帧回调和音频单独续期。
       if (typeof video.requestVideoFrameCallback === 'function') {
         if (frameRequest === null) frameRequest = video.requestVideoFrameCallback(presented);
@@ -196,6 +207,7 @@
       video.addEventListener('timeupdate', progressed);
       video.addEventListener('error', mediaError);
       global.addEventListener('pagehide', dispose);
+      document.addEventListener('visibilitychange', visibilityChanged);
       stage.replaceChildren(video);
       objectURL = URL.createObjectURL(source);
       video.src = objectURL;

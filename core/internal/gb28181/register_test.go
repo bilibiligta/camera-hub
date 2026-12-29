@@ -588,7 +588,7 @@ func TestScheduledGBBroadcastLoopback(t *testing.T) {
 func TestBroadcastTalkLoopback(t *testing.T) {
 	for _, mode := range []string{model.TalkBroadcast, model.TalkAuto} {
 		for _, transport := range []string{"udp4", "tcp4"} {
-			t.Run(mode+"/"+transport, func(t *testing.T) { broadcastLoopback(t, mode, transport, false) })
+			t.Run(mode+"/"+transport, func(t *testing.T) { broadcastLoopback(t, mode, transport, "local") })
 		}
 	}
 }
@@ -731,11 +731,53 @@ func TestBroadcastInviteCanProceedWithoutMessageResponse(t *testing.T) {
 
 func TestBroadcastDeviceHangup(t *testing.T) {
 	for _, transport := range []string{"udp4", "tcp4"} {
-		t.Run(transport, func(t *testing.T) { broadcastLoopback(t, model.TalkBroadcast, transport, true) })
+		t.Run(transport, func(t *testing.T) { broadcastLoopback(t, model.TalkBroadcast, transport, "remote") })
 	}
 }
 
-func broadcastLoopback(t *testing.T, mode, transport string, remoteHangup bool) {
+func TestVoiceKeepaliveOffline(t *testing.T) {
+	t.Run("broadcast", func(t *testing.T) { broadcastLoopback(t, model.TalkBroadcast, "tcp4", "offline") })
+	t.Run("talk", func(t *testing.T) {
+		cam := loopback(t, "tcp4")
+		cam.register()
+		cam.catalog()
+		audio := udpCameraSocket(t)
+		ctx := control.WithHumanSession(t.Context(), "operator", model.RoleAdmin)
+		started := make(chan error, 1)
+		go func() { started <- cam.svc.Talk(ctx, testChannel, true) }()
+		cam.answerInvite("audio", audio.LocalAddr().(*net.UDPAddr).Port)
+		if err := <-started; err != nil {
+			t.Fatal(err)
+		}
+		cam.checkVoiceOffline(ctx)
+	})
+}
+
+func (c *testCamera) checkVoiceOffline(ctx context.Context) {
+	c.t.Helper()
+	c.svc.talkMu.Lock()
+	broadcast := c.svc.broadcasts[testChannel]
+	c.svc.talkMu.Unlock()
+	c.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 5, DeviceID: testDevice, Status: "OFF"})
+	if broadcast != nil {
+		select {
+		case <-broadcast.done:
+		case <-time.After(time.Second):
+			c.t.Fatal("broadcast sender survived device OFF")
+		}
+	}
+	c.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 6, DeviceID: testDevice, Status: "OK"})
+	if !errors.Is(c.svc.WriteTalkAudio(ctx, testChannel, make([]byte, 160)), model.ErrConflict) {
+		c.t.Fatal("previous voice dialog reused after OFF/OK")
+	}
+	c.svc.talkMu.Lock()
+	defer c.svc.talkMu.Unlock()
+	if len(c.svc.talks)+len(c.svc.pendingVoice)+len(c.svc.broadcasts) != 0 || c.svc.server.TalkStatusFor(testChannel).Active {
+		c.t.Fatal("voice session retained after OFF/OK")
+	}
+}
+
+func broadcastLoopback(t *testing.T, mode, transport, stop string) {
 	cam := loopback(t, transport)
 	cam.register()
 	cam.catalog()
@@ -782,7 +824,7 @@ func broadcastLoopback(t *testing.T, mode, transport string, remoteHangup bool) 
 			}
 		}
 	}
-	if remoteHangup {
+	if stop == "remote" {
 		hangup("stale@localhost")
 	}
 	voice := bytes.Repeat([]byte{0xd5}, 320)
@@ -800,7 +842,11 @@ func broadcastLoopback(t *testing.T, mode, transport string, remoteHangup bool) 
 			t.Error("RTP sender does not match the SSRC in the broadcast answer")
 		}
 	}
-	if remoteHangup {
+	if stop == "offline" {
+		cam.checkVoiceOffline(ctx)
+		return
+	}
+	if stop == "remote" {
 		hangup(invite.CallID)
 		if !errors.Is(cam.svc.WriteTalkAudio(ctx, testChannel, voice), model.ErrConflict) {
 			t.Fatal("accepted audio after device hung up")
@@ -848,21 +894,21 @@ func TestBroadcastInviteCanBeInterrupted(t *testing.T) {
 			go func() { result <- cam.svc.Talk(ctx, testChannel, true) }()
 			cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
 			stopped := make(chan error, 1)
-			go func() {
-				switch action {
-				case "shutdown":
-					stopped <- cam.svc.Stop()
-				case "offline":
-					cam.svc.stopDeviceTalks(testDevice)
-					stopped <- nil
-				default:
+			switch action {
+			case "shutdown":
+				go func() { stopped <- cam.svc.Stop() }()
+			case "offline":
+				cam.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 5, DeviceID: testDevice, Status: "OFF"})
+				stopped <- nil
+			default:
+				go func() {
 					if err := cam.svc.Talk(ctx, testChannel, true); !errors.Is(err, model.ErrConflict) {
 						stopped <- errors.New("duplicate invite was not rejected")
 						return
 					}
 					stopped <- cam.svc.Talk(ctx, testChannel, false)
-				}
-			}()
+				}()
+			}
 			select {
 			case err := <-stopped:
 				if err != nil {

@@ -260,8 +260,9 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if plan.SegmentMinutes > 0 {
 		segment = plan.SegmentMinutes * 60
 	}
-	if kind == "motion" && segment > int(maxEventClip/time.Second) {
-		segment = int(maxEventClip / time.Second)
+	bounded := kind == "motion" && segment >= int(maxEventClip/time.Second)
+	if bounded {
+		segment = 300 // 默认短事件只写一个临时文件，结束时直接改名。
 	}
 	args, err := recordArgs(source, item.prefix, segment, audio)
 	if err != nil {
@@ -274,9 +275,31 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if err != nil {
 		return err
 	}
+	var post *postArchive
+	if bounded {
+		post, err = newPostArchive(dir)
+		if err != nil {
+			return errPostArchive
+		}
+		defer func() {
+			if !started {
+				post.close()
+			}
+		}()
+		args = postArgs(args)
+	}
 	cmd := exec.CommandContext(runCtx, "ffmpeg", args...)
 	// 以设备目录为工作目录，避免路径中的 % 被分片器解析为格式串。
 	cmd.Dir = dir
+	firstName := item.prefix + "000000.mp4"
+	var manifest io.ReadCloser
+	if post != nil {
+		cmd.Dir, firstName = post.tmp, "part000000000.mp4"
+		manifest, err = cmd.StderrPipe()
+		if err != nil {
+			return errPostArchive
+		}
+	}
 	cmd.Env = recordEnv()
 	// stderr 可能包含源地址和认证信息，禁止输出到日志或接口。
 	stdin, err := cmd.StdinPipe()
@@ -296,9 +319,21 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		return errors.New("录像进程无法启动，请检查 FFmpeg 安装和权限")
 	}
 	started = true
+	var sealed chan error
+	if post != nil {
+		sealed = make(chan error, 1)
+		go func() {
+			err := post.collect(manifest)
+			if err != nil {
+				stop(errPostArchive)
+				_, _ = io.Copy(io.Discard, manifest)
+			}
+			sealed <- err
+		}()
+	}
 	firstFrame := make(chan struct{})
 	inspectAudio := func() string {
-		warning := recordingAudioWarning(dir, item.prefix+"000000.mp4")
+		warning := recordingAudioWarning(cmd.Dir, firstName)
 		r.mu.Lock()
 		if r.active[id] == item && (opts.Audio || r.plans[id].Audio) {
 			r.audioWarnings[id] = warning
@@ -320,6 +355,10 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 				retryAudio = inspectAudio() == audioUnknown
 			}
 		}, func() { stop(errVideoStalled) })
+		var sealErr error
+		if sealed != nil {
+			sealErr = <-sealed
+		}
 		_ = cmd.Wait()
 		err := context.Cause(runCtx)
 		if err == nil {
@@ -336,6 +375,11 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		// 首帧进度可能先于文件头刷盘。此时封口后再确认一次。
 		if retryAudio {
 			inspectAudio()
+		}
+		if post != nil {
+			if post.close() != nil || sealErr != nil {
+				err = errPostArchive
+			}
 		}
 		InvalidateStorageUsage(cfg.Dir, dir)
 		r.finish(id, item, err)

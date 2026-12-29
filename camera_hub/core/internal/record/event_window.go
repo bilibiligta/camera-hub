@@ -348,9 +348,17 @@ func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from
 	job, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	sec := func(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), 'f', 6, 64) }
-	cmd := exec.CommandContext(job, "ffmpeg", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1", "-protocol_whitelist", "file",
-		"-ss", sec(offset), "-i", "window.ffconcat", "-t", sec(to-from), "-map", "0:v:0", "-map", "0:a:0?",
-		"-c", "copy", "-movflags", "+faststart", "window.mp4")
+	args := []string{"-nostdin", "-v", "error", "-f", "concat", "-safe", "1", "-protocol_whitelist", "file"}
+	// 带 B 帧的整段从负 DTS 开始，即使 -ss 0 也可能跳过第一个 GOP。
+	if offset > 0 {
+		args = append(args, "-ss", sec(offset))
+	}
+	args = append(args, "-i", "window.ffconcat")
+	if offset > 0 || to < parts[len(parts)-1].to {
+		args = append(args, "-t", sec(to-from))
+	}
+	args = append(args, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", "window.mp4")
+	cmd := exec.CommandContext(job, "ffmpeg", args...)
 	cmd.Dir, cmd.Env = tmp, recordEnv()
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("无法合并事件录像")

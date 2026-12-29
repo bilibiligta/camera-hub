@@ -43,7 +43,7 @@ function setup({safari=false, codecs='avc1.42E01E, mp4a.40.2', supported=true, m
     }}}
   });
   if(!missing)win[safari?'ManagedMediaSource':'MediaSource']=Source;
-  const doc={createElement:()=>video};
+  const doc=Object.assign(new EventTarget(),{createElement:()=>video});
   vm.runInNewContext(script, {
     window:win, document:doc, AbortController,
     URL:{createObjectURL:()=> 'blob:preview',revokeObjectURL:()=>revokes++},
@@ -54,6 +54,45 @@ function setup({safari=false, codecs='avc1.42E01E, mp4a.40.2', supported=true, m
     revokes:()=>revokes, open:async()=>{source.dispatchEvent(new Event('sourceopen'));await flush();},
     feed:async size=>{pending({value:new Uint8Array(size),done:false});await flush();}};
 }
+
+test('hidden HTTP playback tolerates suspended frame callbacks but still times out on a stalled clock',async()=>{
+  const p=setup({frameCallback:true});
+  await p.open();
+  p.video.present();
+  p.doc.hidden=true;
+  p.doc.dispatchEvent(new Event('visibilitychange'));
+  const initial=[...p.timers.keys()][0];
+  p.video.currentTime=3;
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.ok(!p.timers.has(initial));
+  const stalled=[...p.timers.keys()][0];
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.ok(p.timers.has(stalled));
+  stalled();
+  assert.equal(p.states.at(-1)[0],'error');
+  p.doc.hidden=false;
+  p.doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(p.timers.size,0);
+});
+
+test('foreground HTTP playback requires a fresh frame after a hidden interval',async()=>{
+  const p=setup({frameCallback:true});
+  await p.open();
+  p.video.present();
+  p.doc.hidden=true;
+  p.doc.dispatchEvent(new Event('visibilitychange'));
+  const hidden=[...p.timers.keys()][0];
+  p.doc.hidden=false;
+  p.doc.dispatchEvent(new Event('visibilitychange'));
+  assert.ok(!p.timers.has(hidden));
+  const foreground=[...p.timers.keys()][0];
+  p.video.currentTime=4;
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.ok(p.timers.has(foreground));
+  p.video.present();
+  assert.ok(!p.timers.has(foreground));
+  p.player.dispose();
+});
 
 test('when supported, only a presented video frame confirms live playback', async()=>{
   const p=setup({frameCallback:true});
