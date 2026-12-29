@@ -566,12 +566,12 @@ func (m *MobilePosition) normalize() {
 // The overall subscription lifetime rides the SIP Expires header; Interval is
 // MobilePosition-specific (report period in seconds).
 type Subscribe struct {
-	XMLName   xml.Name `xml:"SUBSCRIBE"`
+	XMLName   xml.Name `xml:"Query"`
 	CmdType   CmdType  `xml:"CmdType"`
 	SN        int      `xml:"SN"`
 	DeviceID  string   `xml:"DeviceID"`
-	StartTime string   `xml:"StartTime,omitempty"` // Alarm subscription window
-	EndTime   string   `xml:"EndTime,omitempty"`
+	StartTime string   `xml:"StartAlarmTime,omitempty"` // GB/T 28181-2022 A.2.4.6
+	EndTime   string   `xml:"EndAlarmTime,omitempty"`
 	Interval  int      `xml:"Interval,omitempty"` // MobilePosition report period (s)
 }
 

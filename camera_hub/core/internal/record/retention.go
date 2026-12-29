@@ -380,6 +380,21 @@ func NewMotionRecordSupervisor(recorder *Recorder, safety *control.SafetyState, 
 	return &MotionRecordSupervisor{recorder, safety, duration}
 }
 
+// 时段外的首条事件可能赶在定时录像封口之前。只等本设备的旧任务，
+// 不阻塞其他设备，也不允许暂停中的定时或持续录像被事件重新拉起。
+func (r *Recorder) eventHandoff(id string) (<-chan struct{}, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.allowedLocked(id, "motion", time.Now()) {
+		return nil, false
+	}
+	if item := r.active[id]; item != nil && item.kind == "schedule" {
+		item.cancel()
+		return item.done, true
+	}
+	return nil, true
+}
+
 // Run 只在启动成功后开始冷却。特殊提醒必须由用户对该设备单独允许本地录像。
 func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Event) {
 	type completion struct {
@@ -387,11 +402,14 @@ func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Ev
 		success bool
 	}
 	completed := make(chan completion)
+	sealed := make(chan string)
+	waiting := make(map[string]model.EventType)
 	pending := make(map[string]bool)
 	lastAt := make(map[string]time.Time)
 	workers, cancel := context.WithCancel(ctx)
 	defer cancel()
 	for {
+		var event model.Event
 		select {
 		case <-ctx.Done():
 			return
@@ -400,41 +418,68 @@ func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Ev
 			if done.success {
 				lastAt[done.id] = time.Now()
 			}
-		case event, ok := <-events:
+			continue
+		case id := <-sealed:
+			event = model.Event{DeviceID: id, Type: waiting[id]}
+			delete(waiting, id)
+			delete(lastAt, id)
+		case next, ok := <-events:
 			if !ok {
 				return
 			}
-			if !m.safety.AutomationEnabled() || !m.safety.RecordEnabled() {
-				continue
-			}
-			id := event.DeviceID
-			plan, exists := m.recorder.Plan(id)
-			if !exists || !plan.AllowsEventRecording(event.Type) {
-				continue
-			}
-			duration := m.duration
-			if plan.EventWindowEnabled {
-				plan = plan.DefaultEventWindow()
-				now := time.Now()
-				if plan.EventPreSeconds > 0 {
-					m.recorder.triggerWindow(ctx, id, now)
-					continue
-				}
-				duration = time.Duration(plan.EventPostSeconds) * time.Second
-			}
-			if m.recorder.extendMotion(id, duration) || pending[id] || time.Since(lastAt[id]) < duration {
-				continue
-			}
-			// 每台设备至多有一个启动任务，离线设备等待首帧期间其他设备仍可响应。
-			pending[id] = true
+			event = next
+		}
+		if !m.safety.AutomationEnabled() || !m.safety.RecordEnabled() {
+			continue
+		}
+		id := event.DeviceID
+		plan, exists := m.recorder.Plan(id)
+		if !exists || !plan.AllowsEventRecording(event.Type) {
+			continue
+		}
+		if _, ok := waiting[id]; ok {
+			waiting[id] = event.Type
+			continue
+		}
+		if done, allowed := m.recorder.eventHandoff(id); !allowed {
+			continue
+		} else if done != nil {
+			waiting[id] = event.Type
 			go func() {
-				err := m.recorder.StartInternal(workers, id, RecordOptions{Duration: duration})
 				select {
-				case completed <- completion{id, err == nil}:
 				case <-workers.Done():
+					return
+				case <-done:
+				}
+				select {
+				case <-workers.Done():
+				case sealed <- id:
 				}
 			}()
+			continue
 		}
+		duration := m.duration
+		if plan.EventWindowEnabled {
+			plan = plan.DefaultEventWindow()
+			now := time.Now()
+			if plan.EventPreSeconds > 0 {
+				m.recorder.triggerWindow(ctx, id, now)
+				continue
+			}
+			duration = time.Duration(plan.EventPostSeconds) * time.Second
+		}
+		if m.recorder.extendMotion(id, duration) || pending[id] || time.Since(lastAt[id]) < duration {
+			continue
+		}
+		// 每台设备至多有一个启动任务，离线设备等待首帧期间其他设备仍可响应。
+		pending[id] = true
+		go func() {
+			err := m.recorder.StartInternal(workers, id, RecordOptions{Duration: duration})
+			select {
+			case completed <- completion{id, err == nil}:
+			case <-workers.Done():
+			}
+		}()
 	}
 }
 

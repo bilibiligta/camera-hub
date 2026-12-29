@@ -145,6 +145,7 @@
     patch.nativeObserved = config.native_observed || {};
     patch.localScheduled = config.local_scheduled || {};
     patch.visionAvailable = config.vision_available || {};
+    patch.visionConfigured = !!config.vision_configured;
     patch.cryAvailable = !!config.cry_available;
     patch.eventSubscriptions = config.subscriptions || {};
     patch.eventSubscriptionErrors = config.subscription_errors || {};
@@ -410,7 +411,7 @@
           eventSubscriptionErrors:algorithm.subscription_errors || {},eventSubscriptionEpochs:algorithm.subscription_epochs || {},
           nativeObserved: algorithm.native_observed || {}, localScheduled: algorithm.local_scheduled || {},
           algorithmPaused: algorithm.paused || '', cryAvailable: !!algorithm.cry_available,
-          visionAvailable: algorithm.vision_available || {}};
+          visionConfigured: !!algorithm.vision_configured, visionAvailable: algorithm.vision_available || {}};
         Object.keys(coverage).forEach(function (key) {
           if (JSON.stringify(settings[key]) !== JSON.stringify(coverage[key])) patch[key] = coverage[key];
         });

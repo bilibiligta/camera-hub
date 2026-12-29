@@ -372,7 +372,7 @@
         '<details class="mt-3"><summary>厂商地址与异地接入</summary><p class="field-hint">海康、大华可先填 IP，默认路径 /onvif/device_service。水星、TP-Link 请核对设备设置里的 ONVIF 端口，填写 IP:端口。端口以实际型号为准。跨网段或异地组网收不到组播时请填写可路由的地址。ONVIF 账号可能需单独启用。</p></details>' +
         choice('onvif_video', '视频来源', [['auto','由 ONVIF 获取'],['rtsp','独立 RTSP 地址，保留 ONVIF 控制和事件']], d && d.ONVIFVideo) + html;
       html += '<label class="check-inline mt-3"><input name="onvif_low_preview"  type="checkbox" aria-describedby="dev-low-preview-help"' +
-        (d && d.ONVIFLowPreview ? ' checked' : '') + '> 低清预览，录像和本地检测使用主码流</label>' +
+        (d && d.ONVIFLowPreview ? ' checked' : '') + '> 低清预览，录像和平台检测使用主码流</label>' +
         '<p id="dev-low-preview-help" class="field-hint">开启后，自动选择同一通道中分辨率最低的画面预览，最高的画面用于录像和检测。指定的主码流 Profile 优先，填入 @low 会使录像和检测也使用低清。</p>';
     }
     if (protocol === 'xm') html += '<p class="field-hint">预览和录像使用 RTSP。云台、对讲和设备事件需相机支持本地 DVRIP 服务。</p>';

@@ -281,6 +281,18 @@ test('recorded audio is available on manual playback without autoplay', async()=
   assert.equal(audio.at(-1),false);
 });
 
+test('recording keeps its own master switch without exposing an automation switch',()=>{
+  const page=recordingPage(), switches=[];
+  page.CH.ui.switchHTML=id=>{switches.push(id);return '';};
+  const html=page.render();
+  assert.ok(switches.includes('record-master'));
+  assert.ok(!switches.includes('record-auto'));
+  assert.doesNotMatch(html,/开启录像和自动化|自动化联动/);
+  page.click({policy:'a'});
+  assert.match(page.modal.body,/时段内只按计划录制/);
+  assert.match(page.modal.body,/最长 30 分钟/);
+});
+
 test('only the current filtered page can be selected, stale rows and invalid IDs never reach the API',async()=>{
   const records=clips(32);
   records[0].ID='a/../bad.mp4';

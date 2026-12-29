@@ -1,6 +1,6 @@
 module github.com/mickeyzzc/gb28181-go
 
-go 1.26
+go 1.26.0
 
 toolchain go1.26.6
 
@@ -13,6 +13,7 @@ require (
 )
 
 require (
+	github.com/bluenviron/mediacommon/v2 v2.11.0
 	github.com/discoviking/fsm v0.0.0-20150126104936-f4a273feecca // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect

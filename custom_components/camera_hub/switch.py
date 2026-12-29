@@ -22,7 +22,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
             if not key or key in known:
                 continue
             known.add(key)
-            for kind, label in (("analysis_control", "本地分析"), ("record_control", "手动录像")):
+            for kind, label in (("analysis_control", "平台分析"), ("record_control", "手动录像")):
                 if kind == "record_control" and not device.get("capabilities", {}).get("record"):
                     continue
                 entities.append(HubSwitch(runtime.api, device, kind, label))

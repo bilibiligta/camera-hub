@@ -170,6 +170,20 @@ func (a *XiaomiAdapter) Close() error {
 // 预览静音由播放器实现，不修改摄像机音频配置。
 func (a *XiaomiAdapter) Audio(context.Context, bool) error { return model.ErrUnsupported }
 
+func (a *XiaomiAdapter) prepareTalk(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.registerSource(ctx)
+}
+
+func (a *XiaomiAdapter) ReconnectTalk(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_ = a.relayTalk.Talk(ctx, false)
+	return a.Talk(ctx, true)
+}
+
 func (a *XiaomiAdapter) Talk(ctx context.Context, on bool) error {
 	if !on {
 		return a.relayTalk.Talk(ctx, false)
@@ -179,7 +193,7 @@ func (a *XiaomiAdapter) Talk(ctx context.Context, on bool) error {
 	var err error
 	if strings.TrimSpace(a.deviceID) != "" {
 		prepareCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = a.registerSource(prepareCtx)
+		err = a.prepareTalk(prepareCtx)
 		cancel()
 		if err != nil {
 			diagnostics.Record("xiaomi", "error", "对讲前刷新媒体源失败: "+err.Error())
@@ -196,7 +210,7 @@ func (a *XiaomiAdapter) Talk(ctx context.Context, on bool) error {
 	if ctx.Err() != nil {
 		return err
 	}
-	if retryErr := a.registerSource(ctx); retryErr != nil {
+	if retryErr := a.prepareTalk(ctx); retryErr != nil {
 		diagnostics.Record("xiaomi", "error", "小米对讲重试刷新媒体源失败: "+retryErr.Error())
 		return err
 	}

@@ -11,7 +11,8 @@ const originalFiles = [
   { path: 'docs/local-requirements/2026-12-25.txt', hash: '489f0c3cb71486038504f51594b650b77fe36eab687164d3f19985d858299f57' },
   { path: 'docs/local-requirements/2026-12-27-original.txt', hash: '8d01541fcf9a6f792aa93ecd86c282861b3ed6965ae62a1d840a45aeffeb3c7d' },
   { path: 'docs/local-requirements/2026-12-27.txt', hash: '42ae925e14ba3b37a627c57d36405058f92e1b9286646386131d8c982a6f8ab7' },
-  { path: 'docs/local-requirements/2026-12-27-gb.txt', hash: 'f7cf7b24a29447fc78054847e2f0a19bc708121818f2b92b2f32de474c40fec8' }
+  { path: 'docs/local-requirements/2026-12-27-gb.txt', hash: 'f7cf7b24a29447fc78054847e2f0a19bc708121818f2b92b2f32de474c40fec8' },
+  { path: 'docs/local-requirements/2026-12-28.txt', hash: 'de0df7d1316d76ac2892de5543a43bae7cf5ce24f2a4b13c447362782b519194' }
 ]
 const product = 'docs/PRODUCT_REQUIREMENTS.md'
 const history = 'docs/REQUIREMENTS_HISTORY.md'

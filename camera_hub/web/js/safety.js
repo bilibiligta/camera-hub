@@ -65,12 +65,12 @@
     if (!CH.auth.requireAdmin('恢复安全默认')) return;
     CH.ui.confirm({
       title: '恢复安全默认状态？',
-      message: '将解除停用锁存，可按住说话，录像与自动化仍保持停用。',
+      message: '将恢复事件规则和手动对讲，录像仍须单独开启。',
       confirmText: '恢复默认',
       danger: false,
       icon: 'lock',
       tone: 'info',
-      detail: '管理员操作；恢复后任何自动化仍默认关闭，不会自动驱动云台或对讲。',
+      detail: '恢复后事件规则不会自动驱动云台或对讲。',
       onConfirm: function () {
         return CH.api.safetyRestore().then(function (res) {
           if (!res.ok) {
@@ -81,10 +81,10 @@
             safetyStopped: false,
             ptzEnabled: false,
             recordEnabled: false,
-            automationEnabled: false
+            automationEnabled: true
           });
           CH.store.set({ talkActiveDeviceId: null, lastAction: '已恢复安全默认状态' }, 'safety');
-          CH.ui.toast('已恢复手动对讲，录像和自动化仍关闭', 'ok');
+          CH.ui.toast('已恢复联动和手动对讲，录像仍关闭', 'ok');
           CH.router.render();
         });
       }

@@ -19,16 +19,20 @@ import (
 	"camera-hub/internal/protocol"
 )
 
+const maxEventClip = 30 * time.Minute
+
 type eventBuffer struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	plan   model.RecordingPlan
 	base   string
 	// 下列状态由 Recorder.mu 保护。start 是尚未归档的起点，trigger 是最后一次告警。
-	seconds int
-	start   time.Time
-	trigger time.Time
-	partial bool
+	seconds       int
+	start         time.Time
+	trigger       time.Time
+	archivedUntil time.Time
+	handoff       time.Time
+	partial       bool
 }
 
 type cachePart struct {
@@ -45,12 +49,12 @@ func (r *Recorder) bufferAllowedLocked(p model.RecordingPlan, now time.Time) boo
 		!r.allowedLocked(p.DeviceID, "schedule", now) && (!p.Audio || p.TemporaryAudio || r.config.Audio)
 }
 
-// 定时任务按时启动。已触发的窗口只保留原定尾段，不延长、也不新开缓存。
+// 定时任务按时启动。原窗口只补到定时录像接手，期间不延长、不新开缓存。
 func (r *Recorder) finishingEventLocked(b *eventBuffer, now time.Time) bool {
 	id := b.plan.DeviceID
 	active := r.active[id]
 	return !b.trigger.IsZero() && (active == nil || active.kind == "schedule") &&
-		r.allowedLocked(id, "schedule", now) && r.allowedLocked(id, "motion", now) &&
+		r.allowedLocked(id, "schedule", now) && !r.plans[id].DisableEvents &&
 		(!b.plan.Audio || b.plan.TemporaryAudio || r.config.Audio)
 }
 
@@ -107,12 +111,15 @@ func (r *Recorder) triggerWindow(ctx context.Context, id string, now time.Time) 
 	}
 	if b.trigger.IsZero() {
 		b.start = now.Add(-time.Duration(b.plan.EventPreSeconds) * time.Second)
+		if b.start.Before(b.archivedUntil) {
+			b.start = b.archivedUntil
+		}
 	}
 	b.trigger = now
 }
 
 // 每个已封口的分片推进一次窗口。返回可丢弃的媒体时间上界。
-func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, latest time.Duration, archive func(time.Duration, time.Duration) error) (time.Duration, error) {
+func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, latest time.Duration, archive func(time.Duration, time.Duration) error, parts ...cachePart) (time.Duration, error) {
 	pre := time.Duration(b.plan.EventPreSeconds) * time.Second
 	post := time.Duration(b.plan.EventPostSeconds) * time.Second
 	cutoff := latest - pre
@@ -124,14 +131,37 @@ func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, lates
 		return cutoff, nil
 	}
 	start := b.start.Sub(origin)
-	// 持续告警也要定期落盘。单段最多保留计划允许的最长窗口（前后各一小时）。
-	end := min(b.trigger.Sub(origin)+post, start+2*time.Hour)
+	from := max(start, oldest)
+	end := b.trigger.Sub(origin) + post
+	if !b.handoff.IsZero() {
+		end = min(end, b.handoff.Sub(origin))
+	}
 	r.mu.Unlock()
 
+	// 原码复制会回退到关键帧。长事件优先在已封口的片段边界切换，
+	// 让下一段从新的关键帧开始，避免前一组画面重复出现在两个文件里。
+	limit := from + maxEventClip
+	for _, part := range parts {
+		if part.to > from {
+			// 首个分片的关键帧可能早于请求起点。按其最早时间保守限制长度。
+			limit = min(limit, part.from+maxEventClip)
+			break
+		}
+	}
+	if end > limit {
+		end = limit
+		if latest >= limit {
+			for i := len(parts) - 1; i >= 0; i-- {
+				if parts[i].to <= limit && parts[i].to > from {
+					end = parts[i].to
+					break
+				}
+			}
+		}
+	}
 	if latest < end {
 		return min(cutoff, start), nil
 	}
-	from := max(start, oldest)
 	if end <= from {
 		return 0, errNoVideoFrame
 	}
@@ -142,10 +172,12 @@ func (r *Recorder) advanceWindow(b *eventBuffer, origin time.Time, oldest, lates
 	// 合并期间不持锁。若有新告警或长窗口尚未结束，从已落盘的终点续录。
 	r.mu.Lock()
 	b.partial = from-start > time.Second
-	if b.trigger.Add(post).After(origin.Add(end)) {
-		b.start = origin.Add(end)
+	b.archivedUntil = origin.Add(end)
+	if b.trigger.Add(post).After(b.archivedUntil) && (b.handoff.IsZero() || b.handoff.After(b.archivedUntil)) {
+		b.start = b.archivedUntil
 	} else {
 		b.trigger = time.Time{}
+		b.handoff = time.Time{}
 		if item := r.active[b.plan.DeviceID]; item != nil && item.kind == "schedule" {
 			b.cancel()
 		}
@@ -273,7 +305,7 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 			watch.Reset(recordVideoTimeout)
 			InvalidateStorageUsage(b.base, dir)
 			return nil
-		})
+		}, parts...)
 		if err != nil {
 			return err
 		}

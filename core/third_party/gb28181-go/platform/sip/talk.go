@@ -539,59 +539,10 @@ func (s *Server) sendVoiceBye(inviteReq sip.Request, inviteResp sip.Response, in
 	return nil
 }
 
-// Both voice paths send UDP RTP payload type 8, mono PCMA at 8 kHz.
-// Do not acknowledge incompatible media and then silently send PCMA.
+// Direct INVITE advertises only static PCMA over UDP.
 func sdpAudioAddress(sdp []byte) (string, uint16, bool) {
-	host := ""
-	port := 0
-	audio, inMedia, receive := false, false, true
-	for _, line := range splitCRLF(string(sdp)) {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "m=") {
-			if audio {
-				break
-			}
-			inMedia = true
-			fields := strings.Fields(line)
-			if len(fields) == 0 || fields[0] != "m=audio" {
-				continue
-			}
-			if len(fields) < 4 || !strings.EqualFold(fields[2], "RTP/AVP") {
-				return "", 0, false
-			}
-			for _, pt := range fields[3:] {
-				if pt == "8" {
-					audio = true
-				}
-			}
-			if !audio {
-				return "", 0, false
-			}
-			port, _ = strconv.Atoi(fields[1])
-			continue
-		}
-		if inMedia && !audio {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(line, "c=IN IP4 "):
-			host = strings.TrimSpace(strings.TrimPrefix(line, "c=IN IP4"))
-		case line == "a=inactive" || line == "a=sendonly":
-			receive = false
-		case line == "a=recvonly" || line == "a=sendrecv":
-			receive = true
-		case audio && strings.HasPrefix(line, "a=rtpmap:"):
-			f := strings.Fields(line)
-			if f[0] == "a=rtpmap:8" && (len(f) < 2 || (!strings.EqualFold(f[1], "PCMA/8000") && !strings.EqualFold(f[1], "PCMA/8000/1"))) {
-				return "", 0, false
-			}
-		}
-	}
-	ip := net.ParseIP(host).To4()
-	if !receive || port <= 0 || port > 65535 || ip == nil || ip.IsUnspecified() {
-		return "", 0, false
-	}
-	return host, uint16(port), true
+	o, reason := parseVoiceOffer(string(sdp), false)
+	return o.host, uint16(o.port), reason == ""
 }
 
 // sdpAudioCodec extracts the audio codec an SDP body declares on its m=audio

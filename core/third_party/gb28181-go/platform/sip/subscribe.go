@@ -108,19 +108,25 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previou
 	}
 	s.subscriptions[key] = sub
 	s.subMu.Unlock()
-	body, err := manscdp.Encode(manscdp.Subscribe{
-		CmdType:  subject,
-		SN:       int(time.Now().UnixNano() % 100000),
-		DeviceID: deviceID,
-		Interval: 5, // MobilePosition report period (s); ignored otherwise
-	})
+	// The SIP method is SUBSCRIBE, but MANSCDP uses a Query body.
+	// Interval belongs to MobilePosition only. For alarms follow the
+	// presence event package used by WVP's alarmSubscribe.
+	query := manscdp.Subscribe{CmdType: subject, SN: int(time.Now().UnixNano()%999999) + 1, DeviceID: deviceID}
+	event := string(subject)
+	switch subject {
+	case manscdp.CmdMobilePosition:
+		query.Interval = 5
+	case manscdp.CmdAlarm:
+		event = "presence"
+	}
+	body, err := manscdp.Encode(query)
 	if err != nil {
 		s.finishSubscription(sub, nil, "告警订阅请求生成失败")
 		return err
 	}
 
 	serverHost := s.localIPFor(netAddr)
-	eventHdr := &sip.GenericHeader{HeaderName: "Event", Contents: string(subject)}
+	eventHdr := &sip.GenericHeader{HeaderName: "Event", Contents: event}
 	expHdr := sip.Expires(int(expires.Seconds()))
 	tx, err := s.sendRequestTo(sip.SUBSCRIBE, deviceID, netAddr, serverHost,
 		eventHdr, &expHdr, "Application/MANSCDP+xml", string(body))
@@ -287,15 +293,17 @@ func (s *Server) handleNotify(req sip.Request, tx sip.ServerTransaction) {
 	// Process BEFORE responding: a caller treating the 200 as "handled"
 	// (tests asserting merged channels, alarm rings) must observe the
 	// effects already applied.
-	switch ct {
-	case manscdp.CmdCatalog:
-		p := payload.(manscdp.CatalogNotify)
+	switch p := payload.(type) {
+	case manscdp.CatalogNotify:
 		slog.Info("gb28181: catalog change notified", "device", p.DeviceID, "channels", len(p.Item))
 		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
-	case manscdp.CmdAlarm:
-		s.handleAlarm(payload.(manscdp.Alarm))
-	case manscdp.CmdMobilePosition:
-		s.handleMobilePosition(payload.(manscdp.MobilePosition))
+	case manscdp.Alarm:
+		s.handleAlarm(p)
+	case manscdp.MobilePosition:
+		s.handleMobilePosition(p)
+	case manscdp.Subscribe, manscdp.CatalogQuery, manscdp.Catalog, manscdp.RecordInfoQuery:
+		s.respond(req, tx, statusBadRequest, "Unexpected MANSCDP body", nil)
+		return
 	default:
 		slog.Debug("gb28181: unhandled NOTIFY CmdType", "cmdtype", ct)
 	}

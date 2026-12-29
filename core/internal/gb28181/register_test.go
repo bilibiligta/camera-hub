@@ -484,7 +484,7 @@ func TestBroadcastRejectsIncompatibleInvite(t *testing.T) {
 	cam.send(device.Build200OK(cam.broadcastMessage(), "", ""))
 	invite := cam.request("INVITE")
 	invite.ContentType = "application/sdp"
-	invite.Body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9000 RTP/AVP 0\r\na=recvonly\r\n"
+	invite.Body = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 9000 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\na=recvonly\r\n"
 	cam.send(invite)
 	if res := cam.wait("", ""); res.StatusCode != 488 {
 		t.Fatalf("expected incompatible INVITE rejection, got %d", res.StatusCode)

@@ -341,18 +341,11 @@
       pc.addEventListener('icegatheringstatechange', function () {
         if (pc.iceGatheringState === 'complete') finish();
       });
-      // 首次协商已有本地候选时给其他网卡留短暂收集时间。重试仍使用完整预算。
-      var early = false;
-      function candidateReady() {
-        if (!active() || finished || early || retries > 0 || !pc.localDescription ||
-            !/^a=candidate:.* typ host\b/m.test(pc.localDescription.sdp)) return;
-        early = true;
-        clearTimeout(iceTimer);
-        iceTimer = setTimeout(finish, 300);
-      }
+      // 单次交换 SDP 不能补发后到的 IPv6 或其他网卡候选。首连与重试都等收集结束。
       iceTimer = setTimeout(finish, 2500);
-      pc.addEventListener('icecandidate', candidateReady);
-      candidateReady(); // 兜底：最多等 2.5s
+      pc.addEventListener('icecandidate', function (event) {
+        if (event && event.candidate === null) finish();
+      });
     }
 
     function connectionChanged() {

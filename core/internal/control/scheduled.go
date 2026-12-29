@@ -208,7 +208,7 @@ func (c *TalkController) WriteScheduled(ctx context.Context, talk *ScheduledTalk
 		ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
 		ctx = context.WithValue(ctx, scheduledBroadcastKey{}, talk)
 	}
-	if err := sink.WriteTalkAudio(ctx, alaw); err != nil {
+	if err := c.writeFrame(ctx, talk.deviceID, st, sink, alaw); err != nil {
 		if !c.safety.TalkEnabled() {
 			return model.ErrDisabled
 		}

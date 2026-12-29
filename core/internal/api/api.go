@@ -24,6 +24,7 @@ import (
 // Server 提供 REST API 与 Web UI 静态资源。
 // 所有 /api/v1 接口强制鉴权；所有写操作额外要求管理员角色与人工会话上下文。
 type Server struct {
+	httpViewers atomic.Int32
 	snapshots   snapshotCache
 	gbPrefs     *gbPreferences
 	discovering atomic.Bool
@@ -383,6 +384,9 @@ func (s *Server) handleDevice(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.handleDevicePTZ(w, r, id)
+			return
+		case "http-preview":
+			s.handleHTTPPreview(w, r, id)
 			return
 		case "webrtc":
 			// WebRTC SDP 信令代理：浏览器无法直连服务器本机 go2rtc，由后端转发。

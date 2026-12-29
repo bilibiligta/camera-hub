@@ -79,18 +79,70 @@ func TestSustainedEventWindow(t *testing.T) {
 		clips = append(clips, [2]time.Duration{from, to})
 		return nil
 	}
-	if _, err := r.advanceWindow(b, origin, 5*time.Second, 2*time.Hour, archive); err != nil {
-		t.Fatal(err)
+	oldest := 5 * time.Second
+	for _, end := range []time.Duration{1805, 3605, 5405, 7205, 7440} {
+		end *= time.Second
+		if _, err := r.advanceWindow(b, origin, oldest, end, archive); err != nil {
+			t.Fatal(err)
+		}
+		if len(clips) == 0 || clips[len(clips)-1] != [2]time.Duration{oldest, end} || end-oldest > 30*time.Minute {
+			t.Fatalf("gap, duplicate or oversized clip: %v", clips)
+		}
+		if b.partial != (len(clips) == 1) {
+			t.Fatal("incorrect pre-roll status")
+		}
+		oldest = end
 	}
-	if !b.partial || b.trigger.IsZero() || len(clips) != 1 || clips[0] != [2]time.Duration{5 * time.Second, 2 * time.Hour} {
-		t.Fatal("expected a bounded first clip with partial pre-roll")
-	}
-	if _, err := r.advanceWindow(b, origin, 2*time.Hour, 2*time.Hour+240*time.Second, archive); err != nil {
-		t.Fatal(err)
-	}
-	if b.partial || !b.trigger.IsZero() || len(clips) != 2 || clips[1] != [2]time.Duration{2 * time.Hour, 2*time.Hour + 240*time.Second} {
+	if !b.trigger.IsZero() || len(clips) != 5 {
 		t.Fatal("custom tail lost after rolling over a sustained event")
 	}
+}
+
+func TestLongEventKeyframeBoundary(t *testing.T) {
+	r, _, _ := testRecorder(t)
+	origin := time.Now()
+	b := &eventBuffer{plan: model.RecordingPlan{DeviceID: "test", EventPreSeconds: 150, EventPostSeconds: 150}, start: origin, trigger: origin.Add(1700 * time.Second)}
+	var clips [][2]time.Duration
+	archive := func(a, z time.Duration) error { clips = append(clips, [2]time.Duration{a, z}); return nil }
+	boundary := 1799 * time.Second
+	if _, err := r.advanceWindow(b, origin, 0, 1801*time.Second, archive, cachePart{to: boundary}, cachePart{from: boundary, to: 1801 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.advanceWindow(b, origin, boundary, 1850*time.Second, archive); err != nil {
+		t.Fatal(err)
+	}
+	if len(clips) != 2 || clips[0] != [2]time.Duration{0, boundary} || clips[1] != [2]time.Duration{boundary, 1850 * time.Second} {
+		t.Fatalf("wrong split: %v", clips)
+	}
+}
+
+func TestPostOnlySchedulePriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, _, admin := testRecorder(t)
+		if err := r.safety.SetAutomation(admin, true); err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		item := &recording{kind: "motion", ready: true, cancel: stop, done: make(chan struct{})}
+		r.active["test"] = item
+		defer delete(r.active, "test")
+		defer close(item.done)
+		r.stopAfter(item, time.Second)
+		now := time.Now()
+		r.schedules["test"] = Schedule{Enabled: true, Days: Weekdays{int(now.Weekday())}, Start: now.Format("15:04"), End: now.Add(time.Minute).Format("15:04")}
+		r.reconcile(t.Context(), now)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil || item.kind != "schedule" || r.allowedLocked("test", "motion", now) || !r.allowedLocked("test", "motion", now.Add(time.Minute)) {
+			t.Fatal("schedule did not take priority in its window")
+		}
+		r.schedules["test"] = Schedule{Enabled: true, Continuous: true}
+		r.pausedUntil["test"] = now.Add(time.Hour)
+		if r.allowedLocked("test", "motion", now) {
+			t.Fatal("event bypassed a paused continuous plan")
+		}
+	})
 }
 
 func TestPostOnlyTail(t *testing.T) {
@@ -141,6 +193,49 @@ func TestPostOnlyTail(t *testing.T) {
 				synctest.Wait()
 				if ctx.Err() == nil {
 					t.Fatal("reminder extended recording or deadline was missed")
+				}
+			})
+		})
+	}
+}
+
+func TestFirstEventAfterScheduleWaitsForSeal(t *testing.T) {
+	for _, mode := range []string{"pre", "post", "stopped"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, source, admin := testRecorder(t)
+				source.latency = time.Minute
+				if err := r.safety.SetAutomation(admin, true); err != nil {
+					t.Fatal(err)
+				}
+				plan, _ := r.Plan("test")
+				plan.EventWindowEnabled = true
+				if mode == "post" {
+					plan.EventPostSeconds = 30
+				}
+				r.SetPlan(plan)
+				// An expired recording still owns the device while FFmpeg seals the last segment.
+				done, stop := context.WithCancel(t.Context())
+				item := &recording{kind: "schedule", ready: true, done: make(chan struct{}), cancel: stop}
+				r.active["test"] = item
+				events := make(chan model.Event)
+				defer close(events)
+				go NewMotionRecordSupervisor(r, r.safety, r.config).Run(t.Context(), events)
+				for range 2 {
+					events <- model.Event{DeviceID: "test", Type: model.EventMotion}
+				}
+				synctest.Wait()
+				if done.Err() == nil {
+					t.Error("expired schedule has not been asked to stop")
+				}
+				if mode == "stopped" {
+					r.safety.StopAll()
+				}
+				r.finish("test", item, nil)
+				synctest.Wait()
+				got := r.Status("test")
+				if got.EventPending != (mode == "pre") || got.Starting != (mode == "post") || got.Kind == "schedule" {
+					t.Fatalf("unexpected handoff after sealing: %+v", got)
 				}
 			})
 		})

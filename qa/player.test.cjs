@@ -828,7 +828,7 @@ test('小米临时故障最多重试五次，鉴权失败立即停止', async ()
   }
 });
 
-test('ICE 收集中收到本地候选后发出信令，重连保留完整收集时间', async () => {
+test('非增量 ICE 等候晚到的 IPv6 候选，重连保留完整收集时间', async () => {
   const b = browser({gathering:true});
   const p = await b.attach({autoRecover:true});
   assert.equal(p.state(), 'connecting');
@@ -837,10 +837,13 @@ test('ICE 收集中收到本地候选后发出信令，重连保留完整收集�
     peer.listeners.icecandidate();
   };
   addCandidate(p.peer);
-  b.advance(299); await flush();
+  b.advance(700); await flush();
   assert.equal(b.signals.length, 0);
-  b.advance(1); await flush();
+  p.peer.localDescription.sdp += '\r\na=candidate:2 1 UDP 1 2001:db8::1 5001 typ host\r\n';
+  p.peer.listeners.icecandidate({candidate:null});
+  await flush();
   assert.equal(b.signals.length, 1);
+  assert.match(b.signals[0][1], /2001:db8::1/);
   p.video.frame();
   assert.equal(p.state(), 'live');
   p.peer.ice('failed');

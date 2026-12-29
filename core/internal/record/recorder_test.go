@@ -62,7 +62,13 @@ func TestRecorderGates(t *testing.T) {
 	if err := r.Start(context.Background(), "test", RecordOptions{}); !errors.Is(err, model.ErrUnauthorized) {
 		t.Fatal(err)
 	}
+	if err := r.safety.SetRecord(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.StartInternal(ctx, "test", RecordOptions{}); !errors.Is(err, model.ErrDisabled) {
+		t.Fatal(err)
+	}
+	if err := r.safety.SetRecord(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Start(ctx, "test", RecordOptions{Audio: true}); !errors.Is(err, model.ErrDisabled) {
@@ -391,7 +397,7 @@ func TestRecordingModeSwitches(t *testing.T) {
 		}
 		for day := 0; day < 7; day++ {
 			now := time.Date(2026, 1, 4+day, 0, 0, 0, 0, time.UTC)
-			if r.allowedLocked("test", "motion", now) != tc.events || r.allowedLocked("test", "schedule", now) != tc.scheduled || !r.allowedLocked("test", "manual", now) {
+			if r.allowedLocked("test", "motion", now) != (tc.events && !tc.scheduled) || r.allowedLocked("test", "schedule", now) != tc.scheduled || !r.allowedLocked("test", "manual", now) {
 				t.Fatal("wrong recording trigger", tc, day)
 			}
 		}

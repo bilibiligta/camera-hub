@@ -32,15 +32,46 @@ type broadcastSession struct {
 	sourceID   string
 	ssrc       string
 	audio      <-chan []byte
+	writes     chan broadcastWrite
 	inviteReq  sip.Request
 	inviteResp sip.Response
 	cancel     context.CancelFunc
 	ready      chan struct{}
 	done       chan struct{}
-	rejected   atomic.Bool
+	rejected   atomic.Value
+	answering  bool
 	// secured marks a GB35114-armed sender (level B/C negotiated on this
 	// dialog).
 	secured bool
+}
+
+type broadcastWrite struct {
+	ctx  context.Context
+	data []byte
+	sent chan struct{}
+}
+
+// WriteFrame confirms the local RTP socket write, not remote playout.
+func (h *BroadcastHandle) WriteFrame(ctx context.Context, frame []byte) error {
+	if len(frame) != 160 {
+		return fmt.Errorf("invalid G.711 frame size")
+	}
+	req := broadcastWrite{ctx: ctx, data: append([]byte(nil), frame...), sent: make(chan struct{})}
+	select {
+	case <-h.done:
+		return net.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	case h.session.writes <- req:
+	}
+	select {
+	case <-req.sent:
+		return nil
+	case <-h.done:
+		return net.ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // BroadcastHandle exposes the asynchronous voice-broadcast session.
@@ -53,8 +84,11 @@ type BroadcastHandle struct {
 	session  *broadcastSession
 }
 
-// RejectedSDP marks an incompatible device INVITE, distinct from MESSAGE status.
-func (h *BroadcastHandle) RejectedSDP() bool { return h.session.rejected.Load() }
+// Failure returns a fixed local diagnostic without device-provided fields.
+func (h *BroadcastHandle) Failure() string {
+	msg, _ := h.session.rejected.Load().(string)
+	return msg
+}
 
 // Done closes when either endpoint tears down this specific dialog.
 func (h *BroadcastHandle) Done() <-chan struct{} { return h.done }
@@ -128,6 +162,7 @@ func (s *Server) StartBroadcast(deviceID, sourceID string, audio <-chan []byte) 
 		sourceID: sourceID,
 		ssrc:     manscdp.SSRC(false, s.cfg.ServerID, 7000+sn%1000),
 		audio:    audio,
+		writes:   make(chan broadcastWrite),
 		ready:    make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -200,52 +235,69 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 		return false
 	}
 	s.mu.Lock()
-	bs := s.broadcasts[deviceID]
+	owner := deviceID
+	bs := s.broadcasts[owner]
 	if bs == nil {
-		bs = s.broadcasts[channelID]
+		owner = channelID
+		bs = s.broadcasts[owner]
 	}
 	s.mu.Unlock()
 	if bs == nil {
 		return false
 	}
-	ip, port, ok := sdpAudioAddress([]byte(body))
-	if !ok {
-		slog.Warn("gb28181: incompatible broadcast INVITE audio SDP")
-		s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
+	// Device IDs in From/To are not proof of identity. Compare the actual
+	// signaling peer to REGISTER, allowing a fresh SIP source port.
+	dev, registered := s.deviceMgr.Device(owner)
+	if !registered || dev.Status.Load() != platform.DeviceOnline {
+		s.respond(req, tx, 403, "Forbidden", nil)
+		return true
+	}
+	dev.Mu.RLock()
+	peer := net.ParseIP(hostOfAddr(dev.NetAddr))
+	dev.Mu.RUnlock()
+	if peer == nil || !peer.Equal(net.ParseIP(hostOfAddr(req.Source()))) {
+		s.respond(req, tx, 403, "Forbidden", nil)
+		return true
+	}
+	s.mu.Lock()
+	srv := s.gosipSrv
+	if srv == nil || s.broadcasts[owner] != bs {
+		s.mu.Unlock()
+		return false
+	}
+	busy := bs.answering
+	bs.answering = true
+	s.mu.Unlock()
+	if busy {
+		s.respond(req, tx, 486, "Busy Here", nil)
+		return true
+	}
+	offer, reason := parseVoiceOffer(body, true)
+	socket := &voiceSocket{offer: offer}
+	fail := func(detail string) {
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		for _, id := range []string{deviceID, channelID} {
-			if s.broadcasts[id] == bs && bs.inviteReq == nil {
-				bs.rejected.Store(true)
+			if s.broadcasts[id] == bs {
+				bs.rejected.Store(detail)
 				s.detachBroadcast(id)
 				break
 			}
 		}
-		s.mu.Unlock()
-		return true
 	}
-
-	s.mu.Lock()
-	srv := s.gosipSrv
-	s.mu.Unlock()
-	if srv == nil {
-		return false
+	if reason == "" {
+		reason = socket.bind(req.Source())
 	}
-
-	// The platform's audio source socket: its port is described in the
-	// answer; RTP leaves through it toward the device's offered address.
-	conn, err := net.ListenUDP("udp", nil)
-	if err != nil {
-		slog.Warn("gb28181: failed to bind broadcast audio UDP")
-		s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
+	if reason != "" {
+		s.respond(req, tx, 488, "Not Acceptable Here", nil)
+		fail(reason + "（平台返回 SIP 488）")
 		return true
 	}
 	serverHost := s.localIPFor(req.Source())
-	srcPort := conn.LocalAddr().(*net.UDPAddr).Port
 	// Use the same GB live SSRC in the answer and every outgoing RTP packet.
 	ssrcNum, _ := strconv.ParseUint(bs.ssrc, 10, 32)
 	sdp := fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 %s\r\ns=Play\r\nc=IN IP4 %s\r\nt=0 0\r\n"+
-		"m=audio %d RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\ny=%s\r\n",
-		serverHost, serverHost, srcPort, bs.ssrc)
+		"%sy=%s\r\n", serverHost, serverHost, offer.answer(socket.port), bs.ssrc)
 	// GB35114 B/C on platform-sent broadcast audio: the answer carries the
 	// a=security attribute (with the sealed VEK at C) and the sender arms
 	// the cryptor/signer. A C-level failure fails closed (488) rather than
@@ -256,8 +308,8 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	if neg, ok := s.cfg.RegisterAuthenticator.(MediaSecurityNegotiator); ok && neg != nil {
 		answerValue, encrypt, sign, err := neg.NewMediaEncryptor(deviceID)
 		if err != nil {
-			slog.Warn("gb28181: broadcast media security failed — 488")
-			_ = conn.Close()
+			fail("广播媒体安全协商失败（平台返回 SIP 488）")
+			socket.close()
 			s.respond(req, tx, sip.StatusCode(488), "Not Acceptable Here", nil)
 			return true
 		}
@@ -285,22 +337,21 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	ct := sip.ContentType("application/sdp")
 	resp.AppendHeader(&ct)
 	if _, err := srv.Respond(resp); err != nil {
-		slog.Warn("gb28181: failed to answer broadcast INVITE")
-		_ = conn.Close()
+		fail("平台发送回邀应答失败")
+		socket.close()
 		if bcCryptor != nil {
 			bcCryptor.Zero()
 		}
 		return true
 	}
 
-	dst := &net.UDPAddr{IP: net.ParseIP(ip), Port: int(port)}
 	s.mu.Lock()
 	// A final MESSAGE rejection or cancellation may have removed this
 	// session while the INVITE was being answered. Never revive it or
 	// start another sender on a duplicate INVITE.
 	if (s.broadcasts[deviceID] != bs && s.broadcasts[channelID] != bs) || bs.inviteReq != nil {
 		s.mu.Unlock()
-		_ = conn.Close()
+		socket.close()
 		if bcCryptor != nil {
 			bcCryptor.Zero()
 		}
@@ -312,87 +363,127 @@ func (s *Server) answerBroadcastInvite(req sip.Request, tx sip.ServerTransaction
 	bs.cancel = cancel
 	bs.secured = secured
 	s.mu.Unlock()
-	go runBroadcastSender(ctx, conn, dst, uint32(ssrcNum), bs.audio, bcCryptor, bcSigner)
-	close(bs.ready)
-	slog.Info("gb28181: broadcast session up")
+	go func() {
+		defer socket.close()
+		if bcCryptor != nil {
+			defer bcCryptor.Zero()
+		}
+		if !socket.connect(ctx) {
+			if ctx.Err() == nil {
+				fail("TCP 音频连接未建立")
+				_ = s.sendVoiceBye(req, resp, true)
+			}
+			return
+		}
+		// Wake an in-flight TCP write immediately on BYE or safety stop.
+		stopClose := context.AfterFunc(ctx, func() { _ = socket.conn.Close() })
+		defer stopClose()
+		close(bs.ready)
+		runBroadcastSender(ctx, socket, uint32(ssrcNum), bs.audio, bs.writes, bcCryptor, bcSigner)
+		if ctx.Err() == nil {
+			fail("广播 RTP 发送中断")
+			_ = s.sendVoiceBye(req, resp, true)
+		}
+	}()
 	return true
 }
 
 // runBroadcastSender paces the platform→device audio: one source frame
-// per 20 ms tick packetized as RTP/PCMA (8 kHz clock — the timestamp
+// per 20 ms tick packetized as RTP/G.711 (8 kHz clock — the timestamp
 // advances by the payload length). GB35114 sessions sign the plaintext
 // frame (level B) into an RFC 8285 extension and encrypt the payload
 // (level C). Twin of the device package's runTalkbackSender (gb28181-go#94).
-func runBroadcastSender(ctx context.Context, conn *net.UDPConn, dst *net.UDPAddr, ssrc uint32, frames <-chan []byte, cryptor platform.RTPCryptor, signer func(au []byte, ssrc, timestamp uint32) ([]byte, error)) {
+func runBroadcastSender(ctx context.Context, socket *voiceSocket, ssrc uint32, frames <-chan []byte, writes <-chan broadcastWrite, cryptor platform.RTPCryptor, signer func(au []byte, ssrc, timestamp uint32) ([]byte, error)) {
 	seq := uint16(randUint32())
 	ts := randUint32()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	defer func() {
-		if cryptor != nil {
-			cryptor.Zero()
-		}
-	}()
+
 	for {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
 			return
 		case <-ticker.C:
 			if ctx.Err() != nil {
-				_ = conn.Close()
 				return
 			}
+			var frame []byte
+			var write broadcastWrite
 			select {
-			case frame := <-frames:
-				if len(frame) == 0 || len(frame) > 2048 {
+			case <-ctx.Done():
+				return
+			case write = <-writes:
+				if write.ctx.Err() != nil {
 					continue
 				}
-				// GB35114: sign the plaintext frame (level B) into an RFC
-				// 8285 extension, then encrypt the payload (level C).
-				var sigDER []byte
-				if signer != nil {
-					sig, err := signer(frame, ssrc, ts)
-					if err != nil {
-						slog.Debug("gb28181: broadcast AU signing failed", "error", err)
-						continue
-					}
-					sigDER = sig
-				}
-				payload := frame
-				if cryptor != nil {
-					payload = cryptor.Crypt(frame, ssrc, seq)
-				}
-				packet := &rtp.Packet{
-					Header: rtp.Header{
-						Version:        2,
-						PayloadType:    8, // PCMA
-						SequenceNumber: seq,
-						Timestamp:      ts,
-						SSRC:           ssrc,
-					},
-					Payload: payload,
-				}
-				if sigDER != nil {
-					packet.Header.ExtensionProfile = rtp.ExtensionProfileTwoByte
-					if err := packet.SetExtension(platform.RTPExtAUSignature, sigDER); err != nil {
-						slog.Debug("gb28181: broadcast RTP extension failed", "error", err)
-						continue
-					}
-				}
-				wire, err := packet.Marshal()
-				if err != nil {
-					slog.Debug("gb28181: broadcast RTP marshal failed", "error", err)
-					continue
-				}
-				if _, err := conn.WriteToUDP(wire, dst); err != nil {
-					slog.Debug("gb28181: broadcast send loop ended")
-					_ = conn.Close()
+				frame = write.data
+			case data, ok := <-frames:
+				if !ok {
 					return
 				}
-				seq++
-				ts += uint32(len(frame))
-			default:
+				frame = data
+			}
+			if len(frame) == 0 || len(frame) > 2048 {
+				continue
+			}
+			if socket.offer.codec == "PCMU" {
+				block := make([]byte, len(frame))
+				for i, b := range frame {
+					block[i] = broadcastMuLaw[b]
+				}
+				frame = block
+			}
+			// GB35114: sign the plaintext frame (level B) into an RFC
+			// 8285 extension, then encrypt the payload (level C).
+			var sigDER []byte
+			if signer != nil {
+				sig, err := signer(frame, ssrc, ts)
+				if err != nil {
+					slog.Debug("gb28181: broadcast AU signing failed", "error", err)
+					return
+				}
+				sigDER = sig
+			}
+			payload := frame
+			if cryptor != nil {
+				payload = cryptor.Crypt(frame, ssrc, seq)
+			}
+			packet := &rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					PayloadType:    socket.offer.pt,
+					SequenceNumber: seq,
+					Timestamp:      ts,
+					SSRC:           ssrc,
+				},
+				Payload: payload,
+			}
+			if sigDER != nil {
+				packet.Header.ExtensionProfile = rtp.ExtensionProfileTwoByte
+				if err := packet.SetExtension(platform.RTPExtAUSignature, sigDER); err != nil {
+					slog.Debug("gb28181: broadcast RTP extension failed", "error", err)
+					return
+				}
+			}
+			wire, err := packet.Marshal()
+			if err != nil {
+				slog.Debug("gb28181: broadcast RTP marshal failed", "error", err)
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if write.ctx != nil && write.ctx.Err() != nil {
+				continue
+			}
+			if err := socket.send(wire); err != nil {
+				slog.Debug("gb28181: broadcast send loop ended")
+				return
+			}
+			seq++
+			ts += uint32(len(frame))
+			if write.sent != nil {
+				close(write.sent)
 			}
 		}
 	}

@@ -368,7 +368,7 @@ func parseSubscribeInterval(body string) int {
 // SUBSCRIBE's Interval (default 5s).
 func (s *Server) handleSubscribe(msg SipMessage, addr net.Addr) {
 	eventStr := msg.Headers["Event"]
-	if eventStr == "" {
+	if eventStr == "" || strings.EqualFold(strings.TrimSpace(eventStr), "presence") {
 		// Some platforms only carry the subject in the body's CmdType
 		// (the SUBSCRIBE body mirrors the MANSCDP form).
 		if ct, v, err := manscdp.Decode([]byte(msg.Body)); err == nil {

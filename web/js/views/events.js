@@ -1,4 +1,4 @@
-/* 事件中心与本地分析共用同一份后端事件快照。更新列表时保留筛选和编辑状态。 */
+/* 事件中心与平台分析共用同一份后端事件快照。更新列表时保留筛选和编辑状态。 */
 (function (global) {
   'use strict';
 
@@ -20,13 +20,13 @@
     var data = e.Data || {};
     var parts = [];
     if (localDetection(e)) {
-      parts.push({baby_cry:'本地哭声分类 · 请人工查看确认', motion:'本地灰度帧差', sound:'本地音量检测',
-        human:'本地人形侦测', face_recognized:'本地登记人脸匹配', baby_face_covered:'本地婴儿面部遮挡检测'}[e.Type]);
+      parts.push({baby_cry:'平台哭声分类 · 请人工查看确认', motion:'平台灰度帧差', sound:'平台音量检测',
+        human:'平台人形侦测', face_recognized:'平台人脸匹配', baby_face_covered:'平台婴儿面部遮挡检测'}[e.Type]);
       if (Number.isFinite(data.score) && data.score >= 0 && data.score <= 1) {
         parts.push('检测得分 ' + Math.round(data.score * 100) + '%');
       }
     } else if (e.Type === 'baby_cry') {
-      parts.push(data.source==='local-model'?'本地 YAMNet 分类，供人工复核':'外部哭声提醒，非安全保证，不可无人值守依赖');
+      parts.push(data.source==='local-model'?'平台 YAMNet 分类，供人工复核':'外部哭声提醒，非安全保证，不可无人值守依赖');
     } else {
       if (e.Type === 'gb28181_alarm' || data.source === 'gb28181') {
         parts.push('国标设备上报');
@@ -62,8 +62,8 @@
   CH.localDetection = localDetection;
   CH.eventItem = eventItem;
 
-  // 来源语义：设备原生上报 = 设备自己推上来的告警；平台本地分析 = 本程序按画面/声音自行判断后的提醒。
-  var ORIGIN_LABELS = {native: '设备原生上报', local: '平台本地分析', unknown: '来源未标注'};
+  // 来源语义：设备原生上报 = 设备自己推上来的告警；平台分析 = 本程序按画面/声音自行判断后的提醒。
+  var ORIGIN_LABELS = {native: '设备原生上报', local: '平台分析', unknown: '来源未标注'};
 
   function origin(e) {
     if (localDetection(e) || e.Data?.source === 'local-model') return 'local';
@@ -91,7 +91,7 @@
       if (phase && Number.isInteger(epoch) && epoch > 0) phase += ' · 本次连接已重订 ' + epoch + ' 次';
       var parts = [];
       if (native.size) parts.push('设备原生 ' + Array.from(native).join('、'));
-      if (local.size) parts.push('本地分析 ' + Array.from(local).join('、'));
+      if (local.size) parts.push('平台分析 ' + Array.from(local).join('、'));
       var text = parts.length ? '已收到 ' + parts.join('；')
         : '近期无上报';
       return '<div class="event-rule"><strong>' + u.esc(device.Name) + '</strong><span>' + u.esc((phase ? phase + ' · ' : '') + (declared.length ? '设备声明 ' + declared.join('、') + ' · ' : '') + text) + '</span></div>';
@@ -202,20 +202,19 @@
     var eventOnly = CH.auth.state.role === 'event';
     var status = s.rulesUnavailable ? '提醒规则加载失败，请重新加载页面。'
       : stopped ? '已停用，恢复安全默认后可修改规则。'
-      : s.settings.automationEnabled ? '自动化已开启。' : '自动化联动已关闭。设备订阅和已启用的本地分析仍可接收事件。';
+      : '按已启用的事件规则联动。';
     var settingsCard = eventOnly ? '<section class="card card-pad">当前账号仅可查看事件。</section>' :
       '<section class="card"><div class="card-head"><h2>提醒规则</h2>' +
         (isAdmin ? '<span class="badge badge-ok">管理员</span>' : '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad" style="padding-top:8px"><div class="event-rule-list">' + rules + '</div></div>' +
       '<div class="card-foot">' + status + '关闭规则后仍可查看收到的事件。同设备、同通道、同来源的同类提醒间隔至少 30 秒。移动和人形联动录像还需启用本地录像及对应设备的录像策略。</div></section>';
     var actions = u.infoHint('收到事件后请人工查看确认，平台不会自动转动云台或发起对讲。', 'warn', '事件安全说明') +
-      (isAdmin && !s.settings.automationEnabled ? '<a class="button" href="#/recording">前往开启自动化联动</a>' : '') +
-      (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '本地分析</a>');
+      (eventOnly ? '' : '<a class="button" href="#/baby">' + CH.icon('baby') + '平台分析</a>');
     return u.pageHead('事件中心', '', actions) +
       '<div class="event-layout"><div>' + filters(s) + '<div class="row" style="margin-bottom:12px;flex-wrap:wrap">' + chips + '</div>' +
       '<section class="card"><div class="event-feed" id="events-feed">' + feed() + '</div></section>' +
       '</div><div>' + (eventOnly || !s.devices.length ? '' :
-        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">设备原生上报指设备自己推送上来的告警；平台本地分析指本程序按画面或声音自行判断后生成的提醒（如移动侦测、声音侦测），两者来源不同但都会在左侧事件流中出现。设备声明来自 ONVIF 事件主题，不代表检测已开启。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
+        '<details class="card card-pad mb-3"><summary>近期设备上报</summary><p class="field-hint">设备原生上报指设备自己推送上来的告警；平台分析指本程序按画面或声音自行判断后生成的提醒（如移动侦测、声音侦测），两者来源不同但都会在左侧事件流中出现。设备声明来自 ONVIF 事件主题，不代表检测已开启。</p><div id="events-observed">' + observed() + '</div></details>') + settingsCard + '</div></div>';
   }
 
   function mount() {

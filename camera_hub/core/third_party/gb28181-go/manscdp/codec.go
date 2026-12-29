@@ -121,6 +121,8 @@ func decodeOnce(data []byte) (CmdType, any, error) {
 	switch {
 	case probe.CmdType == CmdCatalog && probe.XMLName.Local == "Notify":
 		return unmarshalAs[CatalogNotify](body, CmdCatalog)
+	case probe.XMLName.Local == "Query" && (probe.CmdType == CmdAlarm || probe.CmdType == CmdMobilePosition):
+		return unmarshalAs[Subscribe](body, probe.CmdType)
 	case probe.CmdType == CmdCatalog && probe.XMLName.Local == "Query":
 		return unmarshalAs[CatalogQuery](body, CmdCatalog)
 	case probe.CmdType == CmdTimeSync && probe.XMLName.Local == "Response":

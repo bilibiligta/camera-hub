@@ -65,12 +65,10 @@ func TestWindowIsExplicitAndTemporary(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.reconcile(t.Context(), time.Now())
-	if err := r.safety.SetAutomation(admin, false); err != nil {
-		t.Fatal(err)
-	}
+	r.safety.StopAll()
 	r.reconcile(t.Context(), time.Now())
 	if buffering() {
-		t.Fatal("automation off must synchronously cancel private capture")
+		t.Fatal("safety stop must synchronously cancel private capture")
 	}
 }
 
@@ -216,5 +214,53 @@ func TestInterruptedSilentWindow(t *testing.T) {
 	}
 	if list, err := ListRecordings(r.config.Dir); err != nil || len(list) != 0 {
 		t.Fatal("incomplete pre-roll was published as a complete event")
+	}
+}
+
+func TestLongEventMediaBoundary(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	r, _, _ := testRecorder(t)
+	tmp, dir := t.TempDir(), t.TempDir()
+	// 用黑白两段模拟跨 30 分钟边界的稀疏关键帧，离线生成，不等实际时长。
+	parts := []cachePart{{name: "part000000000.mp4", to: 1799 * time.Second}, {name: "part000000001.mp4", from: 1799 * time.Second, to: 1815 * time.Second}}
+	for i, p := range parts {
+		color := []string{"black", "white"}[i]
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color="+color+":size=64x64:rate=1", "-frames:v", fmt.Sprint(int((p.to-p.from)/time.Second)), "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-g", "4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", filepath.Join(tmp, p.name))
+		cmd.Env = recordEnv()
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origin := time.Now()
+	b := &eventBuffer{plan: model.RecordingPlan{DeviceID: "test", EventPreSeconds: 150, EventPostSeconds: 150}, start: origin, trigger: origin.Add(1665 * time.Second)}
+	var frames []byte
+	archive := func(from, to time.Duration) error {
+		name, err := archiveWindow(ctx, tmp, dir, parts, from, to, origin.Add(from))
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-i", filepath.Join(dir, name), "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+		cmd.Env = recordEnv()
+		raw, err := cmd.Output()
+		if err != nil {
+			return err
+		}
+		if len(raw) > 1800 {
+			t.Fatal("clip exceeded 30 minutes")
+		}
+		frames = append(frames, raw...)
+		return nil
+	}
+	for i := range parts {
+		if _, err := r.advanceWindow(b, origin, parts[i].from, 1815*time.Second, archive, parts[i:]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(frames) != 1815 || frames[1798] > 70 || frames[1799] < 180 || !b.trigger.IsZero() {
+		t.Fatalf("split lost or duplicated media: %d frames", len(frames))
 	}
 }

@@ -54,6 +54,8 @@
               '<button type="button" data-profile="sub" ' + (d.SubStreamURL ? '' : 'disabled title="尚未配置子码流"') + ' aria-pressed="' + (s.streamProfile === 'sub') + '">子码流</button>' +
             '</div>' +
             '<button type="button" class="button" id="preview-info" aria-expanded="false" aria-controls="preview-stats">统计</button>' +
+            '<select id="preview-transport" aria-label="预览连接方式" title="自动优先 WebRTC，网络受限时可选网页兼容">' +
+              '<option value="auto">自动</option><option value="webrtc">WebRTC</option><option value="http">网页兼容</option></select>' +
             '<span class="spacer"></span>' +
             '<span class="badge player-meta">' + u.esc(d.Name) + ' · ' + u.esc(CH.store.PROTOCOL_LABELS[d.Protocol]) + '</span>' +
           '</div>' +
@@ -536,25 +538,61 @@
       refresh();
     });
     var playToggle = document.getElementById('preview-toggle');
+    var transport = document.getElementById('preview-transport');
+    var canHTTP = !!(CH.HTTPPreview?.attach && (global.MediaSource || global.ManagedMediaSource));
+    if (transport) {
+      var preferred = 'auto';
+      try { preferred = global.sessionStorage?.getItem('camera-hub-preview-transport') || 'auto'; } catch (_) {}
+      transport.hidden = !canHTTP;
+      transport.value = canHTTP && ['http','webrtc'].includes(preferred) ? preferred : 'auto';
+      transport.addEventListener('change', function () {
+        if (!current(view)) return;
+        try { global.sessionStorage?.setItem('camera-hub-preview-transport',transport.value); } catch (_) {}
+        if (!view.userStopped) connect();
+      });
+    }
     function disconnect() {
+      clearTimeout(view.fallbackTimer);
       stopControls('playback');
       view.generation++;
       if (view.player) view.player.dispose();
       view.player = null;
     }
     // 只替换视频连接，保留全屏元素、方向盘和对讲方式。
-    function connect() {
+    function connect(fallback) {
       if (!current(view) || !d.Enabled || !stage) return;
       disconnect();
-      if (!CH.WebRTCPlayer || !CH.WebRTCPlayer.attach) { playerStatus(view, 'error'); return; }
+      var mode = transport?.value || 'auto';
+      var useHTTP = canHTTP && (mode === 'http' || fallback === true || mode === 'auto' && !global.RTCPeerConnection);
+      var factory = useHTTP ? CH.HTTPPreview : CH.WebRTCPlayer;
+      if (!factory?.attach) { playerStatus(view, 'error'); return; }
       view.userStopped = false;
       if (playToggle) playToggle.textContent = '停止播放';
       playerStatus(view, 'connecting');
       var generation = view.generation;
-      view.player = CH.WebRTCPlayer.attach({
+      view.http = useHTTP;
+      if (transport) transport.title = (useHTTP ? '当前使用网页兼容' : '当前使用 WebRTC') + ' · 可切换连接方式';
+      function tryHTTP() {
+        if (generation !== view.generation || !current(view) || view.userStopped || document.hidden || view.state === 'live') return;
+        connect(true);
+      }
+      var automatic = canHTTP && mode === 'auto' && !useHTTP;
+      if (automatic) view.fallbackTimer = setTimeout(tryHTTP,12000);
+      view.player = factory.attach({
         container: stage, deviceId: view.id, autoRecover: true, profile: view.profile,
-        onStatus: function (state) {
-          if (generation === view.generation) playerStatus(view, state);
+        audioEnabled: !!CH.WebRTCPlayer?.isAudioEnabled(view.id),
+        onStatus: function (state,detail) {
+          if (generation !== view.generation || !current(view)) return;
+          playerStatus(view, state);
+          if (state === 'live' || state === 'closed') clearTimeout(view.fallbackTimer);
+          if (state === 'error' && automatic) {
+            clearTimeout(view.fallbackTimer);
+            if (!/认证失败|授权|没有权限|HTTP 40[13]|转码已满/.test(detail || '')) view.fallbackTimer = setTimeout(tryHTTP,0);
+          }
+          if (useHTTP && retry) {
+            retry.textContent = state === 'error' ? '兼容连接失败 · 重试' : '重新连接';
+            retry.title = state === 'error' ? (detail || '请检查网络') : '';
+          }
         }
       });
     }
@@ -607,6 +645,7 @@
         if (!current(view) || btn.disabled || !CH.WebRTCPlayer) return;
         var enabled = !CH.WebRTCPlayer.isAudioEnabled(view.id);
         CH.WebRTCPlayer.setAudioEnabled(view.id, enabled);
+        if (view.http) view.player?.setAudioEnabled?.(enabled);
         device().AudioEnabled = enabled;
         btn.title = enabled ? '关闭预览声音' : '开启预览声音';
         btn.setAttribute('aria-label', btn.title);
@@ -646,6 +685,7 @@
     clearTimeout(view.cooldownTimer);
 
     clearTimeout(view.statsTimer);
+    clearTimeout(view.fallbackTimer);
     if (view.fullscreenHandler && document.removeEventListener) document.removeEventListener('fullscreenchange', view.fullscreenHandler);
     if (view.escapeHandler && document.removeEventListener) document.removeEventListener('keydown', view.escapeHandler);
     stopControls('navigation');

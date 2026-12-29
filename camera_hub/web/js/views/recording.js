@@ -227,9 +227,7 @@
         '</section><section class="card mt-4" id="record-archive">' + archiveHTML() + '</section></div>' +
         '<aside><section class="card card-pad">' +
           u.switchHTML('record-master', '允许录像', s.settings.recordEnabled && !stopped, '关闭后立即结束所有录像', locked) +
-          '<div class="mt-3">' + u.switchHTML('record-auto', '自动化联动', s.settings.automationEnabled && !stopped,
-            '全局开关，影响提醒、定时和事件录像', locked) + '</div>' +
-          '<div class="field-hint mt-3">' + (stopped ? '已安全停用。' : '定时录像按服务器当地时间运行，需同时开启录像和自动化。') + '</div>' +
+          '<div class="field-hint mt-3">' + (stopped ? '已安全停用。' : '定时录像按服务器当地时间运行。') + '</div>' +
         '</section><section class="card card-pad storage-card mt-4" id="record-storage">' +
           storageHTML() + '</section></aside></div>';
   }
@@ -342,7 +340,7 @@
         Object.keys(modeLabels).map(function (key) {
           return '<option value="' + key + '"' + (key === mode ? ' selected' : '') + '>' + modeLabels[key] + '</option>';
         }).join('') + '</select></label>' +
-        '<p class="field-hint">自动录像需开启自动化联动。保存事件录像策略后，预录会持续取流并在本地循环缓存。填 0 可关闭预录。</p>' +
+        '<p class="field-hint">持续录像优先。选择定时及事件时，时段内只按计划录制，时段外由事件触发。连续告警每段最长 30 分钟。预录持续取流，填 0 可关闭。</p>' +
         '<div class="record-pair mt-3"><label class="field">事件前（秒）<input id="policy-pre" type="number" min="0" max="3600" required value="' +
           Number(p.eventPreSeconds ?? 150) + '"></label><label class="field">事件后（秒）<input id="policy-post" type="number" min="1" max="3600" required value="' +
           Number(p.eventPostSeconds ?? 150) + '"></label></div>' +
@@ -763,7 +761,6 @@
     var grid = document.getElementById('record-grid');
     document.querySelector('[data-refresh]').onclick = refresh;
     bindSwitch('record-master', 'recordEnabled');
-    bindSwitch('record-auto', 'automationEnabled');
     clearTimeout(pollTimer);
     if (CH.store.state.storage.loading) {
       unsubscribe = CH.store.subscribe('storage', function () {

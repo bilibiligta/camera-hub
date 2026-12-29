@@ -14,7 +14,7 @@ test('requirements baseline and all 63 lines remain indexed across platforms', (
   })
   assert.equal(result.lines, 63)
   assert.equal(result.privateCount, 0)
-  assert.equal(result.revisions >= 14, true)
+  assert.equal(result.revisions >= 18, true)
   assert.throws(() => check(name => name === 'docs/REQUIREMENTS_HISTORY.md'
     ? Buffer.from(read(name).toString().replace('U12 ·', 'U12 !')) : publicOnly(name)), /REQUIREMENTS_HISTORY/)
   assert.match(read('.gitignore').toString(), /^\/docs\/local-requirements\/\r?$/m)

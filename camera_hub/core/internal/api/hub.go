@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -874,6 +875,7 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 		"native_observed":     native,
 		"local_scheduled":     local,
 		"vision_available":    algorithm.VisionAvailable(context.Background()),
+		"vision_configured":   os.Getenv("CAMERA_HUB_VISION_SOCKET") != "",
 		"targets":             cfg.Targets,
 		"paused":              cfg.Paused,
 		"devices":             cfg.Devices, "cry_available": algorithm.CryAvailable(),
@@ -992,11 +994,22 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 			if cfg.Targets == nil {
 				return fmt.Errorf("%w: 视觉模型需要逐台指定分析设备", model.ErrUnsupported)
 			}
+			// HOG is built into the vision service. A busy or starting worker
+			// must not make the built-in detector look like a missing model file.
+			if name == "local-human" {
+				if os.Getenv("CAMERA_HUB_VISION_SOCKET") == "" {
+					return fmt.Errorf("%w: 请先启用平台视觉服务并重启，人形侦测无需下载模型", model.ErrUnsupported)
+				}
+				continue
+			}
 			if available == nil {
 				available = algorithm.VisionAvailable(ctx)
 			}
 			if !available[name] {
-				return fmt.Errorf("%w: 视觉模型未就绪，请检查本地服务、模型和登记样本", model.ErrUnsupported)
+				if name == "local-face" {
+					return fmt.Errorf("%w: 人脸识别未就绪，请检查视觉服务、YuNet、SFace 和人脸登记样本", model.ErrUnsupported)
+				}
+				return fmt.Errorf("%w: 婴儿面部遮挡未就绪，请检查视觉服务和专用模型", model.ErrUnsupported)
 			}
 		}
 	}
@@ -1048,6 +1061,9 @@ func (h *Hub) updateEventRules(ctx context.Context, rules map[string]bool, autom
 	defer h.settingsMu.Unlock()
 	if h.safety.Snapshot().SafetyStopped {
 		return model.ErrDisabled
+	}
+	if automation != nil && !*automation {
+		return model.ErrUnsupported
 	}
 	if rules != nil {
 		next := h.settingsSnapshot()

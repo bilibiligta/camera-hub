@@ -28,6 +28,10 @@ func TestVisionOptIn(t *testing.T) {
 		t.Fatalf("unavailable model accepted, status %d", status)
 	}
 	path := filepath.Join(t.TempDir(), "v")
+	t.Setenv("CAMERA_HUB_VISION_SOCKET", path)
+	if status := post(human); status != 200 {
+		t.Fatalf("built-in detector unavailable while worker starts: %d", status)
+	}
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Skip("Unix socket unavailable", err)

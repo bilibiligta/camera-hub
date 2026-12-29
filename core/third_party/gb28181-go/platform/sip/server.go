@@ -1613,7 +1613,7 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	ct, payload, err := manscdp.Decode([]byte(body))
+	_, payload, err := manscdp.Decode([]byte(body))
 	if err != nil {
 		s.respond(req, tx, statusBadRequest, "Invalid MANSCDP body", nil)
 		return
@@ -1625,18 +1625,18 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 		fromUser = from.Address.User().String()
 	}
 
-	switch ct {
-	case manscdp.CmdBroadcast:
+	// CmdType alone cannot distinguish an Alarm Query from a Notify, or
+	// a Catalog query from a response. Dispatch by the decoded XML shape.
+	switch p := payload.(type) {
+	case manscdp.Subscribe, manscdp.CatalogQuery, manscdp.RecordInfoQuery, manscdp.TimeSyncResponse:
+		s.respond(req, tx, statusBadRequest, "Unexpected MANSCDP body", nil)
+		return
+	case manscdp.BroadcastResponse:
 		// The Response root is the device's 语音广播应答 (A.2.6.11, issue
 		// #84): informational — the delivery hinges on the INVITE that
 		// follows. The Notify form never arrives platform-side.
-		if ack, ok := payload.(manscdp.BroadcastResponse); ok {
-			s.handleBroadcastAck(ack)
-			s.respond(req, tx, statusOK, "OK", nil)
-			return
-		}
-	case manscdp.CmdKeepalive:
-		p := payload.(manscdp.Keepalive)
+		s.handleBroadcastAck(p)
+	case manscdp.Keepalive:
 		// A keepalive must come from the device it vouches for — otherwise a
 		// spoofed MESSAGE keeps a dead device "online" forever.
 		if fromUser != "" && fromUser != p.DeviceID {
@@ -1673,27 +1673,18 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 				slog.Warn("gb28181: failed to update keepalive in DB", "device", p.DeviceID, "error", err)
 			}
 		}
-	case manscdp.CmdCatalog:
+	case manscdp.CatalogNotify:
 		// Response-root over MESSAGE; Notify-root normally rides a NOTIFY
 		// request (handleNotify) but tolerate it here rather than panic.
-		if n, ok := payload.(manscdp.CatalogNotify); ok {
-			slog.Info("gb28181: catalog received (notify form)", "device", n.DeviceID, "channels", len(n.Item))
-			s.mergeCatalogChannels(n.DeviceID, n.Item, n.SumNum)
-			break
-		}
-		p, ok := payload.(manscdp.Catalog)
-		if !ok {
-			break
-		}
+		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
+	case manscdp.Catalog:
 		slog.Info("gb28181: catalog received", "device", p.DeviceID, "channels", len(p.Item))
 		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
-	case manscdp.CmdRecordInfo:
-		p := payload.(manscdp.RecordInfo)
+	case manscdp.RecordInfo:
 		slog.Info("gb28181: record info received", "device", p.DeviceID,
 			"sn", p.SN, "sum_num", p.SumNum, "items", len(p.RecordList))
 		s.feedRecordQuery(p.DeviceID, p)
-	case manscdp.CmdDeviceInfo:
-		p := payload.(manscdp.DeviceInfo)
+	case manscdp.DeviceInfo:
 		slog.Info("gb28181: device info received", "device", p.DeviceID, "name", p.DeviceName, "manufacturer", p.Manufacturer, "model", p.Model)
 		if d, ok := s.deviceMgr.Device(p.DeviceID); ok {
 			d.Mu.Lock()
@@ -1730,18 +1721,16 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 				}
 			}
 		}
-	case manscdp.CmdDeviceStatus:
-		p := payload.(manscdp.DeviceStatus)
+	case manscdp.DeviceStatus:
 		slog.Info("gb28181: device status received", "device", p.DeviceID, "status", p.Status, "time", p.Time)
 		if p.Status != "" && p.Status != "OK" && p.Status != "ON" {
 			slog.Warn("gb28181: device reports abnormal status", "device", p.DeviceID, "status", p.Status)
 		}
-	case manscdp.CmdAlarm:
+	case manscdp.Alarm:
 		// Some firmwares deliver alarms as MESSAGE instead of NOTIFY —
 		// route both into the same pipeline.
-		s.handleAlarm(payload.(manscdp.Alarm))
-	case manscdp.CmdUploadSnapShotFinished:
-		p := payload.(manscdp.UploadSnapShotFinished)
+		s.handleAlarm(p)
+	case manscdp.UploadSnapShotFinished:
 		slog.Info("gb28181: snapshot finished notify", "device", p.DeviceID,
 			"session", p.SessionID, "files", len(p.SnapShotList))
 		if bus := s.eventBusSnapshot(); bus != nil {
@@ -1753,11 +1742,10 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 				ReceivedAt:   time.Now(),
 			})
 		}
-	case manscdp.CmdTimeSync:
+	case manscdp.TimeSyncQuery:
 		// Device clock query (GB/T 28181-2016 § 9.6): answer with the
 		// platform wall clock so device-side timestamps (and RecordInfo
 		// ranges) stay aligned. The query may arrive with a Query root.
-		p := payload.(manscdp.TimeSyncQuery)
 		slog.Info("gb28181: time sync query", "device", p.DeviceID, "sn", p.SN)
 		go func(devID string, sn int) {
 			body, err := manscdp.Encode(manscdp.TimeSyncResponse{

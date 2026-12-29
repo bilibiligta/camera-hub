@@ -204,15 +204,15 @@ func TestAutomaticRetryAndRestart(t *testing.T) {
 		}
 		s.sendEvent(model.Event{Type: model.EventHuman})
 		synctest.Wait() // 接收端不读，转发必须还能停止。
-		if err := r.safety.SetAutomation(admin, false); err != nil {
-			t.Fatal(err)
+		if err := r.safety.SetAutomation(admin, false); err != model.ErrUnsupported {
+			t.Fatal("legacy automation switch unexpectedly accepted")
 		}
 		syncJobs()
 		if r.Scheduled() != 1 || s.subscription(1).Err() != nil {
-			t.Fatal("automation off interrupted native event reception")
+			t.Fatal("legacy switch interrupted native event reception")
 		}
 		if e := <-out; e.Type != model.EventHuman {
-			t.Fatal("native event lost with automation off")
+			t.Fatal("native event lost after legacy request")
 		}
 		if err := r.safety.SetAutomation(admin, true); err != nil {
 			t.Fatal(err)

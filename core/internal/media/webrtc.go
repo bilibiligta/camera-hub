@@ -6,6 +6,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,12 +62,37 @@ type outputTrack struct {
 	track   *webrtc.TrackLocalStaticRTP
 }
 
-func localPeer() (*webrtc.PeerConnection, error) {
+func allowICEPeer(ip net.IP, passiveIPv6 bool) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4[0] == 100 && v4[1]&192 == 64
+	}
+	// Only globally allocated IPv6 unicast space, and only with passive ICE.
+	return passiveIPv6 && len(ip) == net.IPv6len && ip[0]&0xe0 == 0x20
+}
+
+func localPeer(passiveIPv6 bool) (*webrtc.PeerConnection, error) {
 	var settings webrtc.SettingEngine
 	settings.SetIncludeLoopbackCandidate(true)
-	settings.SetICETimeouts(8*time.Second, 16*time.Second, 2*time.Second)
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	if ports := strings.TrimSpace(os.Getenv("CAMERA_HUB_ICE_UDP_RANGE")); ports != "" {
+		first, last, ok := strings.Cut(ports, "-")
+		low, e1 := strconv.ParseUint(first, 10, 16)
+		high, e2 := strconv.ParseUint(last, 10, 16)
+		if !ok || e1 != nil || e2 != nil || low < 1024 || high < low ||
+			settings.SetEphemeralUDPPortRange(uint16(low), uint16(high)) != nil {
+			return nil, ErrSource
+		}
+	}
+	if passiveIPv6 {
+		settings.SetLite(true)
+	} else {
+		settings.SetICETimeouts(8*time.Second, 16*time.Second, 2*time.Second)
+	}
 	settings.SetRemoteIPFilter(func(ip net.IP) bool {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.To4() != nil && ip.To4()[0] == 100 && ip.To4()[1]&192 == 64
+		return allowICEPeer(ip, passiveIPv6)
 	})
 	logger := logging.NewDefaultLoggerFactory()
 	logger.Writer = io.Discard
@@ -100,7 +127,22 @@ func answer(ctx, life context.Context, offer []byte, attach attachFunc) ([]byte,
 	if ctx.Err() != nil || life.Err() != nil {
 		return nil, ErrClosed
 	}
-	pc, err := localPeer()
+	passiveIPv6 := strings.EqualFold(strings.TrimSpace(os.Getenv("CAMERA_HUB_ICE_IPV6")), "true")
+	remote := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(offer)}
+	if passiveIPv6 {
+		// Pion can select an unverified candidate pair when both peers declare ICE-lite.
+		// Require the browser to run full ICE and initiate authenticated checks.
+		desc, err := remote.Unmarshal()
+		if err != nil {
+			return nil, ErrFormat
+		}
+		for _, attr := range desc.Attributes {
+			if strings.EqualFold(strings.TrimSpace(attr.Key), "ice-lite") {
+				return nil, ErrFormat
+			}
+		}
+	}
+	pc, err := localPeer(passiveIPv6)
 	if err != nil {
 		return nil, ErrSource
 	}
@@ -124,7 +166,7 @@ func answer(ctx, life context.Context, offer []byte, attach attachFunc) ([]byte,
 			cancel()
 		}
 	})
-	if err = pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(offer)}); err != nil {
+	if err = pc.SetRemoteDescription(remote); err != nil {
 		return nil, ErrFormat
 	}
 	finish, err := attach(peerCtx, pc, online)
@@ -153,12 +195,17 @@ func answer(ctx, life context.Context, offer []byte, attach attachFunc) ([]byte,
 		return nil, ErrClosed
 	}
 	response := []byte(pc.LocalDescription().SDP)
+	if !strings.Contains(string(response), "a=candidate:") {
+		return nil, ErrSource
+	}
 	success = true
 	go func() {
 		defer pc.Close()
 		defer cleanup()
 		defer cancel()
-		timer := time.NewTimer(25 * time.Second)
+		// 预览在 12 秒后切到 HTTP。未连通的 ICE 先释放转码资源，
+		// 为信令往返、编码器清理和兼容预览预留时间。已连通会话不受影响。
+		timer := time.NewTimer(8 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-online:

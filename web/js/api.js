@@ -191,6 +191,22 @@
     return postSDP(url, sdp, caller);
   }
 
+  async function openHTTPPreview(id, profile, signal) {
+    var token = getToken();
+    if (!token) throw apiError('请先登录', 401);
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$/.test(id) || !['main','sub'].includes(profile)) throw apiError('设备或码流无效',400);
+    var response = await fetch(apiURL(PREFIX + '/devices/' + encodeURIComponent(id) + '/http-preview?profile=' + profile), {
+      headers: {Authorization:'Bearer ' + token,Accept:'video/mp4'}, signal:signal,
+      credentials:'same-origin',mode:'same-origin',redirect:'error',cache:'no-store'
+    });
+    if (response.status === 401 && token === getToken()) global.CH.auth?.handleUnauthorized?.();
+    if (token !== getToken()) {
+      await response.body?.cancel();
+      throw apiError('登录状态已变化',401);
+    }
+    return response;
+  }
+
   async function replaySignal(recordingId, sdp, caller) {
     if (typeof recordingId !== 'string' || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\.mp4$/i.test(recordingId) || recordingId.includes('..')) {
       throw apiError('无效的录像文件', 400);
@@ -477,6 +493,7 @@
       clearToken: clearToken,
       request: request,
       webrtcSignal: webrtcSignal,
+      openHTTPPreview: openHTTPPreview,
       replaySignal: replaySignal,
       changePassword: function(currentPassword, newPassword) {
         return write('POST', PREFIX + '/auth/password', {current_password:currentPassword,new_password:newPassword}, null, {skipAuthChallenge:true});

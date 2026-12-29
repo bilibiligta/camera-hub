@@ -29,7 +29,7 @@
               CH.icon('lock') + '恢复安全默认</button>' +
           '</div>' : '<div class="lock-inline">' + CH.icon('lock') + '仅管理员可停用/恢复执行器</div>') +
           '<div class="mt-3">' + CH.ui.infoHint(
-            '管理员可随时停用所有执行器；恢复安全默认仅解除停用锁存，可按住说话，录像和自动化仍关闭。', '', '执行器说明') +
+            '管理员可随时停用所有执行器；恢复后允许联动和手动对讲，录像仍须单独开启。', '', '执行器说明') +
             '<span class="small muted"> 执行器说明</span></div>' +
           '<div class="mt-3">' + CH.ui.infoHint(
             '<strong>平台停用不影响摄像头本地可用：</strong>厂商客户端与本地 RTSP 仍可访问，平台不是唯一路径。', 'warn', '本地可用性说明') +
@@ -66,7 +66,7 @@
     var grants = isAdmin ? '<section class="card"><div class="card-head"><h2>Home Assistant 接入</h2></div><div class="card-pad">' +
       '<form id="ha-issue"><label class="field">HA 主机来源 IP<input name="host" required placeholder="填写 HA 访问 NAS 时的来源地址"></label>' +
       '<label class="field">设备 ID（英文逗号分隔）<input name="devices" required></label><p>基础权限包含实时画面。按需勾选额外权限。</p>' +
-      [['ptz','云台'],['talk','对讲'],['alarm','事件'],['record','录像回放'],['record_control','控制录像'],['analysis_control','暂停或恢复本地分析']].map(function(v){
+      [['ptz','云台'],['talk','对讲'],['alarm','事件'],['record','录像回放'],['record_control','控制录像'],['analysis_control','暂停或恢复平台分析']].map(function(v){
         return '<label class="check-inline"><input type="checkbox" name="grant" value="' + v[0] + '"> ' + v[1] + '</label> ';
       }).join('') + '<div class="row mt-3"><button class="button" type="submit">创建接入令牌</button><button type="button" id="ha-list" class="button">管理令牌</button></div></form>' +
       '<div id="ha-grants"></div></div></section>' : '';
@@ -661,11 +661,11 @@
     function choice(id, label) {
       return '<div><label class="check-inline"><input type="checkbox" id="backup-' + id + '">' + u.esc(label) + '</label></div>';
     }
-    var html = '<p>' + backupHelp + '</p><p>仅勾选需要恢复的项目。不会添加或删除设备，也不会启用设备、执行器、自动录像、录音或本地分析。</p>';
+    var html = '<p>' + backupHelp + '</p><p>仅勾选需要恢复的项目。不会添加或删除设备，也不会启用设备、执行器、自动录像、录音或平台分析。</p>';
     if (data.version === 1) html += '<p>旧版文件可能含敏感信息。仅匹配原设备，忽略名称、地址、目录、能力和启用状态。</p>';
     if (Object.keys(data.settings).length) html += choice('settings', describeBackup(data.settings));
     if (data.algorithms) html += choice('confidence', describeBackup(data.algorithms));
-    html += '<p class="small muted">缩短保留时间或降低容量会清理旧录像。更新设备可能中断预览、对讲和录像并重新连接，兼容转码会增加负载。时段仅写入停用的计划。请先关闭本地分析再合并检测项。</p>';
+    html += '<p class="small muted">缩短保留时间或降低容量会清理旧录像。更新设备可能中断预览、对讲和录像并重新连接，兼容转码会增加负载。时段仅写入停用的计划。请先关闭平台分析再合并检测项。</p>';
     data.devices.forEach(function (d, i) {
       var candidates = '';
       current.forEach(function (device, j) {
@@ -817,7 +817,7 @@
         if (row.models) parts.push('追加检测项 ' + row.models.join('、'));
         if (parts.length) summary.push(row.label + ' ' + parts.filter(Boolean).join('，'));
       });
-      stage = '核对本地分析开关和设备能力';
+      stage = '核对平台分析开关和设备能力';
       var algo = withModels && algorithmBackupPatch(algorithms, selection, devices);
       if (selection.confidence !== undefined) summary.push('全局检测阈值 ' + selection.confidence);
       if (!summary.length) { u.toast('所选设备选项与当前配置相同', 'ok'); return; }
@@ -854,7 +854,7 @@
         }
       }
       if (algo) {
-        stage = '保存本地分析';
+        stage = '保存平台分析';
         guard();
         var config = saved(await api.saveAlgorithm(algo));
         checkBackup(config?.enabled === false && config.action === 'notify' && config.confidence === algo.confidence);
@@ -879,7 +879,7 @@
       u.toast('已恢复所选项目，地址和凭据保持不变。请手动核对录像与分析开关。', 'ok');
     } catch (_) {
       u.toast(stage + '未完成。' + (started ? '已收到 ' + completed + ' 项成功响应，请刷新核对，未继续写入。' :
-        '未写入。请检查权限、设备状态、子码流、录像计划和本地分析开关。'), 'error');
+        '未写入。请检查权限、设备状态、子码流、录像计划和平台分析开关。'), 'error');
     }
   }
 

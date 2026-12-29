@@ -51,7 +51,7 @@
       talkEnabled: true,
       recordEnabled: false,
       algorithmEnabled: false,
-      automationEnabled: false,
+      automationEnabled: true,
       safetyStopped: false,
       // 执行器限值
       ptzMaxDurationMs: 800,

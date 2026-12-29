@@ -214,12 +214,12 @@ test('分析结果区分原生上报、外部哭声与本地帧差和音量得�
     event('motion', {source: 'xm', channel: 0}), event('baby_cry', {message: '外部原文'}),
     event('sound', {detector: 'local-motion', score: 0.625})
   ]});
-  assert.match(b.html, /本地检测结果.*2 条/);
-  assert.match(b.html, /本地灰度帧差 · 检测得分 88%/);
-  assert.match(b.html, /本地音量检测 · 检测得分 91%/);
+  assert.match(b.html, /平台检测结果.*2 条/);
+  assert.match(b.html, /平台灰度帧差 · 检测得分 88%/);
+  assert.match(b.html, /平台音量检测 · 检测得分 91%/);
   assert.match(b.html, /外部哭声提醒/);
   assert.match(b.html, /已调度 3 个任务，含设备告警订阅/);
-  assert.match(b.html, /1 台设备.*1 项本地分析/);
+  assert.match(b.html, /1 台设备.*1 项平台分析/);
   assert.doesNotMatch(b.html, /XM 设备上报|外部原文|63%|baby-dnd|baby-cooldown/);
 });
 
@@ -263,7 +263,7 @@ test('算法保存只接受提醒动作，使用服务端返回值且不会重�
   assert.equal(b.el('algo-save').disabled, false);
 });
 
-test('算法配置可以同时保存多个本地检测模型', async () => {
+test('算法配置可以同时保存多个平台检测模型', async () => {
   const b = await browser('baby');
   b.el('algo-0-local-motion').checked = true;
   b.el('algo-0-local-sound').checked = true;
@@ -317,7 +317,7 @@ test('按设备选择补充能力，声明、上报和本地调度互相独立',
   settings.local_scheduled = {};
   await b.poll();
   assert.match(b.el('algo-report-1').innerHTML, /原生已收到.*声音/);
-  assert.match(b.el('algo-status').innerHTML, /0 项本地分析/);
+  assert.match(b.el('algo-status').innerHTML, /0 项平台分析/);
   await b.el('algo-save').fire('click');
   assert.deepEqual(JSON.parse(JSON.stringify(b.writes[0].targets)), {one:['local-motion'],two:['local-sound']});
   assert.equal(b.el('algo-0-local-sound').disabled, true);
@@ -335,6 +335,16 @@ test('首次开启时没有选择不能隐式启用全部设备，清空后可�
   assert.deepEqual(Object.keys(b.writes[0].targets), []);
 });
 
+test('视觉服务启动期间可选择内置人形，无需安装可选模型', async () => {
+  const b=await browser('baby',{api:{loadAlgorithms:async()=>({enabled:true,targets:{},vision_configured:true,vision_available:{}})}});
+  assert.equal(b.el('algo-0-local-human').disabled,false);
+  assert.equal(b.el('algo-0-local-face').disabled,true);
+  assert.match(b.html,/内置人形侦测可勾选/);
+  b.el('algo-0-local-human').checked=true;
+  await b.el('algo-save').fire('click');
+  assert.deepEqual([...b.writes[0].targets.one],['local-human']);
+});
+
 test('视觉服务按已加载模型开放选项并区分本地、人形和设备镜头遮挡', async () => {
   const b = await browser('baby', {
     api: {loadAlgorithms: async () => ({enabled:true, targets:{one:['local-human']},
@@ -346,9 +356,9 @@ test('视觉服务按已加载模型开放选项并区分本地、人形和设�
   assert.equal(b.el('algo-0-local-human').disabled, false);
   assert.equal(b.el('algo-0-local-face').disabled, true);
   assert.equal(b.el('algo-0-local-baby-cover').disabled, true);
-  assert.match(b.html, /本地检测结果.*3 条/);
+  assert.match(b.html, /平台检测结果.*3 条/);
   assert.match(b.html, /疑似婴儿面部遮挡/);
-  assert.doesNotMatch(b.html, /XM 设备上报|本地音量检测/);
+  assert.doesNotMatch(b.html, /XM 设备上报|平台音量检测/);
   await b.el('algo-save').fire('click');
   assert.deepEqual([...b.writes[0].targets.one], ['local-human']);
 });
@@ -584,7 +594,7 @@ test('通用 503 不显示首次创建账号向导或暴露错误详情', async 
   assert.doesNotMatch(b.notices.join(''), /raw error/);
 });
 
-test('事件中心组合筛选设备和来源，近期设备上报排除本地算法', async () => {
+test('事件中心组合筛选设备和来源，近期设备上报排除平台算法', async () => {
   const b = await browser('events', {events:[
     event('motion',{source:'onvif',channel:0}),
     event('sound',{detector:'local-sound',score:0.77}),
@@ -598,7 +608,7 @@ test('事件中心组合筛选设备和来源，近期设备上报排除本地�
   source.value='local'; source.fire('change');
   assert.match(feed.innerHTML,/77%/);
   assert.doesNotMatch(feed.innerHTML,/ONVIF/);
-  assert.match(b.el('events-observed').innerHTML,/本地分析 声音检测/);
+  assert.match(b.el('events-observed').innerHTML,/平台分析 声音检测/);
   assert.match(b.el('events-observed').innerHTML,/已收到/);
 });
 

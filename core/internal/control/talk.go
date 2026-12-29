@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -21,14 +22,17 @@ type TalkStatus struct {
 }
 
 type talkState struct {
-	writeMu    sync.Mutex
-	adapter    protocol.Adapter
-	pending    bool
-	cancel     context.CancelFunc
-	sessionID  string
-	expiresAt  time.Time
-	timer      *time.Timer
-	continuous bool
+	writeMu      sync.Mutex
+	adapter      protocol.Adapter
+	pending      bool
+	cancel       context.CancelFunc
+	sessionID    string
+	expiresAt    time.Time
+	timer        *time.Timer
+	continuous   bool
+	reconnecting context.CancelFunc
+	lastRecovery time.Time
+	recoveries   int
 }
 
 // TalkController 是对讲的唯一入口。对讲可由管理员人工实时发起，安全停用时阻断。
@@ -185,13 +189,60 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 	if !active {
 		return model.ErrDisabled
 	}
-	err = sink.WriteTalkAudio(ctx, alaw)
+	err = c.writeFrame(ctx, id, st, sink, alaw)
 	if err == nil && (st.continuous || c.config.TalkMaxDuration() == 0) {
 		c.mu.Lock()
 		if c.active[id] == st {
 			c.armIdleTimer(id, st)
 		}
 		c.mu.Unlock()
+	}
+	return err
+}
+
+// writeFrame runs under the session's write lock. A Xiaomi relay can stop
+// pulling while the authorized user or task is still sending. Only reconnect
+// that same session, never a replacement, and never replay an earlier clip.
+func (c *TalkController) writeFrame(ctx context.Context, id string, st *talkState, sink protocol.TalkAudioWriter, data []byte) error {
+	err := sink.WriteTalkAudio(ctx, data)
+	if err == nil || ctx.Err() != nil || st.adapter.Device().Protocol != model.ProtocolXiaomi ||
+		(!errors.Is(err, model.ErrDisabled) && !errors.Is(err, protocol.ErrRelayInterrupted)) {
+		return err
+	}
+	recoverer, ok := st.adapter.(interface{ ReconnectTalk(context.Context) error })
+	if !ok {
+		return err
+	}
+	c.mu.Lock()
+	valid := func() bool {
+		return c.active[id] == st && !st.pending && c.safety.TalkEnabled() &&
+			(st.expiresAt.IsZero() || time.Now().Before(st.expiresAt)) && c.lookup(id) == st.adapter
+	}
+	if !valid() || st.recoveries >= 2 || time.Since(st.lastRecovery) < 15*time.Second {
+		c.mu.Unlock()
+		return err
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	if !st.expiresAt.IsZero() && st.expiresAt.Before(deadline) {
+		deadline = st.expiresAt
+	}
+	open, cancel := context.WithDeadline(ctx, deadline)
+	st.reconnecting = cancel
+	st.recoveries++
+	st.lastRecovery = time.Now()
+	c.mu.Unlock()
+	defer cancel()
+	reopenErr := recoverer.ReconnectTalk(open)
+	c.mu.Lock()
+	st.reconnecting = nil
+	active := valid() && open.Err() == nil
+	c.mu.Unlock()
+	if reopenErr != nil || !active {
+		diagnostics.Record("xiaomi", "warn", "小米音频回传重连未完成")
+		return err
+	}
+	if err = sink.WriteTalkAudio(open, data); err == nil {
+		diagnostics.Record("xiaomi", "info", "小米音频回传已恢复")
 	}
 	return err
 }
@@ -249,6 +300,9 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 		return
 	}
 	delete(c.active, id)
+	if st.reconnecting != nil {
+		st.reconnecting()
+	}
 	if st.timer != nil {
 		st.timer.Stop()
 	}

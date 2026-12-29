@@ -4,6 +4,22 @@
 
 ## 恢复与分工
 
+### 2026-12-29 v1.7.41 集成
+
+基线 ebc3df1。上轮用量中断后重新分派，13:34–13:39 国标、媒体、录像 Agent 开发复测与主 Agent 接口及切换验证并行。国标将回邀与注册主体绑定，末帧通过 net.Pipe 验证阻塞、成功、失败与取消。媒体组用单个 H.265 槽位复现 UDP 失败后的回退冲突，未连接等待缩至 8 秒，HTTP 仅转码时最多等 3 秒。录像组补窗口末尾封口时首个告警及安全停测试。主 Agent 验证 HTTP 鉴权、收包、注销释放和自动回退。保留 Lucky 原配置。当前须分别核验现场 SIP 403、488、用户端出声与公网播放。
+
+前期并行改动沿用 gb28181-go、mediacommon、Pion、FFmpeg 和浏览器原生 MSE。国标订阅按 GB/T 28181—2022 A.2.4.6 及 WVP SIPCommander.alarmSubscribe（MIT）核对 Query 与 presence。白天旧版本短音测试和两次小米合成 OGG 任务已完成，不能推断新版本实机通过。内置浏览器检查了七种宽度的合成预览控件，加入连接选择后需继续核对窄屏。
+
+
+### 2026-12-29 换会话交接，优先读本节
+
+基线 main ebc3df1，已发布 1.7.40。当前大量修改和新增文件未提交、未发版，HAOS 副本未做本轮最终同步。保留整个工作树，先看 git status、diff 和新增文件。需求 U01–U18 严格本机校验通过。新增约束：只改 Camera Hub，保留 Lucky 配置。节省 Token，简短汇报。现场信息见本机 PROJECT_MEMORY。
+
+- 国标组做了 UDP/TCP、PCMA/PCMU、动态负载和拒绝原因。主 Agent 对照 WVP 的 alarmSubscribe 和 GB/T 28181—2022 A.2.4.6 修改 Query、presence 和 Interval，国标组补 Query 消息误分派回归。12-29 06:24 后复核发现回邀尚需绑定注册设备来源，广播入队还不能证明末帧发送完成。**两项未确认修复，须重派**。验证安全停、取消、错误上报、端口变化和实际 RTP。
+- 录像组修改 30 分钟长事件切片、持续优先、定时窗内优先及窗外事件。主 Agent 改联动常开，保留独立录像许可与安全停，平台分析更名、内置人形就绪检查、控件透明度、小米有限重连。早期 Go 全量竞态和 Node 回归通过，不能覆盖最后的 HTTP 预览改动。
+- 12-28 至 12-29 三组并行复核。媒体组开发 IPv6 被动 ICE、FFmpeg 分片 MP4，HA 组实现 MSE 并修复首帧和旧实例清理，9 项模拟通过。主 Agent 已接入 http_preview.go、api.js、preview.js 和新测试。**TestHTTPPreviewAuthAndRelease 尚未运行**。HEVC 一路额度下 12 秒回退可能撞上 WebRTC 25 秒未连接清理时间。媒体 Agent 用量受限退出，未确认修复。优先做会话释放和带额度的真实切换测试，防止重复转码。补浏览器自动、WebRTC、网页兼容三模式实测。Lucky TLS 另有证书问题，不绕过验证。
+- 最后重新检查全部差异、格式、依赖许可、自动化及敏感文件排除，重跑 Go vet、核心与嵌套模块竞态、Node、Python、卡片生成与一致性、HAOS --write 和 --check。确认版本、变更日志和 CI 再发版。不可将本机附件、日志、原话和测试数据提交。旧 Agent 的结果不能代替新一轮并行验证。
+
 ### 2026-12-27 v1.7.40 发布核验
 
 加载项、集成与 Linux 双架构产物已同步。发布提交 `ae9205f`，远端 main、带注释的标签及[正式版](https://github.com/bilibiligta/camera-hub/releases/tag/v1.7.40)已核实。Go vet、核心与国标嵌套模块全量竞态、282 项 Node 及 6 个 Python 脚本通过。[主分支 CI](https://github.com/bilibiligta/camera-hub/actions/runs/52103404669)、[主分支 HAOS](https://github.com/bilibiligta/camera-hub/actions/runs/52103404678)、[标签 CI](https://github.com/bilibiligta/camera-hub/actions/runs/52103653176)、[标签 HAOS](https://github.com/bilibiligta/camera-hub/actions/runs/52103653146)均成功。加载项已发布与用户主机已安装分别核对。下一步核查设备是否接受 SIP 告警订阅、事件实报与真实音频输出。

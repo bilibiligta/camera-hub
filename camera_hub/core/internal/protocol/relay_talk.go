@@ -41,6 +41,8 @@ type relaySession struct {
 	codec     string
 }
 
+var ErrRelayInterrupted = errors.New("本地对讲通道已断开")
+
 type relayFrame struct {
 	data    []byte
 	written chan error
@@ -263,7 +265,10 @@ func (t *RelayTalk) WriteTalkAudio(ctx context.Context, alaw []byte) error {
 	select {
 	case <-writeCtx.Done():
 		session.cancel()
-		return writeCtx.Err()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrRelayInterrupted
 	case <-session.ctx.Done():
 		return model.ErrDisabled
 	case session.frames <- frame:
@@ -271,12 +276,22 @@ func (t *RelayTalk) WriteTalkAudio(ctx context.Context, alaw []byte) error {
 	select {
 	case <-writeCtx.Done():
 		session.cancel()
-		return writeCtx.Err()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrRelayInterrupted
 	case <-session.ctx.Done():
-		return model.ErrDisabled
+		select {
+		case err := <-frame.written:
+			if err == nil {
+				return nil
+			}
+		default:
+		}
+		return ErrRelayInterrupted
 	case err := <-frame.written:
 		if err != nil {
-			return errors.New("本地对讲通道已断开")
+			return ErrRelayInterrupted
 		}
 		return nil
 	}

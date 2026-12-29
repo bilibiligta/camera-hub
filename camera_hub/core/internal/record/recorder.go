@@ -42,12 +42,13 @@ type RecordOptions struct {
 }
 
 type recording struct {
-	cancel   context.CancelFunc
-	done     chan struct{}
-	kind     string
-	prefix   string
-	ready    bool
-	deadline time.Time // 由 Recorder.mu 保护，首帧后才开始计时。
+	cancel    context.CancelFunc
+	done      chan struct{}
+	kind      string
+	prefix    string
+	ready     bool
+	takenOver bool      // 事件录像在定时窗口开始后继续写入，撤销原延录截止时间。
+	deadline  time.Time // 由 Recorder.mu 保护，首帧后才开始计时。
 }
 
 type Recorder struct {
@@ -151,7 +152,7 @@ func (r *Recorder) allowedLocked(id, kind string, now time.Time) bool {
 	if plan, ok := r.plans[id]; ok && !plan.Enabled {
 		return false
 	}
-	if kind == "motion" && r.plans[id].DisableEvents {
+	if kind == "motion" && (r.plans[id].DisableEvents || r.schedules[id].active(now)) {
 		return false
 	}
 	if kind == "manual" {
@@ -258,6 +259,9 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	if plan.SegmentMinutes > 0 {
 		segment = plan.SegmentMinutes * 60
 	}
+	if kind == "motion" && segment > int(maxEventClip/time.Second) {
+		segment = int(maxEventClip / time.Second)
+	}
 	args, err := recordArgs(source, item.prefix, segment, audio)
 	if err != nil {
 		return err
@@ -306,6 +310,9 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 		watchVideoProgress(progress, func() {
 			r.mu.Lock()
 			item.ready = true
+			if b := r.buffers[id]; item.kind == "schedule" && b != nil && !b.trigger.IsZero() {
+				b.handoff = time.Now()
+			}
 			r.mu.Unlock()
 			close(firstFrame)
 			if audio {
@@ -370,6 +377,10 @@ func (r *Recorder) extendMotion(id string, duration time.Duration) bool {
 
 func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
 	r.mu.Lock()
+	if item.takenOver {
+		r.mu.Unlock()
+		return
+	}
 	item.deadline = time.Now().Add(duration)
 	timer := time.NewTimer(duration)
 	r.mu.Unlock()
@@ -379,6 +390,10 @@ func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
 			select {
 			case <-timer.C:
 				r.mu.Lock()
+				if item.deadline.IsZero() {
+					r.mu.Unlock()
+					return
+				}
 				left := time.Until(item.deadline)
 				if left <= 0 {
 					item.deadline = time.Time{}
@@ -544,6 +559,12 @@ func (r *Recorder) finish(id string, item *recording, err error) {
 	r.mu.Lock()
 	if r.active[id] == item {
 		delete(r.active, id)
+		if item.kind == "schedule" && !r.schedules[id].active(time.Now()) {
+			select {
+			case r.planChanged <- struct{}{}:
+			default:
+			}
+		}
 		if err != nil && !errors.Is(err, model.ErrDisabled) {
 			r.failures[id] = err.Error()
 		}

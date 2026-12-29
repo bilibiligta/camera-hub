@@ -17,6 +17,9 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 		for {
 			m := cam.next()
 			if m.Method == "SUBSCRIBE" && strings.Contains(m.Body, "<CmdType>Alarm</CmdType>") {
+				if !strings.Contains(m.Body, "<Query>") || strings.Contains(m.Body, "<Interval>") || !strings.EqualFold(m.Headers["Event"], "presence") {
+					t.Fatal("invalid Alarm subscription request")
+				}
 				return m
 			}
 			if m.Method != "" {

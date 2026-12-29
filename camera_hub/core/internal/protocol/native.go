@@ -145,6 +145,15 @@ func (n *nativeMedia) MediaInput(ctx context.Context, profile string) (string, e
 	return st.LocalURL(), nil
 }
 
+// HTTPPreviewInput preserves the preview-only low profile without changing recordings.
+func (n *nativeMedia) HTTPPreviewInput(ctx context.Context, profile string) (string, error) {
+	st, err := n.open(ctx, profile, true)
+	if err != nil {
+		return "", err
+	}
+	return st.LocalURL(), nil
+}
+
 func (n *nativeMedia) AnswerPreview(ctx context.Context, profile string, offer []byte) ([]byte, error) {
 	st, err := n.open(ctx, profile, true)
 	if err != nil {

@@ -13,8 +13,8 @@ func TestColdStartSafetyState(t *testing.T) {
 	state := NewSafetyState()
 	snapshot := state.Snapshot()
 	if snapshot.PTZEnabled || !snapshot.TalkEnabled || snapshot.AudioEnabled ||
-		snapshot.RecordEnabled || snapshot.AutomationEnabled {
-		t.Fatalf("冷启动应仅允许手动对讲，实际: %+v", snapshot)
+		snapshot.RecordEnabled || !snapshot.AutomationEnabled {
+		t.Fatalf("冷启动应允许联动、手动对讲，保持录像关闭，实际: %+v", snapshot)
 	}
 	if state.PTZEnabled() || !state.TalkEnabled() || state.AudioEnabled() || state.RecordEnabled() {
 		t.Fatal("冷启动状态不正确")
@@ -32,6 +32,9 @@ func TestSafetyStopLatches(t *testing.T) {
 		t.Fatal("启用后云台应可用")
 	}
 	state.StopAll()
+	if state.AutomationEnabled() || state.Snapshot().AutomationEnabled {
+		t.Fatal("安全停期间仍允许事件联动")
+	}
 	if state.TalkEnabled() {
 		t.Fatal("安全停仍可对讲")
 	}
@@ -46,6 +49,9 @@ func TestSafetyStopLatches(t *testing.T) {
 	}
 	if !state.TalkEnabled() {
 		t.Fatal("未恢复人工对讲")
+	}
+	if !state.AutomationEnabled() || state.RecordEnabled() || !errors.Is(state.SetAutomation(ctx, false), model.ErrUnsupported) {
+		t.Fatal("恢复后联动应常开，录像仍受独立许可控制")
 	}
 	if state.PTZEnabled() {
 		t.Fatal("恢复后仍应保持云台关闭，需人工显式启用")

@@ -7,12 +7,14 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"camera-hub/internal/control"
 	"camera-hub/internal/diagnostics"
 	"camera-hub/internal/model"
 	"github.com/mickeyzzc/gb28181-go/platform"
+	gbsip "github.com/mickeyzzc/gb28181-go/platform/sip"
 )
 
 // PTZ 由 control.PTZController 调用。超时和紧急停机走无会话的 stop。
@@ -130,8 +132,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			return errors.New("设备级语音广播仅适用于单通道设备，请核对目录")
 		}
 		diagnostics.Record("gb28181", "info", "尝试 SIP 语音广播")
-		frames := make(chan []byte, 16)
-		h, err := s.server.StartBroadcast(deviceID, s.cfg.ServerID, frames)
+		h, err := s.server.StartBroadcast(deviceID, s.cfg.ServerID, nil)
 		if err != nil {
 			diagnostics.Record("gb28181", "error", "语音广播 MESSAGE 发送失败")
 			return errors.New("国标语音广播通知发送失败，请检查设备注册状态")
@@ -173,7 +174,7 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			}()
 		}
 		if ready && wait.Err() == nil && service.Err() == nil && s.snapshotRunning() {
-			b := &voiceBroadcast{frames: frames, done: h.Done()}
+			b := &voiceBroadcast{handle: h, done: h.Done()}
 			if b.ended() {
 				return model.ErrConflict
 			}
@@ -193,8 +194,8 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 			diagnostics.Record("gb28181", "error", reason)
 			return errors.New("国标" + reason)
 		}
-		if h.RejectedSDP() {
-			reason := "语音广播 INVITE 回邀不支持接收 UDP PCMA 8 kHz（平台返回 SIP 488）"
+		if detail := h.Failure(); detail != "" {
+			reason := "语音广播 INVITE 回邀：" + detail
 			diagnostics.Record("gb28181", "error", reason)
 			return errors.New("国标" + reason)
 		}
@@ -240,8 +241,9 @@ func (s *Service) Talk(ctx context.Context, id string, on bool) (err error) {
 }
 
 type voiceBroadcast struct {
-	frames chan []byte
-	done   <-chan struct{}
+	handle  *gbsip.BroadcastHandle
+	writeMu sync.Mutex
+	done    <-chan struct{}
 }
 
 func (b *voiceBroadcast) ended() bool {
@@ -284,22 +286,33 @@ func (s *Service) WriteTalkAudio(ctx context.Context, id string, alaw []byte) (e
 		return err
 	}
 	if b := s.broadcasts[id]; b != nil && s.talks[id] == deviceID {
-		frames := b.frames
-		if len(alaw)%160 != 0 || len(alaw)/160 > cap(frames) {
+		if len(alaw)%160 != 0 || len(alaw)/160 > 16 {
 			return model.ErrUnsupported
 		}
+		// Wait only on this channel. Stop and other devices must not queue
+		// behind a slow TCP write. The handle remains tied to this dialog.
+		s.talkMu.Unlock()
+		defer s.talkMu.Lock()
+		b.writeMu.Lock()
+		defer b.writeMu.Unlock()
+		wait, cancel := context.WithTimeout(ctx, time.Second+time.Duration(len(alaw)/160)*20*time.Millisecond)
+		defer cancel()
 		for len(alaw) > 0 {
 			if b.ended() {
 				return model.ErrConflict
 			}
-			select {
-			case frames <- append([]byte(nil), alaw[:160]...):
-			case <-b.done:
-				return model.ErrConflict
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-				return errors.New("国标广播音频发送超时")
+			if err := b.handle.WriteFrame(wait, alaw[:160]); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if wait.Err() != nil {
+					return errors.New("国标广播音频发送超时")
+				}
+				if b.handle.Failure() == "" {
+					return model.ErrConflict
+				}
+				diagnostics.Record("gb28181", "error", "国标广播 RTP 发送失败")
+				return errors.New("国标广播 RTP 发送失败")
 			}
 			alaw = alaw[160:]
 		}

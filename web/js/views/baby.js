@@ -1,4 +1,4 @@
-/* 本地分析。服务端返回的检测事件与外部哭声提醒分开展示。 */
+/* 平台分析。服务端返回的检测事件与外部哭声提醒分开展示。 */
 (function (global) {
   'use strict';
 
@@ -45,8 +45,8 @@
     if (Array.isArray(topics) && topics.length) parts.push('设备声明 ' + labels(topics));
     if (Array.isArray(actual) && actual.length) parts.push('原生已收到 ' + labels(actual));
     var active = MODELS.filter(function (m) { return s.localScheduled?.[id]?.includes?.(m.key); });
-    if ((s.algorithmPaused || '').split(',').includes(id)) parts.push('HA 已暂停本地分析');
-    else if (active.length) parts.push('本地已调度 ' + active.map(function (m) { return m.label; }).join('、'));
+    if ((s.algorithmPaused || '').split(',').includes(id)) parts.push('HA 已暂停平台分析');
+    else if (active.length) parts.push('平台已调度 ' + active.map(function (m) { return m.label; }).join('、'));
     if (!d.Capabilities?.Audio) parts.push('未启用音频');
     return u.esc(parts.join(' · '));
   }
@@ -55,10 +55,10 @@
     var events = CH.store.state.events;
     var local = events.filter(CH.localDetection);
     var cries = events.filter(function (e) { return e.Type === 'baby_cry' && !CH.localDetection(e); });
-    return '<section class="card"><div class="card-head"><h2>本地检测结果</h2><span class="sub">' +
+    return '<section class="card"><div class="card-head"><h2>平台检测结果</h2><span class="sub">' +
       local.length + ' 条</span></div><div class="event-feed">' +
       (local.length ? local.map(CH.eventItem).join('') :
-        u.emptyState('暂无本地检测结果', '检测达到阈值后，告警会在这里显示。', 'bell')) +
+        u.emptyState('暂无平台检测结果', '检测达到阈值后，告警会在这里显示。', 'bell')) +
       '</div></section>' +
       (cries.length ? '<section class="card mt-4"><div class="card-head"><h2>外部哭声提醒</h2></div>' +
         '<div class="event-feed">' + cries.map(CH.eventItem).join('') + '</div></section>' : '');
@@ -69,12 +69,17 @@
     var jobs = s.algorithmScheduled;
     var rows = Object.values(s.localScheduled || {}).filter(function (v) { return Array.isArray(v) && v.length; });
     var total = rows.reduce(function (n, v) { return n + v.length; }, 0);
-    var status = '本地分析已关闭';
+    var status = '平台分析已关闭';
     if (s.algorithmUnavailable) status = '未能读取算法配置，请重新加载页面';
     else if (CH.safety.stopped()) status = '平台已停用，检测暂停';
-    else if (s.algorithmEnabled) status = rows.length + ' 台设备 · 已调度 ' + total + ' 项本地分析';
+    else if (s.algorithmEnabled) status = rows.length + ' 台设备 · 已调度 ' + total + ' 项平台分析';
     return '<strong>' + status + '</strong>' +
       (Number.isInteger(jobs) && jobs >= 0 ? '<div class="field-hint">已调度 ' + jobs + ' 个任务，含设备告警订阅。调度数不代表成功解码数。</div>' : '');
+  }
+
+  function missingModel(s, m) {
+    if (m.key === 'local-human') return !s.visionConfigured && !s.visionAvailable?.[m.key];
+    return m.vision ? !s.visionAvailable?.[m.key] : m.key === 'local-cry' && !s.cryAvailable;
   }
 
   function cameraHTML(d, index, s, disabled) {
@@ -82,7 +87,7 @@
     var controls = MODELS.map(function (m) {
       var unavailable = m.audio && !d.Capabilities?.Audio;
       var checked = !unavailable && selected(s, d, m);
-      var missing = m.vision ? !s.visionAvailable?.[m.key] : m.key === 'local-cry' && !s.cryAvailable;
+      var missing = missingModel(s, m);
       return '<label class="analysis-choice"><input type="checkbox" id="algo-' + index + '-' + m.key +
         '" data-camera="' + u.esc(d.ID) + '" aria-label="' + name + ' ' + m.label + '"' +
         (checked ? ' checked' : '') + (disabled || unavailable || missing && !checked ? ' disabled' : '') + '> ' + m.label + '</label>';
@@ -98,11 +103,11 @@
     var pct = Math.max(1, Math.min(100, Math.round((Number(s.algorithmConfidence) || 0.7) * 100)));
     var cameras = devices().map(function (d, i) { return cameraHTML(d, i, s, disabled); }).join('');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
-    var config = '<section class="card"><div class="card-head"><h2>按设备补充检测</h2>' +
+    var config = '<section class="card"><div class="card-head"><h2>按设备选择平台检测</h2>' +
       (admin ? '<button type="button" id="model-manage" class="button button-sm">模型管理</button>' :
         '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad"><div class="analysis-status" id="algo-status" role="status">' + statusHTML() + '</div>' +
-      '<div class="setting-row" style="padding-left:0;padding-right:0"><div class="setting-text"><strong>启用本地分析</strong>' +
+      '<div class="setting-row" style="padding-left:0;padding-right:0"><div class="setting-text"><strong>启用平台分析</strong>' +
       '<p id="algo-priority">只勾选设备缺少的检测项。ONVIF、XM 订阅收到同类告警后暂停对应分析。</p></div>' +
       u.switchHTML('algo-enabled', '启用', s.algorithmEnabled, '', disabled) + '</div>' +
       '<p id="algo-service" class="field-hint mt-3">' + serviceStatus() + '</p>' +
@@ -117,7 +122,7 @@
       (admin ? '<button class="button button-primary" type="button" id="algo-save"' +
         (disabled ? ' disabled' : '') + '>' + CH.icon('check') + '保存算法配置</button>' : '') +
       '</div></div></section>';
-    return u.pageHead('本地分析', '优先接收设备告警，仅对所选项目使用本机算力。', head) +
+    return u.pageHead('平台分析', '优先接收设备告警，仅对所选项目使用本机算力。', head) +
       '<div class="analysis-layout">' + config + '<div><div id="algo-results">' + resultList() + '</div>' +
       '<section class="card card-pad mt-4"><strong>请人工查看确认</strong>' +
       '<p>声音强度不能识别哭声，模型也可能误报或漏报。提醒仅作辅助，非安全保证，不可无人值守依赖。</p>' +
@@ -126,9 +131,11 @@
 
   function serviceStatus() {
     var s = CH.store.state.settings;
-    var missing = MODELS.filter(function (m) { return m.vision && !s.visionAvailable?.[m.key]; }).map(function (m) { return m.label; });
-    return (missing.length ? '视觉服务或模型未就绪（' + missing.join('、') + '）。' : '本地视觉模型已就绪。') +
-      (s.cryAvailable ? '本地哭声服务已连接。' : '婴儿啼哭需要本地 camera-ai 服务，当前未连接。');
+    var human = s.visionAvailable?.['local-human'] ? '内置人形侦测已就绪。'
+      : s.visionConfigured ? '内置人形侦测可勾选，视觉服务暂未响应，就绪后自动运行。'
+      : '人形侦测无需下载模型。请开启加载项 local_ai 或运行 Docker 视觉服务。';
+    var missing = MODELS.filter(m => m.key !== 'local-human' && missingModel(s, m)).map(m => m.label);
+    return human + (missing.length ? '可选功能未就绪：' + missing.join('、') + '。' : '');
   }
 
   async function saveAlgo() {
@@ -150,8 +157,8 @@
       });
       if (names.length) targets[d.ID] = names;
     });
-    if (stale) { u.toast('设备列表已改变，请重新进入本地分析', 'warn'); return; }
-    if (enabled.checked && !selectedModels.size) { u.toast('请选择需要本地分析的设备和检测项', 'warn'); return; }
+    if (stale) { u.toast('设备列表已改变，请重新进入平台分析', 'warn'); return; }
+    if (enabled.checked && !selectedModels.size) { u.toast('请选择需要平台分析的设备和检测项', 'warn'); return; }
     var models = MODELS.map(function (m) { return m.key; }).filter(function (key) { return selectedModels.has(key); });
     var config = {enabled: enabled.checked, model: models.join(','), targets: targets, confidence: Number(slider.value) / 100, action: 'notify'};
     var token = CH.api.getToken();
@@ -161,7 +168,7 @@
       if (token !== CH.api.getToken()) return;
       if (!res.ok) { u.toast(res.error || '算法配置保存失败', 'error'); return; }
       CH.applyAlgorithm(Object.assign({}, config, res.data));
-      u.toast(config.enabled ? '算法配置已保存' : '本地分析已关闭', 'ok');
+      u.toast(config.enabled ? '算法配置已保存' : '平台分析已关闭', 'ok');
     } catch (_) {
       if (token === CH.api.getToken()) u.toast('算法配置保存失败，请检查连接和管理员权限', 'error');
     } finally {
@@ -241,7 +248,7 @@
         MODELS.forEach(function (m) {
           var field = document.getElementById('algo-' + i + '-' + m.key);
           if (!field) return;
-          var missing = m.vision ? !s.visionAvailable?.[m.key] : m.key === 'local-cry' && !s.cryAvailable;
+          var missing = missingModel(s, m);
           field.disabled = !!(m.audio && !d.Capabilities?.Audio || missing && !field.checked);
         });
       });
@@ -254,5 +261,5 @@
     subscriptions = [];
   }
 
-  CH.router.register('baby', { title: '本地分析', render: render, mount: mount, unmount: unmount });
+  CH.router.register('baby', { title: '平台分析', render: render, mount: mount, unmount: unmount });
 })(window);

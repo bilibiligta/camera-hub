@@ -103,10 +103,7 @@ func (p *RTPPacketizer) sendPlain(ps []byte, tsTicks int64) error {
 			}
 		} else {
 			// TCP media: RFC 4571 framing (2-byte length prefix).
-			framed := make([]byte, 2+len(pkt))
-			binary.BigEndian.PutUint16(framed, uint16(len(pkt)))
-			copy(framed[2:], pkt)
-			if _, err := p.conn.Write(framed); err != nil {
+			if err := WriteFramedRTP(p.conn, pkt); err != nil {
 				return fmt.Errorf("psmux: rtp send (tcp): %w", err)
 			}
 		}
@@ -165,10 +162,7 @@ func (p *RTPPacketizer) sendSecured(ps []byte, tsTicks int64) error {
 				return fmt.Errorf("psmux: rtp send: %w", err)
 			}
 		} else {
-			framed := make([]byte, 2+len(pkt))
-			binary.BigEndian.PutUint16(framed, uint16(len(pkt)))
-			copy(framed[2:], pkt)
-			if _, err := p.conn.Write(framed); err != nil {
+			if err := WriteFramedRTP(p.conn, pkt); err != nil {
 				return fmt.Errorf("psmux: rtp send (tcp): %w", err)
 			}
 		}
@@ -180,3 +174,15 @@ func (p *RTPPacketizer) sendSecured(ps []byte, tsTicks int64) error {
 
 // Sent returns the number of RTP packets transmitted (diagnostics).
 func (p *RTPPacketizer) Sent() uint64 { return p.sent }
+
+// WriteFramedRTP sends an existing RTP packet with RFC 4571 TCP framing.
+func WriteFramedRTP(conn net.Conn, pkt []byte) error {
+	if len(pkt) > 65535 {
+		return fmt.Errorf("RTP packet too large")
+	}
+	framed := make([]byte, 2+len(pkt))
+	binary.BigEndian.PutUint16(framed, uint16(len(pkt)))
+	copy(framed[2:], pkt)
+	_, err := conn.Write(framed)
+	return err
+}

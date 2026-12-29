@@ -151,6 +151,11 @@ function browser(opts = {}) {
     isAudioEnabled(id) { return !!s.audio.get(id); },
     setAudioEnabled(id, enabled) { s.audio.set(id, enabled); }
   };
+  if (opts.http) {
+    window.MediaSource = class {};
+    window.RTCPeerConnection = class {};
+    CH.HTTPPreview = { attach(args) { return CH.WebRTCPlayer.attach({...args, http:true}); } };
+  }
   scripts[1].runInContext(ctx);
   CH.router.render();
   return s;
@@ -226,6 +231,25 @@ for (const windowOnly of [true,false]) {
     assert.equal(b.document.listeners.fullscreenchange.length,0);
   });
 }
+
+test('自动模式只在未收到首帧时切换一次，停播和登录失效不触发回退', () => {
+  for (const mode of ['timeout','stop','live','auth']) {
+    const b=browser({http:true});
+    const first=b.players[0];
+    if(mode==='stop')b.el('preview-toggle').fire('click');
+    if(mode==='live')b.live();
+    if(mode==='auth')first.onStatus('error','HTTP 401');
+    b.advance(26000);
+    assert.equal(b.players.length,mode==='timeout'?2:1);
+    if(mode==='timeout'){
+      assert.equal(first.closed,1);
+      assert.equal(b.players[1].http,true);
+      first.onStatus('live');
+      assert.equal(b.el('ptt-button').disabled,true);
+    }
+    b.leave();
+  }
+});
 
 test('手动停止后重新播放仍启用断流恢复，停止期间不重建连接', () => {
   const b = browser();

@@ -15,10 +15,9 @@ import (
 type SafetyState struct {
 	mu sync.RWMutex
 
-	ptzEnabled        bool
-	audioEnabled      bool
-	recordEnabled     bool
-	automationEnabled bool
+	ptzEnabled    bool
+	audioEnabled  bool
+	recordEnabled bool
 
 	// stopLatched 为一键安全停锁存位。置位后所有开关读取均返回关闭，
 	// 只能由管理员显式 ResetToDefaults 清除。
@@ -35,7 +34,7 @@ type SafetySnapshot struct {
 	SafetyStopped     bool `json:"safety_stopped"`
 }
 
-// NewSafetyState 返回冷启动默认安全态：云台停用、允许手动对讲、录像停用、自动化停用。
+// 冷启动启用事件规则。录像仍须单独授权，规则不允许驱动云台和对讲。
 func NewSafetyState() *SafetyState {
 	return &SafetyState{}
 }
@@ -86,7 +85,7 @@ func (s *SafetyState) RecordEnabled() bool {
 func (s *SafetyState) AutomationEnabled() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return !s.stopLatched && s.automationEnabled
+	return !s.stopLatched
 }
 
 // SetPTZ 由人工管理员会话显式启用/停用云台。
@@ -117,8 +116,7 @@ func (s *SafetyState) SetRecord(ctx context.Context, enabled bool) error {
 	return nil
 }
 
-// SetAutomation 由人工管理员会话显式启用/停用自动化联动。
-// 即使启用，自动化也仅能产生提醒，不能调用 PTZ/Talk（SEC-ACT-01）。
+// SetAutomation 兼容旧版的开启请求。常态下联动始终可用，只能通过安全停暂停全部。
 func (s *SafetyState) SetAutomation(ctx context.Context, enabled bool) error {
 	if _, err := RequireHumanSession(ctx); err != nil {
 		return err
@@ -128,7 +126,9 @@ func (s *SafetyState) SetAutomation(ctx context.Context, enabled bool) error {
 	if s.stopLatched {
 		return model.ErrDisabled
 	}
-	s.automationEnabled = enabled
+	if !enabled {
+		return model.ErrUnsupported
+	}
 	return nil
 }
 
@@ -142,7 +142,6 @@ func (s *SafetyState) StopAll() {
 	s.ptzEnabled = false
 	s.audioEnabled = false
 	s.recordEnabled = false
-	s.automationEnabled = false
 }
 
 // ResetToDefaults 由人工管理员会话清除安全停锁存，回到冷启动默认安全态。
@@ -156,7 +155,6 @@ func (s *SafetyState) ResetToDefaults(ctx context.Context) error {
 	s.ptzEnabled = false
 	s.audioEnabled = false
 	s.recordEnabled = false
-	s.automationEnabled = false
 	return nil
 }
 
@@ -169,7 +167,7 @@ func (s *SafetyState) Snapshot() SafetySnapshot {
 		TalkEnabled:       !s.stopLatched,
 		AudioEnabled:      !s.stopLatched && s.audioEnabled,
 		RecordEnabled:     !s.stopLatched && s.recordEnabled,
-		AutomationEnabled: !s.stopLatched && s.automationEnabled,
+		AutomationEnabled: !s.stopLatched,
 		SafetyStopped:     s.stopLatched,
 	}
 }

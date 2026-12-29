@@ -37,9 +37,11 @@ func TestScheduleHandoffPreservesPendingEvent(t *testing.T) {
 			t.Fatal("schedule discarded the pending event or failed to start")
 		}
 		r.triggerWindow(t.Context(), "test", now.Add(time.Second))
+		// 计划首帧之后的媒体只由定时录像负责。
+		b.handoff = now.Add(2 * time.Second)
 		var archived bool
 		_, err := r.advanceWindow(b, now.Add(-150*time.Second), 0, 300*time.Second, func(from, to time.Duration) error {
-			archived = from == 0 && to == 300*time.Second
+			archived = from == 0 && to == 152*time.Second
 			return nil
 		})
 		if err != nil || !archived || r.Status("test").EventPending {

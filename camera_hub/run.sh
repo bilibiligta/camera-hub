@@ -37,6 +37,9 @@ GB28181_STRICT_AUTH="$(read_option 'gb28181_strict_auth')"
 
 # ---------------- 导出给核心进程 ----------------
 export CAMERA_HUB_HTTP_ADDR=":${HTTP_PORT}"
+CAMERA_HUB_ICE_IPV6="$(read_option 'ice_ipv6' 'true')"
+CAMERA_HUB_ICE_UDP_RANGE="$(read_option 'ice_udp_range' '8556-8595')"
+export CAMERA_HUB_ICE_IPV6 CAMERA_HUB_ICE_UDP_RANGE
 export CAMERA_HUB_MQTT_ENABLED=false
 if [ -n "${MQTT_HOST}" ]; then export CAMERA_HUB_MQTT_ENABLED=true; fi
 export CAMERA_HUB_MQTT_HOST="${MQTT_HOST}"
