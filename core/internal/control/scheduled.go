@@ -202,9 +202,6 @@ func (c *TalkController) WriteScheduled(ctx context.Context, talk *ScheduledTalk
 		return model.ErrUnsupported
 	}
 	if st.adapter.Device().Protocol == model.ProtocolGB28181 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
 		ctx = context.WithValue(ctx, model.TalkModeKey{}, model.TalkBroadcast)
 		ctx = context.WithValue(ctx, scheduledBroadcastKey{}, talk)
 	}

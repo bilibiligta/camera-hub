@@ -25,12 +25,12 @@ type talkState struct {
 	writeMu      sync.Mutex
 	adapter      protocol.Adapter
 	pending      bool
-	cancel       context.CancelFunc
+	cancel       context.CancelFunc // protected by c.mu, cancels opening or the in-flight frame
 	sessionID    string
 	expiresAt    time.Time
 	timer        *time.Timer
 	continuous   bool
-	reconnecting context.CancelFunc
+	reconnecting bool
 	lastRecovery time.Time
 	recoveries   int
 }
@@ -204,6 +204,23 @@ func (c *TalkController) WriteAudio(ctx context.Context, id string, alaw []byte)
 // pulling while the authorized user or task is still sending. Only reconnect
 // that same session, never a replacement, and never replay an earlier clip.
 func (c *TalkController) writeFrame(ctx context.Context, id string, st *talkState, sink protocol.TalkAudioWriter, data []byte) error {
+	// Stop must be able to interrupt a blocked first write as well as a reconnect.
+	// Publish cancellation only while this session still owns the device.
+	c.mu.Lock()
+	if c.active[id] != st || !c.safety.TalkEnabled() {
+		c.mu.Unlock()
+		return model.ErrDisabled
+	}
+	ctx, stopWrite := context.WithCancel(ctx)
+	st.cancel = stopWrite
+	c.mu.Unlock()
+	defer func() {
+		stopWrite()
+		c.mu.Lock()
+		st.cancel = nil
+		st.reconnecting = false
+		c.mu.Unlock()
+	}()
 	err := sink.WriteTalkAudio(ctx, data)
 	if err == nil || ctx.Err() != nil || st.adapter.Device().Protocol != model.ProtocolXiaomi ||
 		(!errors.Is(err, model.ErrDisabled) && !errors.Is(err, protocol.ErrRelayInterrupted)) {
@@ -227,17 +244,11 @@ func (c *TalkController) writeFrame(ctx context.Context, id string, st *talkStat
 		deadline = st.expiresAt
 	}
 	open, cancel := context.WithDeadline(ctx, deadline)
-	st.reconnecting = cancel
+	st.reconnecting = true
 	st.recoveries++
 	st.lastRecovery = time.Now()
 	c.mu.Unlock()
-	// Keep stop able to interrupt the first write on the replacement relay.
-	defer func() {
-		cancel()
-		c.mu.Lock()
-		st.reconnecting = nil
-		c.mu.Unlock()
-	}()
+	defer cancel()
 	reopenErr := recoverer.ReconnectTalk(open)
 	c.mu.Lock()
 	active := valid() && open.Err() == nil
@@ -296,18 +307,17 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 		c.mu.Unlock()
 		return
 	}
+	// Normal release drains the final frame. Pending opens and recovery must
+	// stop immediately so they cannot re-establish a released channel.
+	if st.cancel != nil && (st.pending || st.reconnecting) {
+		st.cancel()
+		st.cancel = nil
+	}
 	if st.pending {
-		if st.cancel != nil {
-			st.cancel()
-			st.cancel = nil
-		}
 		c.mu.Unlock()
 		return
 	}
 	delete(c.active, id)
-	if st.reconnecting != nil {
-		st.reconnecting()
-	}
 	if st.timer != nil {
 		st.timer.Stop()
 	}
@@ -330,6 +340,11 @@ func (c *TalkController) ForceStopAll() {
 	states := make(map[string]*talkState, len(c.active))
 	for id, st := range c.active {
 		states[id] = st
+		// Interrupt all devices before waiting for any one adapter to close.
+		if st.cancel != nil {
+			st.cancel()
+			st.cancel = nil
+		}
 	}
 	c.mu.Unlock()
 	for id, st := range states {

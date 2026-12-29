@@ -26,6 +26,58 @@ func ageEventDir(t *testing.T, dir string) {
 	}
 }
 
+func TestAbandonedPostDirectories(t *testing.T) {
+	dir := t.TempDir()
+	for _, extra := range []string{"", "window.mp4", "part000000000.mp4", "notes"} {
+		tmp, err := os.MkdirTemp(dir, ".event-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{eventLockName, ".post", extra} {
+			if name != "" {
+				if err := os.WriteFile(filepath.Join(tmp, name), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		ageEventDir(t, tmp)
+		if err := maintainDirectory(dir, 0, 0, nil, func() bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(tmp); os.IsNotExist(err) != (extra == "") {
+			t.Fatalf("unexpected retention of post directory with %q: %v", extra, err)
+		}
+	}
+}
+
+func TestPostUsageSeparatesLiveAndAbandoned(t *testing.T) {
+	dir := t.TempDir()
+	p, err := newPostArchive(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"part000000000.mp4", "window.mp4", "unknown.mp4"} {
+		if err := os.WriteFile(filepath.Join(p.tmp, name), []byte("raw"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageEventDir(t, p.tmp)
+	check := func(orphan int64) {
+		t.Helper()
+		InvalidateStorageUsage(dir)
+		info := StorageUsage(dir, 1)
+		if info.UsedBytes != 9 || info.FileCount != 3 || info.PostBytes != 3 || info.OrphanPostBytes != orphan {
+			t.Fatalf("incorrect protected usage: %+v", info)
+		}
+	}
+	check(0)
+	p.cleanup() // release the lease without publishing
+	if err := maintainDirectory(dir, 1, 1, nil, func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	check(3)
+}
+
 func TestEventLeaseRecovery(t *testing.T) {
 	r, _, _ := testRecorder(t)
 	dir, err := prepareDirectory(r.Config().Dir, "test")

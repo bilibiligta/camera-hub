@@ -46,7 +46,7 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 				return
 			}
 			if time.Now().After(until) {
-				t.Fatalf("expected %s, got %s", want, phase)
+				t.Fatalf("expected %s containing %q, got phase %s", want, match, phase)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -73,15 +73,27 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 	cam.registerWithOnlineCount(1)
 	resub := next()
 	check("connecting", "等待")
+	check("connecting", "上次被拒绝（SIP 403）")
 	cam.send(device.Build200OK(resub, "", ""))
 	check("subscribed", "200")
+	if _, detail := cam.svc.AlarmSubscription(testChannel); strings.Contains(detail, "403") {
+		t.Fatal("rejection outlived a successful resubscription")
+	}
 
 	// A device may report OFF and then OK without a new REGISTER.
+	cam.registerWithOnlineCount(1)
+	refused := device.Build200OK(next(), "", "")
+	refused.StatusCode = 403
+	cam.send(refused)
+	check("retrying", "403")
 	cam.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 5, DeviceID: testDevice, Status: "OFF"})
 	check("idle", "离线")
 	cam.message(manscdp.Keepalive{CmdType: manscdp.CmdKeepalive, SN: 6, DeviceID: testDevice, Status: "OK"})
 	resumed := next()
 	check("connecting", "等待")
+	if _, detail := cam.svc.AlarmSubscription(testChannel); strings.Contains(detail, "403") {
+		t.Fatal("rejection outlived the offline period")
+	}
 	cam.send(device.Build200OK(resumed, "", ""))
 	check("subscribed", "200")
 

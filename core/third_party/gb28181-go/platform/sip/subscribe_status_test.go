@@ -22,7 +22,7 @@ func TestAlarmSubscriptionGenerations(t *testing.T) {
 			t.Helper()
 			phase, detail := s.AlarmSubscription("local")
 			if phase != want || !strings.Contains(detail, match) || strings.Contains(detail, "private") {
-				t.Fatalf("expected %s, got %s", want, phase)
+				t.Fatalf("expected %s containing %q, got phase %s", want, match, phase)
 			}
 		}
 		resp := func(code sip.StatusCode) sip.Response {
@@ -53,6 +53,13 @@ func TestAlarmSubscriptionGenerations(t *testing.T) {
 		}
 		time.Sleep(10 * time.Second)
 		check("retrying", "到期")
+		// If a new transaction is still pending, expiry must remain visible
+		// without discarding the response that can restore the lease.
+		renew := arm()
+		renew.validUntil = replacement.validUntil
+		check("connecting", "到期")
+		s.finishSubscription(renew, accepted, "")
+		check("subscribed", "200")
 		s.unsubscribeDevice("local")
 		s.finishSubscription(replacement, resp(403), "")
 		check("idle", "")

@@ -42,6 +42,7 @@ type gbSubscription struct {
 	expires       time.Duration
 	refreshAt     time.Time
 	validUntil    time.Time
+	lastRejection sip.StatusCode
 	phase, detail string
 	retired       chan struct{}
 }
@@ -102,7 +103,13 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previou
 	}
 	if old != nil {
 		close(old.retired)
-		if old.phase == "subscribed" {
+		// Keep only the last final status, never the device reason phrase
+		// or a concatenation of previous retries. OFF starts a clean epoch.
+		sub.lastRejection = old.lastRejection
+		if old.phase == "subscribed" || old.phase == "connecting" {
+			sub.validUntil = old.validUntil
+		}
+		if !sub.validUntil.IsZero() {
 			sub.detail = "等待告警续订应答"
 		}
 	}
@@ -176,11 +183,13 @@ func (s *Server) finishSubscription(sub *gbSubscription, resp sip.Response, deta
 	}
 	now := time.Now()
 	sub.phase, sub.detail, sub.refreshAt = "retrying", detail, now.Add(subRetryDelay)
+	sub.lastRejection = 0
 	if resp == nil {
 		return
 	}
 	code := resp.StatusCode()
 	if !resp.IsSuccess() {
+		sub.lastRejection = code
 		sub.detail = fmt.Sprintf("设备拒绝告警订阅（SIP %d）", code)
 		return
 	}
@@ -206,6 +215,14 @@ func (s *Server) AlarmSubscription(deviceID string) (string, string) {
 	sub := s.subscriptions[deviceID+"|"+string(manscdp.CmdAlarm)]
 	if sub == nil {
 		return "idle", "尚未发起告警订阅"
+	}
+	if sub.phase == "connecting" {
+		if sub.lastRejection != 0 {
+			return sub.phase, fmt.Sprintf("%s，上次被拒绝（SIP %d）", sub.detail, sub.lastRejection)
+		}
+		if !sub.validUntil.IsZero() && !time.Now().Before(sub.validUntil) {
+			return sub.phase, "告警订阅已到期，等待告警续订应答"
+		}
 	}
 	if sub.phase == "subscribed" && !time.Now().Before(sub.validUntil) {
 		return "retrying", "告警订阅已到期"

@@ -191,6 +191,9 @@ type StorageInfo struct {
 	UsedBytes  int64 `json:"used_bytes"`
 	QuotaBytes int64 `json:"quota_bytes"`
 	FileCount  int   `json:"file_count"`
+	// 均为 used_bytes 的子集。后者仅含确认过期且已释放租约的仅事后原片。
+	PostBytes       int64 `json:"post_bytes,omitempty"`
+	OrphanPostBytes int64 `json:"orphan_post_bytes,omitempty"`
 }
 
 // storageUsageCache 缓存目录统计结果，避免页面每次加载都递归遍历录像目录。
@@ -209,21 +212,62 @@ type storageUsageEntry struct {
 
 const storageUsageTTL = 30 * time.Second
 
-func walkStorageUsage(dir string) (used int64, count int) {
-	if dir == "" {
-		return 0, 0
+func abandonedPostDir(dir string, cutoff time.Time) bool {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
 	}
+	defer root.Close()
+	info, err := root.Stat(".")
+	if err != nil || !info.ModTime().Before(cutoff) {
+		return false
+	}
+	guard, err := root.Lstat(eventLockName)
+	if err != nil {
+		return false
+	}
+	lease := staleLease(root, guard, cutoff)
+	if lease == nil {
+		return false
+	}
+	_ = lease.Close()
+	return true
+}
+
+func walkStorageUsage(dir string) (usage StorageInfo) {
+	if dir == "" {
+		return usage
+	}
+	cutoff := time.Now().Add(-orphanAge)
+	posts := make(map[string]bool)
 	_ = filepath.WalkDir(dir, func(path string, e os.DirEntry, err error) error {
-		if err != nil || e.IsDir() || !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".mp4") {
+		if err != nil || e.IsDir() || !e.Type().IsRegular() {
+			return nil
+		}
+		// WalkDir 按文件名排序，.post 先于 part*.mp4。复用本次遍历，不逐分片访问锁。
+		if e.Name() == postMarker {
+			parent := filepath.Dir(path)
+			if info, err := e.Info(); err == nil && info.Mode().IsRegular() && info.Size() == 0 && eventDirName(filepath.Base(parent)) {
+				posts[parent] = info.ModTime().Before(cutoff) && abandonedPostDir(parent, cutoff)
+			}
+			return nil
+		}
+		if !strings.HasSuffix(e.Name(), ".mp4") {
 			return nil
 		}
 		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
-			used += info.Size()
-			count++
+			usage.UsedBytes += info.Size()
+			usage.FileCount++
+			if stale, ok := posts[filepath.Dir(path)]; ok && partName.MatchString(e.Name()) {
+				usage.PostBytes += info.Size()
+				if stale && info.ModTime().Before(cutoff) {
+					usage.OrphanPostBytes += info.Size()
+				}
+			}
 		}
 		return nil
 	})
-	return used, count
+	return usage
 }
 
 // StorageUsage 只合并同一目录的并发查询。目录遍历期间不持锁，慢速 NAS 不会阻塞停录。
@@ -237,7 +281,7 @@ func StorageUsage(dir string, maxGB int) StorageInfo {
 		entry = &storageUsageEntry{ready: make(chan struct{})}
 		storageUsageCache.entries[dir] = entry
 		storageUsageCache.Unlock()
-		entry.info.UsedBytes, entry.info.FileCount = walkStorageUsage(dir)
+		entry.info = walkStorageUsage(dir)
 		storageUsageCache.Lock()
 		entry.expireAt = time.Now().Add(storageUsageTTL)
 		close(entry.ready)

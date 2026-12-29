@@ -100,8 +100,11 @@
   // 目录统计包含所有分片。quota_bytes 是默认策略额度，并非整个磁盘容量。
   function normalizeStorage(raw) {
     if (!raw || !Number.isFinite(raw.used_bytes) || raw.used_bytes < 0) return {available: false};
+    var post = Number.isFinite(raw.post_bytes) && raw.post_bytes <= raw.used_bytes ? Math.max(0, raw.post_bytes) : 0;
+    var orphan = Number.isFinite(raw.orphan_post_bytes) && raw.orphan_post_bytes <= post ? Math.max(0, raw.orphan_post_bytes) : 0;
     return {
       available: true, usedGB: raw.used_bytes / 1073741824,
+      postMB: post / 1048576, orphanPostMB: orphan / 1048576,
       quotaGB: Number(raw.quota_bytes || 0) / 1073741824, fileCount: Number(raw.file_count || 0),
       path: CH.store.state.settings.recordingPath
     };

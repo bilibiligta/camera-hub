@@ -209,8 +209,17 @@
     var hasAudio = s.recordPolicies.some(function (p) { return p.enabled && p.audio; });
     var audio = s.storage.loading || s.storage.policiesUnavailable ? '' :
       hasAudio ? '部分录像策略已允许录音。' : '当前设备策略默认只保存视频。';
+    var parts = '';
+    if (!s.storage.loading && s.storage.available && s.storage.postMB > 0) {
+      parts = '<div class="field-hint">总占用包含待归档原片 ' + fmtSize(s.storage.postMB) + '。';
+      if (s.storage.orphanPostMB > 0) {
+        parts += '其中遗留原片 ' + fmtSize(s.storage.orphanPostMB) + '，已超过 24 小时且未在写入。系统会保留这些文件。';
+      }
+      parts += '</div>';
+    }
     return '<h2 style="margin:0;font-size:15px">录像目录总占用</h2>' +
       '<div class="storage-value">' + used + '</div>' +
+      parts +
       '<div class="small mono" style="overflow-wrap:anywhere">' + u.esc(s.settings.recordingPath) + '</div>' +
       '<div class="field-hint">' + audio + '录像目录可在设置中修改。</div>';
   }

@@ -493,6 +493,7 @@ test('目录占用和单设备配额独立，初次加载保留不足 1 MB 的�
   assert.match(b.el('record-devices').innerHTML, /定时录像中/);
   assert.match(b.el('record-archive').innerHTML, /4 KB/);
   assert.match(b.el('record-storage').innerHTML, /录像目录总占用.*768 KB/);
+  assert.doesNotMatch(b.el('record-storage').innerHTML, /待归档原片/);
   assert.match(b.view('overview'), /录像目录占用.*768 KB/);
   assert.equal(b.CH.store.state.recordPolicies[0].usedMB, 0.25);
   assert.equal(b.CH.normalizeRecordPolicy({usedMB: 9.5}).usedMB, 9.5);
@@ -515,6 +516,17 @@ test('事件缓存单独显示秒数和不足提示，不被显示成手动录�
   assert.match(html, /上次预录不足/);
   assert.match(html, /事件前 150 秒.*事件后 150 秒/);
   assert.doesNotMatch(html, /手动录像中/);
+});
+
+test('录像目录区分待归档和遗留原片，容量只计一次', async () => {
+  const b = await browser('recording', {api: {loadStorage: async () => ({
+    used_bytes: 768 * 1024, post_bytes: 512 * 1024, orphan_post_bytes: 128 * 1024
+  })}});
+  assert.match(b.el('record-storage').innerHTML, /总占用.*768 KB.*待归档原片 512 KB.*遗留原片 128 KB/);
+  const active = await browser('recording', {api: {loadStorage: async () => ({
+    used_bytes: 768 * 1024, post_bytes: 512 * 1024
+  })}});
+  assert.doesNotMatch(active.el('record-storage').innerHTML, /遗留原片/);
 });
 
 test('统计接口失败不误报零用量', async () => {

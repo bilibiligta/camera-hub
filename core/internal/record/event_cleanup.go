@@ -10,6 +10,7 @@ import (
 
 const (
 	eventLockName = ".camera-hub.lock"
+	postMarker    = ".post"
 	orphanAge     = 24 * time.Hour
 )
 
@@ -83,17 +84,11 @@ func removeEventDir(parent *os.Root, name string, cutoff time.Time, owner os.Fil
 			return false
 		}
 	} else if guard != nil {
-		if !guard.Mode().IsRegular() || guard.Size() != 0 || !guard.ModTime().Before(cutoff) {
-			return false
-		}
-		lease, err := root.OpenFile(eventLockName, os.O_RDWR, 0)
-		if err != nil {
+		lease := staleLease(root, guard, cutoff)
+		if lease == nil {
 			return false
 		}
 		defer lease.Close()
-		if actual, err := lease.Stat(); err != nil || !os.SameFile(guard, actual) || !lockEventFile(lease) {
-			return false
-		}
 	}
 	files, ok := eventFiles(root, cutoff, guard != nil)
 	if !ok {
@@ -122,6 +117,21 @@ func removeEventDir(parent *os.Root, name string, cutoff time.Time, owner os.Fil
 	return removed
 }
 
+func staleLease(root *os.Root, guard os.FileInfo, cutoff time.Time) *os.File {
+	if guard == nil || !guard.Mode().IsRegular() || guard.Size() != 0 || !guard.ModTime().Before(cutoff) {
+		return nil
+	}
+	lease, err := root.OpenFile(eventLockName, os.O_RDWR, 0)
+	if err != nil {
+		return nil
+	}
+	if actual, err := lease.Stat(); err != nil || !os.SameFile(guard, actual) || !lockEventFile(lease) {
+		_ = lease.Close()
+		return nil
+	}
+	return lease
+}
+
 func eventFiles(root *os.Root, cutoff time.Time, marked bool) ([]os.FileInfo, bool) {
 	dir, err := root.Open(".")
 	if err != nil {
@@ -139,6 +149,8 @@ func eventFiles(root *os.Root, cutoff time.Time, marked bool) ([]os.FileInfo, bo
 		switch {
 		case file == eventLockName && marked:
 			continue
+		case file == postMarker && marked && !cutoff.IsZero() && len(entries) == 2:
+			// 仅回收异常退出留下的空目录。存在任何其他文件时保留整个会话。
 		case partName.MatchString(file):
 			hasPart = true
 		case file == "window.mp4", file == "window.ffconcat":
@@ -146,7 +158,7 @@ func eventFiles(root *os.Root, cutoff time.Time, marked bool) ([]os.FileInfo, bo
 			return nil, false
 		}
 		fi, err := root.Lstat(file)
-		if err != nil || !fi.Mode().IsRegular() || (!cutoff.IsZero() && !fi.ModTime().Before(cutoff)) {
+		if err != nil || !fi.Mode().IsRegular() || (file == postMarker && fi.Size() != 0) || (!cutoff.IsZero() && !fi.ModTime().Before(cutoff)) {
 			return nil, false
 		}
 		files = append(files, fi)

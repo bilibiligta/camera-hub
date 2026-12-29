@@ -30,7 +30,7 @@ func newPostArchive(dir string) (*postArchive, error) {
 		return nil, err
 	}
 	// 与可丢弃的预录缓存区别。异常退出时，清理器不得删除尚未发布的录像。
-	if err := os.WriteFile(filepath.Join(tmp, ".post"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, postMarker), nil, 0600); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (p *postArchive) close() error {
 			return errPostArchive
 		}
 	}
-	if os.Remove(filepath.Join(p.tmp, ".post")) != nil {
+	if os.Remove(filepath.Join(p.tmp, postMarker)) != nil {
 		return errPostArchive
 	}
 	return err

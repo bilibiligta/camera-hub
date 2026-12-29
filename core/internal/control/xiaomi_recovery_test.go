@@ -31,19 +31,36 @@ func (s *interruptedSpeaker) WriteTalkAudio(ctx context.Context, data []byte) er
 	return s.liveAdapter.WriteTalkAudio(ctx, data)
 }
 
-func TestXiaomiStopDuringRecoveredWrite(t *testing.T) {
+func TestXiaomiStopDuringWrite(t *testing.T) {
+	for _, name := range []string{"manual", "scheduled", "recovered"} {
+		t.Run(name, func(t *testing.T) { checkStopDuringWrite(t, name) })
+	}
+}
+
+func checkStopDuringWrite(t *testing.T, name string) {
 	ctx, s, c := interruptedTalk(t)
-	if err := c.Start(ctx, "test"); err != nil {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	write := func() error { return c.WriteAudio(ctx, "test", make([]byte, 160)) }
+	want := context.Canceled
+	if name == "scheduled" {
+		task, err := c.StartScheduled(ctx, "test", "scheduled-fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		write = func() error { return c.WriteScheduled(ctx, task, make([]byte, 160)) }
+		want = model.ErrDisabled
+	} else if err := c.Start(ctx, "test"); err != nil {
 		t.Fatal(err)
 	}
-	s.lost.Store(true)
+	s.lost.Store(name == "recovered")
 	s.replay = make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- c.WriteAudio(ctx, "test", make([]byte, 160)) }()
+	go func() { done <- write() }()
 	select {
 	case <-s.replay:
 	case <-time.After(2 * time.Second):
-		t.Fatal("recovered frame was not attempted")
+		t.Fatal("frame was not attempted")
 	}
 	c.safety.StopAll()
 	stopped := make(chan struct{})
@@ -53,11 +70,11 @@ func TestXiaomiStopDuringRecoveredWrite(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-		if err := <-done; !errors.Is(err, context.Canceled) || s.frames.Load() != 0 || s.ends.Load() != 1 {
-			t.Fatal("recovered frame was not canceled cleanly")
+		if err := <-done; !errors.Is(err, want) || s.frames.Load() != 0 || s.ends.Load() != 1 {
+			t.Fatal("frame was not canceled cleanly")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("stop did not cancel recovered write")
+		t.Fatal("stop did not cancel write")
 	}
 }
 
