@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -37,6 +38,11 @@ func newPostArchive(dir string) (*postArchive, error) {
 }
 
 func postArgs(args []string) []string {
+	// 仅事后长分片无需预览级延迟。音频包成批到达时，1.5 秒内强制
+	// 写出视频会让前一段的 AAC 跟进下一段。保留 FFmpeg 有界的 10 秒交织窗口。
+	if i := slices.Index(args, "-max_interleave_delta"); i >= 0 {
+		args[i+1] = "10000000"
+	}
 	// stdout 仍用于视频帧进度。stderr 只输出已封口清单，禁用诊断文本。
 	// B 帧的解码时间可能为负。不要让分片器把首段整体后移并虚增 CSV 时长。
 	return append(args[:len(args)-1], "-loglevel", "quiet", "-avoid_negative_ts", "disabled", "-segment_list", "pipe:2", "-segment_list_type", "csv", "part%09d.mp4")

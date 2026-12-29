@@ -24,9 +24,11 @@ func TestPostOnlyKeyframeMedia(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			audio := seconds == 1815
-			args := []string{"-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=1"}
+			args := []string{"-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=1:duration=" + strconv.Itoa(seconds)}
 			if audio {
-				args = append(args, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-c:a", "aac")
+				// Group AAC packets into delayed PES bursts. A short interleave
+				// queue incorrectly places part of the first clip's audio in the tail.
+				args = append(args, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d="+strconv.Itoa(seconds), "-c:a", "aac", "-muxdelay", "10")
 			}
 			args = append(args, "-t", strconv.Itoa(seconds), "-c:v", "libx264", "-preset", "ultrafast", "-g", "7")
 			if seconds == 1799 {
