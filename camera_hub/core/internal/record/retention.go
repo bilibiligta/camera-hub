@@ -380,17 +380,26 @@ func NewMotionRecordSupervisor(recorder *Recorder, safety *control.SafetyState, 
 	return &MotionRecordSupervisor{recorder, safety, duration}
 }
 
-// 时段外的首条事件可能赶在定时录像封口之前。只等本设备的旧任务，
+// 首条事件可能赶在定时录像或上次事件封口之前。只等本设备的旧任务，
 // 不阻塞其他设备，也不允许暂停中的定时或持续录像被事件重新拉起。
-func (r *Recorder) eventHandoff(id string) (<-chan struct{}, bool) {
+func (r *Recorder) eventHandoff(id string, duration time.Duration) (<-chan struct{}, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.allowedLocked(id, "motion", time.Now()) {
+	now := time.Now()
+	if !r.allowedLocked(id, "motion", now) {
 		return nil, false
 	}
-	if item := r.active[id]; item != nil && item.kind == "schedule" {
+	item := r.active[id]
+	if item != nil && (item.kind == "schedule" || (item.kind == "motion" && item.expired)) {
 		item.cancel()
 		return item.done, true
+	}
+	// 在同一把锁下判断封口与续期，避免计时器在两步之间取消任务。
+	if item != nil && item.kind == "motion" && duration > 0 && !item.deadline.IsZero() {
+		if until := now.Add(duration); until.After(item.deadline) {
+			item.deadline = until
+		}
+		return nil, false
 	}
 	return nil, true
 }
@@ -441,7 +450,15 @@ func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Ev
 			waiting[id] = event.Type
 			continue
 		}
-		if done, allowed := m.recorder.eventHandoff(id); !allowed {
+		duration := m.duration
+		if plan.EventWindowEnabled {
+			plan = plan.DefaultEventWindow()
+			duration = time.Duration(plan.EventPostSeconds) * time.Second
+			if plan.EventPreSeconds > 0 {
+				duration = 0
+			}
+		}
+		if done, allowed := m.recorder.eventHandoff(id, duration); !allowed {
 			continue
 		} else if done != nil {
 			waiting[id] = event.Type
@@ -458,17 +475,11 @@ func (m *MotionRecordSupervisor) Run(ctx context.Context, events <-chan model.Ev
 			}()
 			continue
 		}
-		duration := m.duration
-		if plan.EventWindowEnabled {
-			plan = plan.DefaultEventWindow()
-			now := time.Now()
-			if plan.EventPreSeconds > 0 {
-				m.recorder.triggerWindow(ctx, id, now)
-				continue
-			}
-			duration = time.Duration(plan.EventPostSeconds) * time.Second
+		if plan.EventWindowEnabled && plan.EventPreSeconds > 0 {
+			m.recorder.triggerWindow(ctx, id, time.Now())
+			continue
 		}
-		if m.recorder.extendMotion(id, duration) || pending[id] || time.Since(lastAt[id]) < duration {
+		if pending[id] || time.Since(lastAt[id]) < duration {
 			continue
 		}
 		// 每台设备至多有一个启动任务，离线设备等待首帧期间其他设备仍可响应。

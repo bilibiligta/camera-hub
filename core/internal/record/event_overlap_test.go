@@ -200,7 +200,7 @@ func TestPostOnlyTail(t *testing.T) {
 }
 
 func TestFirstEventAfterScheduleWaitsForSeal(t *testing.T) {
-	for _, mode := range []string{"pre", "post", "stopped"} {
+	for _, mode := range []string{"pre", "post", "stopped", "expiredMotion"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r, source, admin := testRecorder(t)
@@ -210,7 +210,7 @@ func TestFirstEventAfterScheduleWaitsForSeal(t *testing.T) {
 				}
 				plan, _ := r.Plan("test")
 				plan.EventWindowEnabled = true
-				if mode == "post" {
+				if mode == "post" || mode == "expiredMotion" {
 					plan.EventPostSeconds = 30
 				}
 				r.SetPlan(plan)
@@ -218,6 +218,12 @@ func TestFirstEventAfterScheduleWaitsForSeal(t *testing.T) {
 				done, stop := context.WithCancel(t.Context())
 				item := &recording{kind: "schedule", ready: true, done: make(chan struct{}), cancel: stop}
 				r.active["test"] = item
+				if mode == "expiredMotion" {
+					item.kind = "motion"
+					r.stopAfter(item, time.Second)
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
 				events := make(chan model.Event)
 				defer close(events)
 				go NewMotionRecordSupervisor(r, r.safety, r.config).Run(t.Context(), events)
@@ -234,7 +240,7 @@ func TestFirstEventAfterScheduleWaitsForSeal(t *testing.T) {
 				r.finish("test", item, nil)
 				synctest.Wait()
 				got := r.Status("test")
-				if got.EventPending != (mode == "pre") || got.Starting != (mode == "post") || got.Kind == "schedule" {
+				if got.EventPending != (mode == "pre") || got.Starting != (mode == "post" || mode == "expiredMotion") || got.Kind == "schedule" {
 					t.Fatalf("unexpected handoff after sealing: %+v", got)
 				}
 			})

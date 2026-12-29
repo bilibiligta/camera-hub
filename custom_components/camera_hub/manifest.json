@@ -8,7 +8,7 @@
   "iot_class": "local_polling",
   "requirements": [],
   "dependencies": ["http", "websocket_api"],
-  "version": "1.7.43",
+  "version": "1.7.44",
   "issue_tracker": "https://github.com/bilibiligta/camera-hub/issues"
 }
 

@@ -11,12 +11,18 @@ import (
 func TestAlarmSubscriptionLoopback(t *testing.T) {
 	cam := loopback(t, "tcp4")
 	cam.register()
+	tags := make(map[string]bool)
 	next := func() device.SipMessage {
 		t.Helper()
 		cam.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		for {
 			m := cam.next()
 			if m.Method == "SUBSCRIBE" && strings.Contains(m.Body, "<CmdType>Alarm</CmdType>") {
+				_, tag, ok := strings.Cut(m.From, ";tag=")
+				if !ok || tag == "" || tags[tag] {
+					t.Fatal("new Alarm subscription requires a distinct From tag")
+				}
+				tags[tag] = true
 				if !strings.Contains(m.Body, "<Query>") || strings.Contains(m.Body, "<Interval>") || !strings.EqualFold(m.Headers["Event"], "presence") {
 					t.Fatal("invalid Alarm subscription request")
 				}

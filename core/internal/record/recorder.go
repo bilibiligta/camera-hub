@@ -48,6 +48,7 @@ type recording struct {
 	prefix    string
 	ready     bool
 	takenOver bool      // 事件录像在定时窗口开始后继续写入，撤销原延录截止时间。
+	expired   bool      // 延录已到期，正在封口，不能续期或转为定时录像。
 	deadline  time.Time // 由 Recorder.mu 保护，首帧后才开始计时。
 }
 
@@ -360,21 +361,6 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 	}
 }
 
-// 只延长已有的限时事件录像。启动中收到的告警由首帧后的完整时长覆盖。
-func (r *Recorder) extendMotion(id string, duration time.Duration) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	item := r.active[id]
-	now := time.Now()
-	if item == nil || item.kind != "motion" || item.deadline.IsZero() || !r.allowedLocked(id, "motion", now) {
-		return false
-	}
-	if until := now.Add(duration); until.After(item.deadline) {
-		item.deadline = until
-	}
-	return true
-}
-
 func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
 	r.mu.Lock()
 	if item.takenOver {
@@ -397,6 +383,7 @@ func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
 				left := time.Until(item.deadline)
 				if left <= 0 {
 					item.deadline = time.Time{}
+					item.expired = true
 					r.mu.Unlock()
 					item.cancel()
 					return

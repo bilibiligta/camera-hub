@@ -16,13 +16,49 @@ type interruptedSpeaker struct {
 	lost    atomic.Bool
 	reopens atomic.Int32
 	block   chan struct{}
+	replay  chan struct{}
 }
 
 func (s *interruptedSpeaker) WriteTalkAudio(ctx context.Context, data []byte) error {
 	if s.lost.Load() {
 		return protocol.ErrRelayInterrupted
 	}
+	if s.replay != nil {
+		close(s.replay)
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	return s.liveAdapter.WriteTalkAudio(ctx, data)
+}
+
+func TestXiaomiStopDuringRecoveredWrite(t *testing.T) {
+	ctx, s, c := interruptedTalk(t)
+	if err := c.Start(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.lost.Store(true)
+	s.replay = make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- c.WriteAudio(ctx, "test", make([]byte, 160)) }()
+	select {
+	case <-s.replay:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovered frame was not attempted")
+	}
+	c.safety.StopAll()
+	stopped := make(chan struct{})
+	go func() {
+		c.ForceStopAll()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		if err := <-done; !errors.Is(err, context.Canceled) || s.frames.Load() != 0 || s.ends.Load() != 1 {
+			t.Fatal("recovered frame was not canceled cleanly")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stop did not cancel recovered write")
+	}
 }
 
 func (s *interruptedSpeaker) ReconnectTalk(ctx context.Context) error {
@@ -38,7 +74,7 @@ func (s *interruptedSpeaker) ReconnectTalk(ctx context.Context) error {
 
 func interruptedTalk(t *testing.T) (context.Context, *interruptedSpeaker, *TalkController) {
 	t.Helper()
-	ctx, a, c, _ := liveControls(t, 30)
+	ctx, a, c, _ := liveControls(t, 30_000)
 	a.device.Protocol = model.ProtocolXiaomi
 	s := &interruptedSpeaker{liveAdapter: a}
 	c.SetLookup(func(string) protocol.Adapter { return s })

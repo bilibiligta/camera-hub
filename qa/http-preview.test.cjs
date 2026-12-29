@@ -202,3 +202,24 @@ test('buffered bytes cannot hide frozen video and network EOF is terminal',async
   assert.equal(ended.states.at(-1)[0],'error');
   assert.ok(ended.source.released && ended.reader.unlocked);
 });
+
+test('audio clock alone cannot keep a frozen HTTP video alive after its first frame', async()=>{
+  const p=setup({frameCallback:true});
+  await p.open();
+  p.video.present();
+  const first=[...p.timers.keys()][0];
+  p.video.currentTime=1;
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.ok(p.timers.has(first));
+  p.video.present();
+  assert.ok(!p.timers.has(first));
+  const timeout=[...p.timers.keys()][0];
+  p.video.currentTime=2;
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.ok(p.timers.has(timeout));
+  timeout();
+  await flush();
+  assert.equal(p.video.cancelled,9);
+  assert.ok(p.reader.cancelled && p.reader.unlocked);
+  assert.equal(p.states.at(-1)[0],'error');
+});

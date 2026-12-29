@@ -353,7 +353,10 @@ func (c *testCamera) answerInvite(kind string, answerPort int) int {
 	reply := device.Build200OK(invite, "application/sdp", body)
 	reply.Contact = "<sip:" + testChannel + "@" + c.conn.LocalAddr().String() + ">"
 	c.send(reply)
-	c.wait("ACK", "")
+	ack := c.wait("ACK", "")
+	if kind == "audio" && (!strings.Contains(invite.From, ";tag=") || ack.From != invite.From) {
+		c.t.Fatal("talk ACK must preserve the INVITE From tag")
+	}
 	return port
 }
 
@@ -615,7 +618,7 @@ func (c *testCamera) broadcastMessage() device.SipMessage {
 		msg := c.next()
 		if msg.Method == "MESSAGE" && strings.Contains(msg.Body, "<CmdType>Broadcast</CmdType>") {
 			if !strings.EqualFold(msg.ContentType, "Application/MANSCDP+xml") || msg.ContentLength != len(msg.Body) ||
-				msg.CallID == "" || !strings.HasSuffix(msg.CSeq, " MESSAGE") {
+				msg.CallID == "" || !strings.Contains(msg.From, ";tag=") || !strings.HasSuffix(msg.CSeq, " MESSAGE") {
 				c.t.Fatal("invalid broadcast MESSAGE headers")
 			}
 			cmd, data, err := manscdp.Decode([]byte(msg.Body))

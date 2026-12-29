@@ -231,10 +231,15 @@ func (c *TalkController) writeFrame(ctx context.Context, id string, st *talkStat
 	st.recoveries++
 	st.lastRecovery = time.Now()
 	c.mu.Unlock()
-	defer cancel()
+	// Keep stop able to interrupt the first write on the replacement relay.
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		st.reconnecting = nil
+		c.mu.Unlock()
+	}()
 	reopenErr := recoverer.ReconnectTalk(open)
 	c.mu.Lock()
-	st.reconnecting = nil
 	active := valid() && open.Err() == nil
 	c.mu.Unlock()
 	if reopenErr != nil || !active {

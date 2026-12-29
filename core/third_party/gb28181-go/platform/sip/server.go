@@ -578,13 +578,7 @@ func (s *Server) sendMessage(deviceID string, body []byte) (sip.ClientTransactio
 
 	serverHost := s.localIPFor(netAddr)
 
-	from := &sip.Address{
-		DisplayName: sip.String{Str: s.cfg.ServerID},
-		Uri: &sip.SipUri{
-			FUser: sip.String{Str: s.cfg.ServerID},
-			FHost: serverHost,
-		},
-	}
+	from := s.newTaggedFrom(serverHost)
 	to := &sip.Address{
 		DisplayName: sip.String{Str: deviceID},
 		Uri: &sip.SipUri{
@@ -692,6 +686,16 @@ func (s *Server) buildRequest(method sip.RequestMethod, serverHost string, from,
 		rb.SetBody(body)
 	}
 	return rb.Build()
+}
+
+// gosip copies From verbatim. Generate the tag once per initial request
+// (RFC 3261 §8.1.1.3), so retransmissions and dialog messages keep it.
+func (s *Server) newTaggedFrom(host string) *sip.Address {
+	return &sip.Address{
+		DisplayName: sip.String{Str: s.cfg.ServerID},
+		Uri:         &sip.SipUri{FUser: sip.String{Str: s.cfg.ServerID}, FHost: host},
+		Params:      sip.NewParams().Add("tag", sip.String{Str: rand.Text()}),
+	}
 }
 
 // InviteChannel sends a SIP INVITE to channelID on deviceID, starting a live

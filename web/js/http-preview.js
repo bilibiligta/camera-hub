@@ -68,11 +68,20 @@
       deadline();
       status('live', '');
     }
+    function presented() {
+      frameRequest = null;
+      if (closed) return;
+      if (live) deadline();
+      else playing();
+    }
     function progressed() {
       // 代理仍在返回字节时，解码器也可能已经停住。只用播放进度续期。
       if (closed || video.paused || video.seeking || video.currentTime <= lastTime) return;
       lastTime = video.currentTime;
-      if (live) deadline();
+      // 只在播放进度变化时抽查下一帧，避免多路预览逐帧回调和音频单独续期。
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        if (frameRequest === null) frameRequest = video.requestVideoFrameCallback(presented);
+      } else if (live) deadline();
       else if (video.readyState >= 2) playing();
     }
 
@@ -181,10 +190,7 @@
       source.addEventListener('sourceclose', mediaError);
       // 支持帧回调时等待首帧呈现。仅收到音频或播放时钟前进都不足以证明出图。
       if (typeof video.requestVideoFrameCallback === 'function') {
-        frameRequest = video.requestVideoFrameCallback(function () {
-          frameRequest = null;
-          playing();
-        });
+        frameRequest = video.requestVideoFrameCallback(presented);
       }
       video.addEventListener('playing', playing);
       video.addEventListener('timeupdate', progressed);

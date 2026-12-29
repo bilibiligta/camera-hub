@@ -164,10 +164,7 @@ func (s *Server) StartTalkContext(ctx context.Context, cameraID, deviceID, chann
 	devPort, _ := strconv.Atoi(devPortStr)
 	portVal := sip.Port(devPort)
 
-	from := &sip.Address{
-		DisplayName: sip.String{Str: s.cfg.ServerID},
-		Uri:         &sip.SipUri{FUser: sip.String{Str: s.cfg.ServerID}, FHost: serverHost},
-	}
+	from := s.newTaggedFrom(serverHost)
 	to := &sip.Address{
 		DisplayName: sip.String{Str: channelID},
 		Uri:         &sip.SipUri{FUser: sip.String{Str: channelID}, FHost: devHost, FPort: &portVal},

@@ -366,7 +366,7 @@ func (r *Recorder) reconcile(ctx context.Context, now time.Time) {
 	defer r.mu.Unlock()
 	for id, item := range r.active {
 		// 仅事后录像已用同一设备策略写入，延续现有进程以避免时段开始时断流。
-		if item.kind == "motion" && r.allowedLocked(id, "schedule", now) {
+		if item.kind == "motion" && !item.expired && r.allowedLocked(id, "schedule", now) {
 			item.kind = "schedule"
 			item.takenOver = true
 			item.deadline = time.Time{}

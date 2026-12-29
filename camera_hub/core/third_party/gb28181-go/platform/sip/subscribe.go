@@ -421,10 +421,7 @@ func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serv
 	}
 	portVal := sip.Port(devPort)
 
-	from := &sip.Address{
-		DisplayName: sip.String{Str: s.cfg.ServerID},
-		Uri:         &sip.SipUri{FUser: sip.String{Str: s.cfg.ServerID}, FHost: serverHost},
-	}
+	from := s.newTaggedFrom(serverHost)
 	to := &sip.Address{
 		DisplayName: sip.String{Str: deviceID},
 		Uri:         &sip.SipUri{FUser: sip.String{Str: deviceID}, FHost: devHost, FPort: &portVal},
