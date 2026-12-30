@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"errors"
 	"log/slog"
 	"testing"
 	"testing/synctest"
@@ -13,6 +14,40 @@ type fastPeer struct {
 	in      chan sip.Message
 	sent    chan sip.Request
 	release chan struct{}
+}
+
+func TestEarlyResponseSendFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{cfg: Config{ServerID: "hub"}}
+		to := &sip.SipUri{FHost: "localhost", FUser: sip.String{Str: "device"}}
+		request := func() sip.Request {
+			req, err := s.buildRequest(sip.MESSAGE, "localhost", s.newTaggedFrom("localhost"), &sip.Address{Uri: to}, to, "", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return req
+		}
+		req, other := request(), request()
+		reply := sip.NewResponseFromRequest("", req, 400, "fixture", "")
+		unrelated := sip.NewResponseFromRequest("", other, 400, "fixture", "")
+		done := make(chan sip.Message, 1)
+		failed := errors.New("send failed")
+		_, err := s.trackedRequest(func(sip.Request) (sip.ClientTransaction, error) {
+			go func() { done <- s.afterRegistration(reply) }()
+			synctest.Wait()
+			if len(done) != 0 || s.afterRegistration(unrelated) != unrelated || s.afterRegistration(req) != req {
+				t.Fatal("response wait was not isolated by transaction")
+			}
+			return nil, failed
+		}, req)
+		if err != failed || <-done != reply {
+			t.Fatal("failed send left the response blocked")
+		}
+		s.starting.Range(func(_, _ any) bool {
+			t.Fatal("failed send left a transaction behind")
+			return false
+		})
+	})
 }
 
 func (p *fastPeer) Messages() <-chan sip.Message { return p.in }
