@@ -287,6 +287,7 @@ func (h *Hub) eventLoop(ctx context.Context) {
 				recent[k] = now
 			}
 			h.rememberEvent(event)
+			h.captureEventImage(ctx, event)
 			h.emit(event)
 			if h.safety.AutomationEnabled() && h.eventRuleEnabled(event) {
 				_ = h.publisher.Publish(TopicEvents+event.DeviceID, event)

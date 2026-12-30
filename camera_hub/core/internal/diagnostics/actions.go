@@ -20,9 +20,15 @@ const (
 	ActionLogLimit
 	ActionLogDownload
 	ActionLogDelete
+	ActionSpeakerVolume
+	ActionEnrollFace
+	ActionDeleteFace
 )
 
 var actions = [...]struct{ area, label string }{
+	ActionSpeakerVolume:     {"broadcast", "确认设备喇叭音量"},
+	ActionEnrollFace:        {"device", "录入人脸样本"},
+	ActionDeleteFace:        {"device", "删除人脸样本"},
 	ActionLogin:             {"session", "用户登录"},
 	ActionLogout:            {"session", "用户退出"},
 	ActionDeviceOnline:      {"device", "设备上线"},

@@ -113,10 +113,16 @@ func (c *TalkController) start(ctx context.Context, deviceID string, continuous 
 	}
 	c.active[deviceID] = state
 	c.mu.Unlock()
+	start := time.Now()
 	err = adapter.Talk(openCtx, true)
 	if err == nil {
 		err = openCtx.Err()
 	}
+	stage := diagnostics.TalkOpen
+	if continuous {
+		stage = diagnostics.BroadcastOpen
+	}
+	diagnostics.RecordStage(stage, start, err)
 	cancel()
 	c.mu.Lock()
 	state.pending = false
@@ -251,17 +257,20 @@ func (c *TalkController) writeFrame(ctx context.Context, id string, st *talkStat
 	st.lastRecovery = time.Now()
 	c.mu.Unlock()
 	defer cancel()
+	start := time.Now()
 	reopenErr := recoverer.ReconnectTalk(open)
 	c.mu.Lock()
 	active := valid() && open.Err() == nil
 	c.mu.Unlock()
 	if reopenErr != nil || !active {
-		diagnostics.Record("xiaomi", "warn", "小米音频回传重连未完成")
+		if reopenErr == nil {
+			reopenErr = context.Canceled
+		}
+		diagnostics.RecordStage(diagnostics.XiaomiReconnect, start, reopenErr)
 		return err
 	}
-	if err = sink.WriteTalkAudio(open, data); err == nil {
-		diagnostics.Record("xiaomi", "info", "小米音频回传已恢复")
-	}
+	err = sink.WriteTalkAudio(open, data)
+	diagnostics.RecordStage(diagnostics.XiaomiReconnect, start, err)
 	return err
 }
 

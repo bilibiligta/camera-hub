@@ -793,3 +793,62 @@ test('会话切换从外部关闭任务弹窗时释放录音，不保留未提�
   page.view.unmount();
   assert.doesNotMatch(page.el('segments').innerHTML,/录音-/);
 });
+
+test('喇叭音量仅在明确读取 ONVIF 范围后可写，回读失败不显示成功', async () => {
+  const devices = [{ID:'front', Name:'门口', Enabled:true, Protocol:'onvif'},
+    {ID:'gb', Enabled:true, Protocol:'gb28181', Capabilities:{Talk:true}}];
+  const calls = [];
+  const page = loadPage({devices,api:{async request(method,path,body) {
+    calls.push({method,path,body});
+    return {level:body?.level === -3 ? -3 : 0,min:-6,max:7};
+  }}});
+  const html = page.view.render();
+  assert.match(html,/broadcast-speaker-controls" hidden/);
+  assert.doesNotMatch(html,/<option value="gb"/);
+  page.view.mount();
+  const el = id => page.document.getElementById('broadcast-speaker' + id);
+  assert.equal(calls.length,0);
+  el('').value = 'front';
+  await el('-save').click();
+  assert.equal(calls.length,0);
+  await el('-read').click();
+  assert.equal(el('-level').min,'-6');
+  assert.equal(el('-level').max,'7');
+  assert.equal(el('-level').value,'0');
+  assert.equal(el('-save').disabled,true);
+  el('-level').value = '-3';
+  el('-level').input();
+  assert.equal(el('-save').disabled,false);
+  assert.equal(calls.length,1);
+  await el('-save').click();
+  assert.equal(calls[1].method,'PUT');
+  assert.equal(calls[1].path,'/api/v1/broadcast/speaker/front');
+  assert.deepEqual(plain(calls[1].body),{level:-3});
+  assert.match(el('-status').textContent,/已保存/);
+  el('-level').value = '4';
+  el('-level').input();
+  await el('-save').click();
+  assert.equal(el('-controls').hidden,true);
+  assert.match(el('-status').textContent,/重新读取/);
+  page.view.unmount();
+});
+
+test('切换设备时不展示旧喇叭回读，不支持的设备不提供调节', async () => {
+  let finish;
+  const page = loadPage({api:{request(method,path) {
+    if (path.endsWith('/first')) return new Promise(resolve => { finish = resolve; });
+    return Promise.reject({status:400});
+  }}});
+  page.view.mount();
+  const el = id => page.document.getElementById('broadcast-speaker' + id);
+  el('').value = 'first';
+  const old = el('-read').click();
+  el('').value = 'second';
+  el('').change();
+  await el('-read').click();
+  finish({level:1,min:0,max:10});
+  await old;
+  assert.equal(el('-controls').hidden,true);
+  assert.match(el('-status').textContent,/未提供/);
+  page.view.unmount();
+});

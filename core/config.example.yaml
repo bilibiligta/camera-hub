@@ -40,9 +40,9 @@ record:
   motion_record_seconds: 30
 
 transcode:
-  # 五种协议可选 H.264 + Opus 兼容预览，默认最多 1 路。满额时保留正在观看的流并回退原始编码。
+  # 默认不限路数。需要自行设置转码预算时可填写正整数。
   enabled: true
-  max_concurrent: 1
+  max_concurrent: 0
   target_codec: "H264"
 
 mqtt:

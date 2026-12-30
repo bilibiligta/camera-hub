@@ -1,13 +1,43 @@
 package diagnostics
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"camera-hub/internal/media"
 )
+
+func TestStageDetailsAreTypedAndSeparate(t *testing.T) {
+	Clear()
+	defer Clear()
+	before := Operations.Read(Filter{}).Through
+	start := time.Now().Add(-12 * time.Millisecond)
+	RecordStage(HTTPTranscode, start, fmt.Errorf("synthetic-marker %w", media.ErrBudget))
+	RecordStage(WebRTCNative, start, context.DeadlineExceeded)
+	RecordStage(TalkOpen, start, context.Canceled)
+	RecordStage(XiaomiReconnect, start, nil)
+	RecordStage(Stage(255), start, nil)
+	Record("gb28181", "error", "国标广播 RTP 发送失败 synthetic-marker")
+	rows := Recent()
+	if len(rows) != 5 || Operations.Read(Filter{}).Through != before {
+		t.Fatal("stage diagnostics leaked into actions or accepted unknown stage")
+	}
+	for i, result := range []string{"转码额度已满或未启用", "超时", "已取消", "成功"} {
+		if rows[i].Action != "" || rows[i].DurationMS == nil || *rows[i].DurationMS < 12 || rows[i].Result != result {
+			t.Fatal("missing stage outcome or elapsed time")
+		}
+	}
+	data, _ := json.Marshal(rows)
+	if strings.Contains(string(data), "synthetic-marker") || rows[4].Error != "国标广播 RTP 发送失败" {
+		t.Fatal("missing fixed RTP stage or raw data retained")
+	}
+}
 
 func TestDiagnosticsKeepOnlySafeFields(t *testing.T) {
 	Clear()

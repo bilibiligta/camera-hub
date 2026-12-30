@@ -1,5 +1,8 @@
-"""One local inference thread. No network client or image storage."""
+"""One local inference thread. The enrollment worker keeps feature vectors only."""
 from concurrent.futures import ThreadPoolExecutor
+import json
+import secrets
+import tempfile
 import math
 import os
 from pathlib import Path
@@ -63,8 +66,9 @@ class Faces:
         self.detector = cv2.FaceDetectorYN.create(detector, "", (640, 360), .85, .3, 100)
         self.recognizer = cv2.FaceRecognizerSF.create(local_file(recognizer, 64 << 20), "")
         folder = root / "faces"
+        self.base = []
         if folder.is_symlink() or not folder.is_dir():
-            raise ValueError("No local enrollment")
+            return
         gallery = []
         for path in sorted(folder.iterdir()):
             if len(gallery) >= 32:
@@ -84,9 +88,7 @@ class Faces:
                     gallery.append(self.feature(image, faces[0]))
             except MODEL_ERRORS:
                 continue
-        if not gallery:
-            raise ValueError("No valid single-face enrollment")
-        self.gallery = np.stack(gallery)
+        self.base = gallery
 
     def detect(self, image):
         h, w = image.shape[:2]
@@ -135,12 +137,95 @@ class BabyCover:
 class Vision:
     def __init__(self, root):
         self.detectors = {1: People()}
-        for flag, build in ((2, Faces), (4, BabyCover)):
+        self.root = root
+        self.file = Path(os.getenv("CAMERA_HUB_FACE_DB", str(root / ".face-gallery.json")))
+        self.faces = None
+        try:
+            self.faces = Faces(root)
+            self.update_faces(self.load_gallery())
+        except (KeyError, *MODEL_ERRORS):
+            pass
+        try:
+            self.detectors[4] = BabyCover(root)
+        except MODEL_ERRORS:
+            pass
+
+    def load_gallery(self):
+        if not self.file.exists():
+            return []
+        items = json.loads(Path(local_file(self.file, 1 << 20)).read_text(encoding="utf8"))
+        if not isinstance(items, list) or len(items) > 32:
+            raise ValueError("Invalid gallery")
+        for row in items:
+            vec = np.asarray(row["feature"], dtype=np.float32)
+            if vec.shape != (128,) or not np.isfinite(vec).all():
+                raise ValueError("Invalid feature")
+        return items
+
+    def update_faces(self, rows):
+        if self.faces is None:
+            return
+        vectors = self.faces.base + [np.asarray(r["feature"], np.float32) for r in rows]
+        active = self.detectors.copy()
+        if vectors:
+            self.faces.gallery = np.stack(vectors)
+            active[2] = self.faces
+        else:
+            self.faces.gallery = None
+            active.pop(2, None)
+        self.detectors = active
+
+    def gallery_request(self, method, value, data):
+        try:
+            rows = self.load_gallery()
+        except (KeyError, *MODEL_ERRORS):
+            return {"failure": "storage"}
+        if method == "POST":
+            if self.faces is None:
+                return {"failure": "model"}
+            if len(rows) + len(self.faces.base) >= 32:
+                return {"failure": "full"}
             try:
-                self.detectors[flag] = build(root)
+                image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                h, w = image.shape[:2]
+                if max(h, w) > 960:
+                    scale = 960 / max(h, w)
+                    image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                faces = self.faces.detect(image)
+                if len(faces) != 1:
+                    return {"failure": "photo"}
+                feature = self.faces.feature(image, faces[0])
             except MODEL_ERRORS:
-                # A missing or incompatible optional model must not disable other detectors.
-                pass
+                return {"failure": "photo"}
+            rows.append({"id": secrets.token_hex(16), "name": value, "feature": feature.tolist()})
+        elif method == "DELETE":
+            keep = [r for r in rows if r["id"] != value]
+            if len(keep) == len(rows):
+                return {"failure": "missing"}
+            rows = keep
+        if method in ("POST", "DELETE"):
+            try:
+                with tempfile.NamedTemporaryFile(dir=self.file.parent, delete=False) as tmp:
+                    try:
+                        tmp.write(json.dumps(rows, allow_nan=False).encode())
+                        tmp.flush()
+                        os.fsync(tmp.fileno())
+                        tmp.close()
+                        os.replace(tmp.name, self.file)
+                    finally:
+                        tmp.close()
+                        Path(tmp.name).unlink(missing_ok=True)
+            except MODEL_ERRORS:
+                return {"failure": "storage"}
+            self.update_faces(rows)
+        def installed(name):
+            path = self.root / name
+            return path.is_file() and not path.is_symlink()
+        return {"ready": self.faces is not None,
+                "models": {"yunet": installed("face_detection_yunet_2023mar.onnx"),
+                           "sface": installed("face_recognition_sface_2021dec_int8.onnx") or installed("face_recognition_sface_2021dec.onnx"),
+                           "cover": 4 in self.detectors, "cry": installed("baby_cry.onnx")},
+                "entries": [{"id": r["id"], "name": r["name"]} for r in rows]}
 
     def evaluate(self, mask, raw):
         scores = [-1.0] * 3
@@ -163,6 +248,20 @@ class Vision:
 
 def handle_request(engine, reader, writer):
     header = reader.read(5)
+    if header == b"CHG1!":
+        try:
+            size = int.from_bytes(reader.read(4), "big")
+            if not 0 < size <= 1024:
+                return
+            method, value, count = json.loads(reader.read(size))
+            if method not in ("GET", "POST", "DELETE") or not 0 <= count <= 8 << 20:
+                return
+            data = reader.read(count)
+            if len(data) == count:
+                writer.write(json.dumps(engine.gallery_request(method, value, data)).encode())
+        except (TypeError, ValueError, KeyError):
+            return
+        return
     if len(header) != 5 or header[:4] != b"CHV1" or header[4] > 7:
         return
     mask = header[4]

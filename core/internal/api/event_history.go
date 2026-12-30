@@ -22,16 +22,19 @@ import (
 )
 
 // bbolt transactions and ordered cursors keep the archive off the live polling path.
-// Only metadata needed by the event centre is persisted. No images, URLs, names or arbitrary messages.
+// Events contain metadata only. Local shots have their own bounded bucket and are never sent over SSE.
 const maxHistoryEvents = 100000
 
 var eventsBucket = []byte("events.v1")
 var errHistory = errors.New("事件历史暂时不可用，请检查本机存储")
 
 type eventHistory struct {
-	db    *bolt.DB
-	limit uint64
-	once  sync.Once
+	db       *bolt.DB
+	limit    uint64
+	once     sync.Once
+	shots    eventCaptures
+	stop     context.CancelFunc
+	lifetime context.Context
 }
 type historyQuery struct {
 	start, end     time.Time
@@ -65,14 +68,27 @@ func openEventHistory(settings string, limit uint64) (*eventHistory, error) {
 	if err != nil {
 		return nil, errHistory
 	}
-	if err := db.Update(func(tx *bolt.Tx) error { _, err := tx.CreateBucketIfNotExists(eventsBucket); return err }); err != nil {
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if _, err := tx.CreateBucketIfNotExists(eventsBucket); err != nil {
+			return err
+		}
+		b, err := tx.CreateBucketIfNotExists(eventImages)
+		if err != nil {
+			return err
+		}
+		return trimImages(b, time.Now())
+	}); err != nil {
 		db.Close()
 		return nil, errHistory
 	}
-	return &eventHistory{db: db, limit: limit}, nil
+	ctx, stop := context.WithCancel(context.Background())
+	h := &eventHistory{db: db, limit: limit, lifetime: ctx, stop: stop}
+	go h.expireImages()
+	return h, nil
 }
 func (h *eventHistory) close() {
 	h.once.Do(func() {
+		h.stop()
 		if h.db.Close() != nil {
 			recordDiagnostic("events", "error", "历史事件文件关闭失败")
 		}
@@ -149,6 +165,9 @@ func (h *eventHistory) append(event model.Event) error {
 		if id > h.limit {
 			c := b.Cursor()
 			if k, _ := c.First(); k != nil {
+				if err := dropImage(tx.Bucket(eventImages), k); err != nil {
+					return err
+				}
 				return c.Delete()
 			}
 		}

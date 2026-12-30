@@ -17,6 +17,8 @@ func TestActivityTracksOnlySuccessfulPreviewAndSession(t *testing.T) {
 		t.Fatal("setup")
 	}
 	diagnostics.Operations.Remove(diagnostics.Filter{})
+	diagnostics.Clear()
+	t.Cleanup(diagnostics.Clear)
 	t.Cleanup(func() { diagnostics.Operations.Remove(diagnostics.Filter{}) })
 	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": testPassword})
 	login := doRequest(t, s, "POST", "/api/v1/auth/session", "", string(loginBody))
@@ -39,9 +41,15 @@ func TestActivityTracksOnlySuccessfulPreviewAndSession(t *testing.T) {
 		t.Fatal("logout failed")
 	}
 	entries := diagnostics.Operations.Read(diagnostics.Filter{}).Entries
+	runtime := diagnostics.Recent()
+	if len(runtime) != 1 || runtime[0].Area != "webrtc" || runtime[0].DurationMS == nil ||
+		runtime[0].Result != "成功" || !strings.Contains(runtime[0].Error, "SDP") || runtime[0].Action != "" {
+		t.Fatal("preview must report one successful negotiation separately from the operation")
+	}
 	data, _ := json.Marshal(entries)
+	debug, _ := json.Marshal(runtime)
 	for _, secret := range []string{id, "admin", testPassword, reply.Token} {
-		if strings.Contains(string(data), secret) {
+		if strings.Contains(string(data), secret) || strings.Contains(string(debug), secret) {
 			t.Fatal("sensitive data in activity log")
 		}
 	}

@@ -280,6 +280,25 @@
     return request('GET', ENDPOINTS.authSession, undefined, {skipAuthChallenge:true});
   }
 
+  function eventMediaPath(e, kind) {
+    return PREFIX + '/event-media?kind=' + kind + '&device_id=' + encodeURIComponent(e.DeviceID) +
+      '&type=' + encodeURIComponent(e.Type) + '&at=' + encodeURIComponent(e.Timestamp);
+  }
+
+  async function eventImage(e, signal) {
+    var token = getToken();
+    if (!token) throw apiError('请先登录', 401);
+    var res = await fetch(apiURL(eventMediaPath(e, 'image')), {
+      headers: {Authorization: 'Bearer ' + token}, mode: 'same-origin', credentials: 'same-origin',
+      cache: 'no-store', redirect: 'error', signal: signal
+    });
+    if (res.status === 401 && token === getToken()) global.CH.auth.handleUnauthorized();
+    if (!res.ok || token !== getToken() || res.headers.get('Content-Type') !== 'image/jpeg') {
+      throw apiError('没有该时刻的截图', res.status);
+    }
+    return res.blob();
+  }
+
   async function mediaRequest(id, download, signal) {
     var token = getToken();
     if (!token) throw apiError('请先登录', 401);
@@ -350,6 +369,13 @@
     return uploadBinary(file, signal, PREFIX + '/local-models?role=' + role, true);
   }
 
+  function enrollFace(name, photo, signal) {
+    var form = new FormData();
+    form.append('name', name);
+    form.append('photo', photo, photo.type === 'image/png' ? 'photo.png' : 'photo.jpg');
+    return uploadBinary(form, signal, PREFIX + '/face-gallery', false);
+  }
+
   function uploadBinary(file, signal, endpoint, model) {
     var token = getToken();
     if (!token) return Promise.resolve({ ok: false, error: '请先登录', status: 401 });
@@ -358,8 +384,8 @@
       return Promise.resolve({ ok: false, error: err.message, status: 0 });
     }
     // FormData 是宿主全局（与 fetch/AbortController 同级），不挂在 window 上，不能写 global.FormData。
-    var form = model ? file : new FormData();
-    if (!model) form.append('file', file, (file && file.name) || 'audio');
+    var form = model || file instanceof FormData ? file : new FormData();
+    if (!model && form !== file) form.append('file', file, (file && file.name) || 'audio');
     var opts = {
       method: 'POST', body: form,
       headers: { Accept: 'application/json', Authorization: 'Bearer ' + token },
@@ -507,6 +533,8 @@
       loadDevices: function () { return read(ENDPOINTS.devices); },
       /* 事件历史快照：普通 JSON 接口，页面初始化用；/events 是 SSE 长连接，不可用于一次性加载 */
       loadEvents: function () { return read(ENDPOINTS.eventList); },
+      eventImage: eventImage,
+      eventRecording: function(e, signal) { return read(eventMediaPath(e, 'recording'), {signal:signal}); },
       loadEventHistory: function (filters) {
         var query = ['history=1'];
         ['device_id','type','source','start','end','before'].forEach(function (name) {
@@ -537,6 +565,7 @@
       loadAlgorithms: function () { return read(ENDPOINTS.algorithms); },
       loadLocalModels: function () { return read(PREFIX + '/local-models'); },
       importLocalModel: importLocalModel,
+      enrollFace: enrollFace,
       loadGbStatus: function () { return read(ENDPOINTS.gbStatus); },
       loadGbDevices: function () { return read(ENDPOINTS.gbDevices); },
       loadDiagnostics: function () { return read(ENDPOINTS.diagnostics); },

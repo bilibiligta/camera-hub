@@ -163,7 +163,7 @@ func TestTranscodePreviewConcurrentRefresh(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &Go2RTCClient{BaseURL: server.URL, HTTP: server.Client(), MemoryOnly: true}
-	l := NewTranscodeLimiter(0)
+	l := NewTranscodeLimiter(1)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := l.Preview(ctx, client, "cancelled"); !errors.Is(err, context.Canceled) || l.Used() != 0 {
@@ -259,5 +259,29 @@ func TestTranscodeVideoOnlyGo2RTCIntegration(t *testing.T) {
 	medias := strings.ToUpper(strings.Join(stream.Producers[0].Medias, " "))
 	if !strings.Contains(medias, "H264") || strings.Contains(medias, "AUDIO") {
 		t.Error("expected just a single H.264 video track")
+	}
+}
+
+func TestUnlimitedTranscodes(t *testing.T) {
+	for _, max := range []int{0, 20} {
+		l := NewTranscodeLimiter(max)
+		n := 20
+		if max == 0 {
+			n = 256
+		}
+		for range n {
+			if !l.TryAcquire() {
+				t.Fatal("unexpected limit")
+			}
+		}
+		if l.Used() != n || (max > 0 && l.TryAcquire()) {
+			t.Fatal("wrong active count")
+		}
+		for range n + 1 {
+			l.Release()
+		}
+		if l.Used() != 0 {
+			t.Fatal("leak")
+		}
 	}
 }

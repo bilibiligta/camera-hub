@@ -15,11 +15,13 @@ const (
 
 // Entry is populated only by Record and RecordAction. No free-form metadata.
 type Entry struct {
-	Time   string `json:"time"`
-	Area   string `json:"area"`
-	Level  string `json:"level"`
-	Error  string `json:"error,omitempty"`
-	Action string `json:"action,omitempty"`
+	Time       string `json:"time"`
+	Area       string `json:"area"`
+	Level      string `json:"level"`
+	Error      string `json:"error,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Result     string `json:"result,omitempty"`
+	DurationMS *int64 `json:"duration_ms,omitempty"`
 }
 
 type item struct {
@@ -75,7 +77,7 @@ func (l *Log) add(e Entry) {
 	defer l.mu.Unlock()
 	now := time.Now().UTC()
 	e.Time = now.Format(time.RFC3339)
-	data, _ := json.Marshal(e) // Entry consists only of strings.
+	data, _ := json.Marshal(e)
 	l.sequence = max(l.sequence+1, now.UnixNano())
 	l.items = append(l.items, item{e, now.Truncate(time.Second), l.sequence, len(data)})
 	l.used += len(data)

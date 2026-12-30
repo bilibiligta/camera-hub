@@ -209,7 +209,7 @@ if [ "$(read_option 'local_ai' 'false')" = true ]; then
         CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" python3 -B "$worker" cry &
     fi
     exec "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
-      CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker"
+      CAMERA_HUB_FACE_DB="$CONF_DIR/face-gallery.json" CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker"
   ) &
 fi
 

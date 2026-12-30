@@ -485,7 +485,8 @@
     return CH.api.mediaRequest(id, download, signal);
   }
 
-  function replay(id) {
+  CH.replayEvent = replay;
+  function replay(id, offset) {
     if (currentPlayback) currentPlayback.close();
     var dialog = document.createElement('dialog');
     dialog.className = 'card card-pad';
@@ -504,7 +505,7 @@
     var sound = dialog.querySelector('[data-sound]');
     function releaseFile() {
       controller.abort();
-      video.onplaying = video.onerror = null;
+      video.onplaying = video.onerror = video.onloadedmetadata = null;
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -574,10 +575,17 @@
       video.hidden = false;
       objectURL = URL.createObjectURL(blob);
       video.onerror = function () { text.textContent = '浏览器无法解码原文件，请选择兼容播放。'; };
+      if (Number.isFinite(offset) && offset >= 0) {
+        video.onloadedmetadata = function () {
+          video.currentTime = Math.max(0, Math.min(offset, video.duration - 0.1));
+          text.textContent = '已定位到告警时刻附近，点击播放。';
+        };
+      }
       video.src = objectURL;
     }).catch(function (err) {
       if (!controller.signal.aborted && err.name !== 'AbortError') text.textContent = err.message || '录像加载失败';
     });
+    return dialog;
   }
 
   async function saveClip(id, index, target, signal) {

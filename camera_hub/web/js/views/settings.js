@@ -90,7 +90,8 @@
     var diagnostics = isAdmin ?
       '<section class="card" id="diagnostics-card">' +
         '<div class="card-head"><h2>日志</h2><select id="diagnostics-category" aria-label="日志类别">' +
-          '<option value="runtime">运行日志</option><option value="operations">操作日志</option></select></div>' +
+          '<option value="runtime">开发者日志（运行日志）</option><option value="operations">操作日志</option></select></div>' +
+        '<p id="diagnostics-description" class="small muted" aria-live="polite"></p>' +
         '<div class="card-pad"><div class="row">' +
           '<label>从 <input id="diagnostics-start" type="datetime-local" step="1"></label>' +
           '<label>至 <input id="diagnostics-end" type="datetime-local" step="1"></label>' +
@@ -107,9 +108,19 @@
           '</details></div>' +
       '</section>' : '';
 
+    var gallery = isAdmin ? '<section id="face-gallery" class="card">' +
+      '<div class="card-head"><h2>人脸样本库</h2><button type="button" class="button" id="face-open">管理样本</button></div>' +
+      '<div class="card-pad"><p class="small muted">仅录入已获授权的单人正面照。平台仅保存名称和特征向量，不保留上传的原图。请妥善保管主机备份。</p>' +
+      '<div id="face-panel" hidden><p id="face-models"></p>' +
+      '<form id="face-form" autocomplete="off"><div class="field-inline">' +
+      '<label class="field">名称<input type="text" required id="face-name" placeholder="最多 32 字"></label>' +
+      '<label class="field">照片<input id="face-photo" type="file" required accept="image/jpeg,image/png,.jpg,.jpeg,.png"></label>' +
+      '</div><div class="row"><button type="submit" id="face-add" class="button button-primary" disabled>录入样本</button>' +
+      '<small class="muted">JPEG 或 PNG，每张不超过 8 MiB 和 838 万像素</small></div></form>' +
+      '<div class="mt-3" id="face-list"></div></div><p id="face-status" class="small muted" role="status"></p></div></section>' : '';
     return u.pageHead('设置', '管理执行器、录像存储位置与本机对讲限值。') +
       '<div class="stack" style="max-width:920px">' + safety + caps + (isAdmin ? '<section class="card"><div class="card-head"><h2>GB28181 服务器</h2><button class="button" id="gb-load">查看配置</button></div><div id="gb-panel"></div></section>' : '') + storage + limits + diagnostics + grants + auth +
-      (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad">' +
+      gallery + (isAdmin ? '<section class="card"><div class="card-head"><h2>配置备份</h2></div><div class="card-pad">' +
         '<p class="small muted">备份本机偏好、录像参数、设备预览与对讲选项、逐台检测项和阈值。设备按列表顺序编号，请另记对应关系，妥善保管含录像时段的文件。</p>' +
         '<p class="small muted">' + backupHelp + '</p>' +
         '<div class="row"><button class="button" type="button" id="config-export">导出配置</button>' +
@@ -251,7 +262,9 @@
     var endpoint = CH.api.ENDPOINTS.diagnostics + '?';
     var revision = 0, page = null;
 
-    function label() { return category.value === 'operations' ? '操作日志' : '运行日志'; }
+    function label() { return category.value === 'operations' ? '操作日志' : '开发者日志'; }
+    var areas = {session:'账号',device:'设备',preview:'预览',playback:'回放',talk:'对讲',broadcast:'广播',logs:'日志管理'};
+    var levels = {info:'信息',warn:'警告',error:'错误'};
     function query() {
       var params = new URLSearchParams({category: category.value});
       for (var input of [start, end]) {
@@ -291,12 +304,24 @@
         }
         var item = {time: row.time, area: row.area, level: row.level};
         if (data.category === 'operations') item.action = row.action;
-        else item.error = row.error;
+        else {
+          item.error = row.error;
+          if (row.duration_ms != null || row.result != null) {
+            if (!Number.isSafeInteger(row.duration_ms) || row.duration_ms < 0 || typeof row.result !== 'string') {
+              throw Error('诊断字段不兼容');
+            }
+            item.result = row.result;
+            item.duration_ms = row.duration_ms;
+          }
+        }
         return item;
       });
     }
     async function refresh() {
       if (!CH.auth.isAdmin()) return;
+      field('description').textContent = category.value === 'operations'
+        ? '查看登录、设备上下线、观看、对讲和广播等操作。发起观看不代表浏览器已出图。'
+        : '按模块和级别排查故障。预览与语音通道记录处理阶段、结果和耗时，不包含设备地址或原始报文。';
       var filter = query();
       if (!filter) { invalidate('请检查起止时间，结束时间不能早于开始时间。'); return; }
       invalidate('正在读取…');
@@ -308,8 +333,13 @@
         list.innerHTML = rows.reverse().map(function (row) {
           var tone = row.level === 'error' ? 'badge-danger' : row.level === 'warn' ? 'badge-warn' : 'badge-ok';
           var time = new Date(row.time).toLocaleString('zh-CN', {hour12: false});
-          return '<div class="diagnostic-row"><time>' + u.esc(time) + '</time><span class="badge ' + tone + '">' +
-            u.esc(row.area) + '</span><span>' + u.esc(row.action || row.error || '') + '</span></div>';
+          var prefix = '<div class="diagnostic-row"><time>' + u.esc(time) + '</time>';
+          if (data.category === 'operations') {
+            return prefix + '<span class="badge">' + u.esc(areas[row.area] || '操作') + '</span><span>' + u.esc(row.action) + '</span></div>';
+          }
+          var result = row.duration_ms == null ? '' : ' · ' + u.esc(row.result) + ' · ' + row.duration_ms + ' ms';
+          return prefix + '<span class="badge ' + tone + '">' + u.esc(levels[row.level] || '信息') +
+            '</span><span><code>' + u.esc(row.area) + '</code> · ' + u.esc(row.error) + result + '</span></div>';
         }).join('') || '<span class="muted">暂无符合条件的记录</span>';
         page = {filter: filter, through: data.through, count: rows.length, kib: data.limit_bytes / 1024};
         usage.textContent = '匹配 ' + rows.length + ' 条 · 本类 ' + data.total + ' / ' + data.max_entries + ' 条 · ' +
@@ -423,7 +453,130 @@
     });
   }
 
+  var closeGallery;
+  function mountGallery() {
+    function field(key) { return document.getElementById('face-' + key); }
+    var open = field('open');
+    if (!open || !CH.auth.isAdmin()) return;
+    var panel = field('panel'), list = field('list'), status = field('status');
+    var name = field('name'), photo = field('photo'), add = field('add');
+    var path = '/api/v1/face-gallery', token, pending, entries = [], ready = false, disposed = false;
+    function active() {
+      return !disposed && open.isConnected && CH.auth.isAdmin() && token && token === CH.api.getToken();
+    }
+    function lock(value) {
+      open.disabled = value;
+      name.disabled = photo.disabled = add.disabled = value || !ready || entries.length >= 32;
+      list.querySelectorAll('button').forEach(function (button) { button.disabled = value; });
+    }
+    function clearInput() { name.value = ''; photo.value = ''; }
+    closeGallery = function () {
+      disposed = true;
+      if (pending) pending.abort();
+      entries = [];
+      clearInput();
+      list.replaceChildren();
+      panel.hidden = true;
+    };
+    function draw(data) {
+      if (!Array.isArray(data?.entries) || !data.models || data.entries.some(function (entry) {
+        return !entry || typeof entry.id !== 'string' || !entry.id || typeof entry.name !== 'string';
+      })) throw new Error();
+      entries = data.entries;
+      ready = data.ready === true;
+      var models = [['yunet','人脸检测'],['sface','人脸识别'],['cry','啼哭'],['cover','面部遮挡']];
+      field('models').textContent = models.map(function (item) {
+        return item[1] + (data.models[item[0]] === true ? '已安装' : '未安装');
+      }).join(' · ');
+      list.replaceChildren();
+      entries.forEach(function (entry, index) {
+        var row = document.createElement('div'), label = document.createElement('span'), remove = document.createElement('button');
+        row.className = 'setting-row';
+        label.textContent = (index + 1) + '. ' + entry.name;
+        remove.type = 'button';
+        remove.className = 'button button-sm';
+        remove.textContent = '删除';
+        remove.setAttribute('aria-label', '删除样本 ' + entry.name);
+        remove.onclick = function () {
+          if (!active() || pending || !entries.includes(entry)) return;
+          if (global.confirm('确定删除“' + entry.name + '”的这张样本？删除后无法恢复。')) return run('delete', entry.id);
+        };
+        row.append(label, remove);
+        list.append(row);
+      });
+      panel.hidden = false;
+      open.textContent = '刷新样本';
+    }
+    async function run(op, id) {
+      if (pending || !active()) return;
+      pending = new AbortController();
+      lock(true);
+      var changed = false;
+      status.textContent = op === 'read' ? '正在读取样本…' : op === 'add' ? '正在录入样本…' : '正在删除样本…';
+      try {
+        if (op === 'add') {
+          var result = await CH.api.enrollFace(name.value.trim(), photo.files[0], pending.signal);
+          if (!result?.ok) throw result;
+          changed = true;
+        } else if (op === 'delete') {
+          await CH.api.request('DELETE', path + '?id=' + encodeURIComponent(id), undefined, {signal:pending.signal});
+          changed = true;
+        }
+        if (!active()) return;
+        if (changed) clearInput();
+        var data = await CH.api.request('GET', path, undefined, {signal:pending.signal});
+        if (!active()) return;
+        draw(data);
+        status.textContent = (changed ? (op === 'add' ? '已录入。' : '已删除。') : '') +
+          '已录入 ' + entries.length + ' / 32 张。' +
+          (!ready ? '请先在「平台分析」的「模型管理」中检查 YuNet 和 SFace 模型。' :
+            entries.length >= 32 ? '已达上限，请先删除不需要的样本。' : '');
+      } catch (err) {
+        if (!active()) return;
+        if (changed || op === 'read') {
+          ready = false;
+          entries = [];
+          list.replaceChildren();
+          panel.hidden = true;
+        }
+        var known = ['已达到 32 张登记上限','请上传恰好有一张清晰正脸的照片','请先安装 YuNet 和 SFace 模型',
+          '登记项不存在','人脸库无法安全读写，请检查存储权限'];
+        var reason = err?.error || err?.detail?.error;
+        status.textContent = changed ? '操作已完成，但列表刷新失败，请重新读取。' :
+          err?.status === 503 ? '本地分析服务未就绪，请启用本地 AI。若仍在运行旧版服务，请升级并重启。' :
+          err?.status === 422 && known.includes(reason) ? reason :
+          err?.status === 413 ? '照片超过 8 MiB。' :
+          err?.status === 409 ? '样本库正在更新，请稍后重试。' :
+          op === 'add' && err?.status === 400 ? '录入失败，请检查名称和照片，确保照片中只有一张清晰的人脸。' :
+          '无法确认样本状态，请刷新后重试。';
+      } finally {
+        pending = null;
+        if (active()) lock(false);
+      }
+    }
+    open.onclick = function () {
+      if (pending || disposed || !CH.auth.requireAdmin('管理人脸样本')) return;
+      token = CH.api.getToken();
+      return run('read');
+    };
+    field('form').onsubmit = function (event) {
+      event.preventDefault();
+      if (!active() || pending || !ready || entries.length >= 32) return;
+      var file = photo.files[0];
+      if (!/^[\p{Script=Han}A-Za-z0-9 _-]{1,32}$/u.test(name.value.trim())) {
+        status.textContent = '名称限 1–32 字，可用中英文、数字、空格、下划线或连字符。';
+        return;
+      }
+      if (!file || !['image/jpeg','image/png'].includes(file.type) || !file.size || file.size > 8 * 1024 * 1024) {
+        status.textContent = '请选择不超过 8 MiB 的 JPEG 或 PNG 照片。';
+        return;
+      }
+      return run('add');
+    };
+  }
+
   function mount() {
+    mountGallery();
     document.getElementById('change-password')?.addEventListener('click', changePassword);
     var issue = document.getElementById('ha-issue');
     if (issue && CH.auth.isAdmin()) {
@@ -943,5 +1096,8 @@
     };
   }
 
-  CH.router.register('settings', { title: '设置', render: render, mount: mount });
+  CH.router.register('settings', { title: '设置', render: render, mount: mount, unmount: function () {
+    if (closeGallery) closeGallery();
+    closeGallery = null;
+  } });
 })(window);

@@ -33,6 +33,7 @@ type ONVIFAdapter struct {
 	serviceMu sync.Mutex
 	services  *onvifServices
 	profileMu sync.Mutex
+	speakerMu sync.Mutex
 	profile   string
 	selection onvifSelection
 }

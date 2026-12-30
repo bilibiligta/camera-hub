@@ -24,6 +24,8 @@ type previewWriter struct {
 	check   func() bool
 	init    []byte
 	started bool
+	begin   time.Time
+	stage   diagnostics.Stage
 }
 
 func previewCodecs(data []byte) (string, error) {
@@ -91,6 +93,7 @@ func (p *previewWriter) Write(data []byte) (int, error) {
 		h.Set("Cache-Control", "private, no-store, no-transform")
 		data, p.init = p.init, nil
 		p.started = true
+		diagnostics.RecordStage(p.stage, p.begin, nil)
 		diagnostics.RecordAction(diagnostics.ActionPreview)
 	}
 	controller := http.NewResponseController(p.w)
@@ -126,12 +129,8 @@ func (s *Server) handleHTTPPreview(w http.ResponseWriter, r *http.Request, id st
 		handleError(w, model.ErrDisabled)
 		return
 	}
-	count := s.httpViewers.Add(1)
+	s.httpViewers.Add(1)
 	defer s.httpViewers.Add(-1)
-	if count > 8 {
-		writeError(w, 503, errors.New("兼容预览连接已满"))
-		return
-	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	s.hub.detectorMu.Lock()
@@ -143,6 +142,7 @@ func (s *Server) handleHTTPPreview(w http.ResponseWriter, r *http.Request, id st
 	}
 	setup, end := context.WithTimeout(ctx, 18*time.Second)
 	defer end()
+	begin := time.Now()
 	var src string
 	var err error
 	switch source := a.(type) {
@@ -160,14 +160,22 @@ func (s *Server) handleHTTPPreview(w http.ResponseWriter, r *http.Request, id st
 		handleError(w, model.ErrUnsupported)
 		return
 	}
+	stage := diagnostics.HTTPInput
 	var encode bool
 	if err == nil {
+		stage = diagnostics.HTTPProbe
 		encode, err = media.HTTPPreviewNeedsTranscode(setup, src)
+	}
+	if err == nil {
+		stage = diagnostics.HTTPRemux
+		if encode {
+			stage = diagnostics.HTTPTranscode
+		}
 	}
 	end()
 	auth := r.Header.Get("Authorization")
 	var next time.Time
-	out := &previewWriter{w: w, check: func() bool {
+	out := &previewWriter{w: w, begin: begin, stage: stage, check: func() bool {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -186,10 +194,20 @@ func (s *Server) handleHTTPPreview(w http.ResponseWriter, r *http.Request, id st
 			err = media.WriteHTTPPreview(ctx, src, out, encode, s.hub.transcodeLimiter)
 		}
 	}
+	if !out.started {
+		failure := err
+		if failure == nil {
+			failure = media.ErrClosed
+		}
+		diagnostics.RecordStage(stage, begin, failure)
+	}
 	if !out.started && ctx.Err() == nil {
 		if errors.Is(err, model.ErrUnsupported) {
 			handleError(w, err)
 			return
+		}
+		if errors.Is(err, media.ErrBudget) {
+			w.Header().Set("X-Camera-Hub-Error", "transcode_busy")
 		}
 		writeMediaFailure(w, err, "HTTP 预览未收到可播放的音视频，请检查设备或切换码流")
 	}

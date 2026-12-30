@@ -13,54 +13,47 @@ import (
 	"time"
 )
 
-// TranscodeLimiter 限制同时启用的 H.265->H.264 转码路数。
-// J3455 硬转码能力约 1–2 路，额度用尽后新流回退为不转码（H.265 直出），
-// 避免 CPU 打满导致全部摄像头卡顿。
+// TranscodeLimiter 默认只统计活动转码，正数才限制并发。
 type TranscodeLimiter struct {
 	previewMu sync.Mutex
 	previews  map[string]time.Time
 	timers    map[string]*time.Timer
-	slots     chan struct{}
+	mu        sync.Mutex
+	max, used int
 }
 
-// NewTranscodeLimiter 构造转码额度管理器。max <= 0 时视为 1。
 func NewTranscodeLimiter(max int) *TranscodeLimiter {
-	if max <= 0 {
-		max = 1
-	}
-	return &TranscodeLimiter{slots: make(chan struct{}, max), previews: make(map[string]time.Time), timers: make(map[string]*time.Timer)}
+	return &TranscodeLimiter{max: max, previews: make(map[string]time.Time), timers: make(map[string]*time.Timer)}
 }
-
-// TryAcquire 尝试占用一个转码额度；额度用尽返回 false。
 func (l *TranscodeLimiter) TryAcquire() bool {
 	if l == nil {
 		return false
 	}
-	select {
-	case l.slots <- struct{}{}:
-		return true
-	default:
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.max > 0 && l.used >= l.max {
 		return false
 	}
+	l.used++
+	return true
 }
-
-// Release 归还一个转码额度。
 func (l *TranscodeLimiter) Release() {
 	if l == nil {
 		return
 	}
-	select {
-	case <-l.slots:
-	default:
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.used > 0 {
+		l.used--
 	}
 }
-
-// Used 返回已占用额度，供状态接口展示。
 func (l *TranscodeLimiter) Used() int {
 	if l == nil {
 		return 0
 	}
-	return len(l.slots)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.used
 }
 
 // Preview 只在有播放请求时申请转码额度。转码始终读取注册过的内部流名，

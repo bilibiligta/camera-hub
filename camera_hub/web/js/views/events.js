@@ -7,6 +7,8 @@
   var typeFilter = 'all', deviceFilter = '', sourceFilter = '';
   var unsubscribe, unsubscribeStatus;
   var historyRows = null, cursor = '', previous = [], requestId = 0;
+  var mediaRows = [], observer, mediaAbort, shown, replayRequest = 0;
+  var images = new Map();
 
   function localDetection(e) {
     var detector = e.Data && e.Data.detector;
@@ -47,16 +49,19 @@
     return parts.join(' · ');
   }
 
-  function eventItem(e) {
+  function eventItem(e, index, interactive) {
     var t = CH.store.eventType(e.Type) || {label: e.Type, icon: 'bell'};
     var device = CH.store.state.devices.find(function (d) { return d.ID === e.DeviceID; });
     var title = e.Type === 'baby_cry' ? '疑似哭声提醒' : e.Type === 'baby_face_covered' ? '疑似婴儿面部遮挡' : t.label;
-    return '<div class="event-item' + (t.level === 'alert' ? ' is-alert' : '') + '">' +
-      '<span class="event-icon">' + CH.icon(t.icon) + '</span>' +
+    var media = interactive === true && e.DeviceID && e.Timestamp && CH.auth.state.role !== 'event';
+    return '<div class="event-item' + (t.level === 'alert' ? ' is-alert' : '') + (media ? ' event-media" data-event-row="' + index : '') + '">' +
+      (media ? '<button class="event-shot" type="button" disabled title="暂无该时刻截图" aria-label="放大告警截图">' + CH.icon(t.icon) + '</button>' :
+        '<span class="event-icon">' + CH.icon(t.icon) + '</span>') +
       '<div class="event-main"><div class="event-title">' + u.esc(title) + ' · 请人工查看确认</div>' +
       '<div class="event-desc">' + u.esc(device ? device.Name : e.DeviceID || '未关联设备') + ' · ' +
       u.esc(describe(e, t)) + '</div></div>' +
-      '<time class="event-time">' + u.fmtDateTime(e.Timestamp) + '</time></div>';
+      '<time class="event-time">' + u.fmtDateTime(e.Timestamp) + '</time>' +
+      (media ? '<button type="button" class="event-replay" title="回放告警时段" aria-label="回放告警时段">' + CH.icon('play') + '</button>' : '') + '</div>';
   }
 
   CH.localDetection = localDetection;
@@ -123,7 +128,86 @@
   function feed() {
     var events = historyRows !== null ? historyRows : CH.store.state.events.filter(function (e) { return (typeFilter === 'all' || e.Type === typeFilter) &&
       (!deviceFilter || e.DeviceID === deviceFilter) && (!sourceFilter || origin(e) === sourceFilter); });
-    return events.length ? events.map(eventItem).join('') : u.emptyState('没有匹配的事件', historyRows === null ? '新事件会自动出现在这里' : '请调整时间或筛选条件', 'bell');
+    mediaRows = events;
+    return events.length ? events.map(function(e,i){ return eventItem(e,i,true); }).join('') : u.emptyState('没有匹配的事件', historyRows === null ? '新事件会自动出现在这里' : '请调整时间或筛选条件', 'bell');
+  }
+
+  function loadShot(row) {
+    var e = mediaRows[row.dataset.eventRow], token = CH.api.getToken();
+    if (!e || !mediaAbort || !token || !row.isConnected) return;
+    var signal = mediaAbort.signal, key = JSON.stringify([e.DeviceID, e.Type, e.Timestamp]);
+    var item = images.get(key);
+    if (!item) {
+      item = {};
+      images.set(key, item);
+      if (images.size > 48) {
+        var oldest = images.keys().next().value;
+        if (images.get(oldest).url) URL.revokeObjectURL(images.get(oldest).url);
+        images.delete(oldest);
+      }
+      item.ready = CH.api.eventImage(e, signal).then(function(blob) {
+        if (!signal.aborted && token === CH.api.getToken() && images.get(key) === item) item.url = URL.createObjectURL(blob);
+      }).catch(function(err) {
+        // The event can arrive over SSE before its frame has been committed.
+        if (err.status === 404 && Math.abs(Date.now() - Date.parse(e.Timestamp)) < 6000) {
+          setTimeout(function() {
+            if (signal.aborted || token !== CH.api.getToken() || images.get(key) !== item) return;
+            images.delete(key);
+            observeShots();
+          }, 2000);
+        }
+      });
+    }
+    item.ready.then(function() {
+      if (!item.url || !row.isConnected || signal.aborted || token !== CH.api.getToken()) return;
+      var button = row.querySelector('.event-shot');
+      var img = document.createElement('img');
+      img.src = item.url;
+      img.alt = '告警截图';
+      button.replaceChildren(img);
+      button.disabled = false;
+      button.title = '点击放大';
+    });
+  }
+
+  function observeShots() {
+    if (!mediaAbort) return;
+    if (observer) observer.disconnect();
+    var rows = document.querySelectorAll('#events-feed [data-event-row]');
+    rows.forEach(function(row,i) {
+      if (observer) observer.observe(row);
+      else if (i < 10) loadShot(row);
+    });
+  }
+
+  async function eventClick(ev) {
+    var row = ev.target.closest('[data-event-row]');
+    if (!row || !mediaAbort) return;
+    var e = mediaRows[row.dataset.eventRow], token = CH.api.getToken(), signal = mediaAbort.signal;
+    if (!e || !token) return;
+    var id = ++replayRequest;
+    if (ev.target.closest('.event-shot')) {
+      var image = row.querySelector('img');
+      if (!image) return;
+      var dialog = document.createElement('dialog');
+      dialog.className = 'card card-pad event-zoom';
+      dialog.innerHTML = '<div class="row-between"><strong>告警截图</strong><button class="button" type="button">关闭</button></div>';
+      dialog.querySelector('strong').textContent += ' · ' + u.fmtDateTime(e.Timestamp);
+      dialog.appendChild(image.cloneNode());
+      dialog.querySelector('button').onclick = function() { dialog.close(); };
+      dialog.onclose = function() { dialog.remove(); };
+      document.body.appendChild(dialog);
+      dialog.showModal();
+      shown = dialog;
+      return;
+    }
+    var current = function(){return !signal.aborted && id === replayRequest && token === CH.api.getToken();};
+    try {
+      var match = await CH.api.eventRecording(e,signal);
+      if (current()) shown = CH.replayEvent(e.DeviceID + '/' + match.name, match.offset);
+    } catch (err) {
+      if (current()) u.toast(err.status === 404 ? '暂无该时段录像，可能仍在录制、未开启或已清理。' : '无法读取关联录像', 'warn');
+    }
   }
 
   function liveEvents(clearRange) {
@@ -178,7 +262,7 @@
 
   function refresh() {
     var el = document.getElementById('events-feed');
-    if (el) el.innerHTML = feed();
+    if (el) { el.innerHTML = feed(); observeShots(); }
     var reports = document.getElementById('events-observed');
     if (reports) reports.innerHTML = observed();
   }
@@ -218,6 +302,14 @@
   }
 
   function mount() {
+    if (CH.auth.state.role !== 'event' && CH.api.eventImage) {
+      mediaAbort = new AbortController();
+      if (global.IntersectionObserver) observer = new global.IntersectionObserver(function(entries) {
+        entries.forEach(function(entry) { if (entry.isIntersecting) loadShot(entry.target); });
+      });
+      document.getElementById('events-feed').addEventListener('click', eventClick);
+      observeShots();
+    }
     unsubscribe = CH.store.subscribe('events', refresh);
     unsubscribeStatus = CH.store.subscribe('settings', refresh);
     var deviceSelect = document.getElementById('events-device');
@@ -275,6 +367,13 @@
   }
 
   function unmount() {
+    if (mediaAbort) mediaAbort.abort();
+    if (observer) observer.disconnect();
+    if (shown && shown.open) shown.close();
+    images.forEach(function(item){ if (item.url) URL.revokeObjectURL(item.url); });
+    images.clear();
+    mediaRows = [];
+    mediaAbort = observer = shown = null;
     requestId++;
     historyRows = null; cursor = ''; previous = [];
     if (unsubscribe) unsubscribe();

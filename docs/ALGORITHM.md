@@ -52,6 +52,12 @@
 | `baby_cry.onnx` | HAOS 可选，最大 128 MiB。PCM 除以 32768，输入 float32 `[1,15600]`。输出 `[1,2]` 依次是非啼哭、啼哭，取第二项 |
 | Docker `/model.tflite` | 构建时下载并校验 YAMNet。输入归一化波形 `[15600]`，输出 `[1,类别数]`，取标签 `Baby cry, infant cry` 对应的分数 |
 
+在「设置 → 人脸样本库」中，管理员可录入和删除本人获准处理的单人照片。上传时请使用可信的 HTTPS 连接。平台只在私有数据目录保存名称、随机编号和归一化特征，主机备份也可能包含这些敏感数据。删除后同步更新当前识别库。历史 faces 目录中的手工登记仍需从该目录维护，与界面登记共享 32 张上限。未登记时可安装模型和录入，识别保持关闭。
+
+### 离线导出啼哭模型
+
+在开发机安装 h5py、numpy 和 onnx，下载 [TensorFlow YAMNet 官方权重](https://storage.googleapis.com/audioset/yamnet.h5)，执行 `python deploy/export-yamnet.py yamnet.h5 baby_cry.onnx`。脚本核对固定 SHA-256 后，按 [TensorFlow Models YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) 的预处理、卷积参数和 AudioSet 第 20 类生成单窗口 OpenCV 图，主机无需安装 TensorFlow。按 Apache-2.0 保留来源、修改说明和许可。导入后重启，检查啼哭服务状态。该模型是通用环境声音分类器，不可作为婴儿安全监护手段。
+
 两个婴儿 ONNX 都须兼容 OpenCV DNN，输出为有限的 0–1 概率，合计与 1 的偏差不超过 0.001。**项目未随附这两个经过训练和验证的模型。** 测试计算图只验证接口和类别顺序。健康检查、能加载文件或连接套接字都无法证明现场准确率。缺失的类别不会用音量、移动或姿态代替。
 
 ## 模型管理

@@ -591,7 +591,21 @@
             clearTimeout(view.fallbackTimer);
             view.pendingFallback = null;
           }
-          if (state === 'error' && automatic) {
+          if (state === 'error' && /^兼容转码已满/.test(detail || '') && view.profile === 'main' && device().SubStreamURL) {
+            // Preserve the preferred main profile for future sessions. Only this view falls back.
+            function trySub() {
+              if (!current(view) || generation !== view.generation || view.userStopped || view.state !== 'error' ||
+                  !device().Enabled || !device().SubStreamURL || view.profile !== 'main') return;
+              if (document.hidden) { view.pendingFallback = trySub; return; }
+              view.profile = 'sub';
+              document.querySelectorAll('#stream-switch button').forEach(function (btn) {
+                btn.setAttribute('aria-pressed', String(btn.getAttribute('data-profile') === 'sub'));
+              });
+              CH.ui.toast('主码流转码已满，正在尝试子码流', 'warn');
+              connect(useHTTP);
+            }
+            view.fallbackTimer = setTimeout(trySub, 0);
+          } else if (state === 'error' && automatic) {
             if (!/认证失败|授权|没有权限|HTTP 40[13]|转码已满/.test(detail || '')) view.fallbackTimer = setTimeout(tryHTTP,0);
           }
           if (useHTTP && retry) {

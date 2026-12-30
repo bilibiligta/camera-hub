@@ -342,6 +342,26 @@ func checkNativeArchive(t *testing.T, kind model.Protocol) {
 			t.Fatalf("media stats disagree: %d/%d ready=%v", counts.Streams, counts.Readers, d.StreamReady)
 		}
 	}
+	// The event thumbnail borrows one reader on this same upstream. Verify
+	// it leaves without affecting the two detectors and the recording.
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		d, err := s.hub.Device("fixture0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(d)
+		var stats struct {
+			Readers int `json:"media_readers"`
+		}
+		if json.Unmarshal(raw, &stats) != nil || stats.Readers != 4 {
+			break
+		}
+		if upstreams() != 1 || hits.Load() != 0 || time.Now().After(deadline) {
+			t.Fatal("event capture leaked a reader or opened another upstream")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	checkCounts("fixture0", 1, 3, true)
 	checkCounts("fixture1", 0, 0, false)
 	if err := s.hub.Recorder().Stop(operator, "fixture0"); err != nil {

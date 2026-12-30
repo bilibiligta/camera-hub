@@ -288,7 +288,7 @@ test('后台待切换的兼容预览在恢复、停播、换设备、离开或�
     b.document.hidden = false;
     b.document.fire('visibilitychange');
     b.advance(1000);
-    assert.equal(b.players.length, ['change', 'sub'].includes(action) ? 2 : 1, action);
+    assert.equal(b.players.length, ['change', 'sub', '兼容转码已满'].includes(action) ? 2 : 1, action);
     assert.ok(!b.players.some(p => p.http), action);
     if (action === 'change') assert.equal(b.players[1].deviceId, 'two');
     b.leave();

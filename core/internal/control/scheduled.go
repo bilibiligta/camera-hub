@@ -135,12 +135,14 @@ func (c *TalkController) StartScheduled(ctx context.Context, deviceID, owner str
 		mode = model.TalkBroadcast
 		openCtx = context.WithValue(openCtx, scheduledBroadcastKey{}, talk)
 	}
+	start := time.Now()
 	err := adapter.Talk(context.WithValue(openCtx, model.TalkModeKey{}, mode), true)
 	conflict := errors.Is(err, model.ErrConflict)
 	c.mu.Lock()
 	if err == nil {
 		err = openCtx.Err()
 	}
+	diagnostics.RecordStage(diagnostics.ScheduledOpen, start, err)
 	cancel()
 	state.pending = false
 	switch {

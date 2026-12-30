@@ -130,27 +130,7 @@ func (s *Server) handleEmbedSnapshot(w http.ResponseWriter, r *http.Request, id 
 		if s.hub.lookup(id) != adapter {
 			return nil, errSnapshot
 		}
-		var src string
-		var err error
-		switch a := adapter.(type) {
-		case protocol.NativeProvider:
-			src, err = a.MediaInput(ctx, "main")
-			if err != nil {
-				return nil, errSnapshot
-			}
-			u, parseErr := url.Parse(src)
-			if parseErr != nil || !net.ParseIP(u.Hostname()).IsLoopback() {
-				return nil, errSnapshot
-			}
-		case *protocol.XiaomiAdapter:
-			src, err = a.SourceURL(ctx)
-			if err != nil {
-				return nil, errSnapshot
-			}
-		default:
-			return nil, errSnapshot
-		}
-		return captureThumbnail(ctx, src)
+		return captureAdapterThumbnail(ctx, adapter)
 	})
 	if err != nil || s.hub.lookup(id) != adapter || ctx.Err() != nil {
 		writeError(w, http.StatusBadGateway, errSnapshot)
@@ -160,6 +140,30 @@ func (s *Server) handleEmbedSnapshot(w http.ResponseWriter, r *http.Request, id 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "image/jpeg")
 	_, _ = w.Write(data)
+}
+
+func captureAdapterThumbnail(ctx context.Context, adapter protocol.Adapter) ([]byte, error) {
+	var src string
+	var err error
+	switch a := adapter.(type) {
+	case protocol.NativeProvider:
+		src, err = a.MediaInput(ctx, "main")
+		if err != nil {
+			return nil, errSnapshot
+		}
+		u, parseErr := url.Parse(src)
+		if parseErr != nil || !net.ParseIP(u.Hostname()).IsLoopback() {
+			return nil, errSnapshot
+		}
+	case *protocol.XiaomiAdapter:
+		src, err = a.SourceURL(ctx)
+		if err != nil {
+			return nil, errSnapshot
+		}
+	default:
+		return nil, errSnapshot
+	}
+	return captureThumbnail(ctx, src)
 }
 
 func captureThumbnail(ctx context.Context, src string) ([]byte, error) {

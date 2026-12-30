@@ -82,6 +82,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/xiaomi/devices", s.authRequired(s.handleXiaomiDevices))
 	mux.HandleFunc("/api/v1/audio/", s.authRequired(s.handleAudio))
 	mux.HandleFunc("/api/v1/audio", s.authRequired(s.handleAudioAlias))
+	mux.HandleFunc("/api/v1/broadcast/speaker/", s.authRequired(s.handleSpeakerVolume))
+	mux.HandleFunc("/api/v1/face-gallery", s.authRequired(s.handleFaceGallery))
+	mux.HandleFunc("/api/v1/event-media", s.authRequired(s.handleEventMedia))
 	mux.HandleFunc("/api/v1/broadcast/speech", s.authRequired(s.handleSpeech))
 	// 广播媒体库与任务记录：只存文件与状态；播送动作仍由持人工会话的前端发起。
 	mux.HandleFunc("/api/v1/broadcast/media", s.authRequired(s.handleBroadcastMedia))

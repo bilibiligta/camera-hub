@@ -28,6 +28,7 @@ class Element {
     this.checked = /\schecked\b/.test(tag);
   }
   addEventListener(type, fn) { this.listeners[type] = fn; }
+  replaceChildren(...nodes) { this.children = nodes; this.innerHTML = ''; }
   fire(type) { return this.listeners[type]?.(); }
   setAttribute(k, v) { this.attrs[k] = v; }
   getAttribute(k) { return this.attrs[k]; }
@@ -70,7 +71,7 @@ async function browser(page, opts = {}) {
     querySelectorAll: selector => selector === '[data-type]' ? b.buttons :
       selector === '[id^="rule-"]' ? Object.values(b.dom).filter(x => x.id.startsWith('rule-')) : []
   };
-  const ctx = vm.createContext({window, document, URL, setTimeout() {}, clearTimeout() {},
+  const ctx = vm.createContext({window, document, URL, AbortController, setTimeout() {}, clearTimeout() {},
     console: {warn(...args) { b.warnings.push(args); }, error(...args) { b.errors.push(args); }}});
   scripts[0].runInContext(ctx);
   scripts[1].runInContext(ctx);
@@ -399,6 +400,39 @@ test('告警字段转义，通道零正常显示，筛选器和规则切换不�
   assert.equal(feed.innerHTML, snapshot);
   assert.match(b.el('overview-recent').innerHTML, /检测得分 72%/);
   assert.deepEqual(b.errors, []);
+});
+
+test('事件中心按实时告警加载图片，放大与按时段回放互不触发，离页撤销请求', async () => {
+  const calls = [];
+  const b = await browser('events', {api: {
+    async eventImage(e, signal) { calls.push([e.Type, signal]); return new Blob(['fixture']); },
+    async eventRecording(e) { calls.push(e.Type); return {name:'clip.mp4',offset:8.5}; }
+  }});
+  const thumb = {replaceChildren(img) { this.image = img; }};
+  const row = {isConnected:true, dataset:{eventRow:'0'}, querySelector:s=>s==='img'?thumb.image:thumb};
+  const select = b.document.querySelectorAll;
+  b.document.querySelectorAll = s => s === '#events-feed [data-event-row]' ? [row] : select(s);
+  let zoom;
+  b.document.createElement = tag => tag === 'img' ? {cloneNode(){return {src:this.src};}} : {
+    querySelector(){return {};}, appendChild(img){this.image=img;}, showModal(){this.open=true;},close(){this.open=false;}
+  };
+  b.document.body = {appendChild(dialog){zoom=dialog;}};
+  b.events = [event('human',{source:'onvif'})];
+  await b.poll();
+  await flush();
+  assert.match(b.el('events-feed').innerHTML,/data-event-row="0"/);
+  assert.equal(thumb.disabled,false);
+  const click = b.el('events-feed').listeners.click;
+  await click({target:{closest:s=>s==='.event-shot'?thumb:row}});
+  assert.equal(zoom.open,true);
+  assert.equal(zoom.image.src,thumb.image.src);
+  assert.equal(calls.length,1);
+  zoom.close();
+  b.CH.replayEvent = (id,offset)=>{calls.push([id,offset]);};
+  await click({target:{closest:s=>s==='.event-shot'?null:row}});
+  assert.deepEqual(calls.slice(1),['human',['one/clip.mp4',8.5]]);
+  b.go('overview');
+  assert.equal(calls[0][1].aborted,true);
 });
 
 test('提醒规则串行保存，失败时恢复原值并允许重试', async () => {

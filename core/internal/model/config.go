@@ -233,7 +233,7 @@ func NormalizeGB28181(cfg GB28181Config) GB28181Config {
 }
 
 // TranscodeConfig 控制 H.265 -> H.264 转码路数。
-// J3455 硬转码能力有限，默认最多 1 路，超出路数的流回退为不转码。
+// 默认不限路数，正数为部署方主动设置的资源预算。
 type TranscodeConfig struct {
 	Enabled       bool
 	MaxConcurrent int
@@ -406,7 +406,7 @@ func DefaultConfig() *Config {
 		Go2RTC: Go2RTCConfig{Enabled: true},
 		// 录像默认落在 HA 加载项 /data 挂载点；部署层可挂载 NAS 到该目录。
 		Record:     RecordConfig{Dir: "/data/recordings", Days: 7, MaxGB: 20, SegmentSeconds: 300, Audio: false, MotionRecordSeconds: 30},
-		Transcode:  TranscodeConfig{Enabled: true, MaxConcurrent: 1, TargetCodec: "H264"},
+		Transcode:  TranscodeConfig{Enabled: true, MaxConcurrent: 0, TargetCodec: "H264"},
 		Algorithms: AlgorithmConfig{Enabled: false, Model: "", Confidence: 0.7, Action: "notify"},
 		// 国标平台端默认关闭；密码不设默认值，启用时必须由环境变量注入。
 		GB28181: GB28181Config{
@@ -485,11 +485,8 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Transcode.MaxConcurrent = getInt(section, "max_concurrent", cfg.Transcode.MaxConcurrent)
 		cfg.Transcode.TargetCodec = getString(section, "target_codec", cfg.Transcode.TargetCodec)
 	}
-	if cfg.Transcode.MaxConcurrent < 1 {
-		cfg.Transcode.MaxConcurrent = 1
-	}
-	if cfg.Transcode.MaxConcurrent > 2 {
-		cfg.Transcode.MaxConcurrent = 2 // J3455 硬转码能力上限
+	if cfg.Transcode.MaxConcurrent < 0 {
+		cfg.Transcode.MaxConcurrent = 0
 	}
 	if section := getMap(root, "mqtt"); section != nil {
 		cfg.MQTT.Enabled = getBool(section, "enabled", cfg.MQTT.Enabled)

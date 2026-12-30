@@ -39,6 +39,7 @@ func TestHTTPPreviewAuthAndRelease(t *testing.T) {
 	defer server.Close()
 	ctx,cancel:=context.WithTimeout(t.Context(),18*time.Second)
 	defer cancel()
+	s.httpViewers.Store(8) // An active ninth viewer must not be refused.
 	req,err:=http.NewRequestWithContext(ctx,"GET",server.URL+path+"?profile=main",nil)
 	if err!=nil{t.Fatal(err)}
 	req.Header.Set("Authorization",h)
@@ -52,5 +53,5 @@ func TestHTTPPreviewAuthAndRelease(t *testing.T) {
 	if _,err=io.ReadFull(resp.Body,buf);err!=nil||!bytes.Contains(buf,[]byte("moof")) ||hits.Load()!=0{t.Fatal("missing native media fragments")}
 	if err=auth.Logout(h);err!=nil{t.Fatal(err)}
 	if _,err=io.Copy(io.Discard,resp.Body);err!=nil||ctx.Err()!=nil{t.Fatal("stream not released upon sign-out")}
-	if s.httpViewers.Load()!=0 {t.Fatal("viewer not released")}
+	if s.httpViewers.Load()!=8 {t.Fatal("viewer not released")}
 }

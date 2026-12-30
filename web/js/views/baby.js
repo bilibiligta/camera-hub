@@ -183,7 +183,7 @@
     var active = () => !controller.signal.aborted && CH.auth.isAdmin() && token === CH.api.getToken();
     closeModels = u.openModal({
       title:'模型管理', subtitle:'导入本机文件，按设备选择检测项', icon:'check', danger:false,
-      body:'<p class="field-hint">移动和普通声音无需模型。人形使用内置 HOG。仅导入可信 ONNX 文件，导入成功后重启服务加载。原文件不会被覆盖。</p>' +
+      body:'<p class="field-hint"><a href="#/settings">前往设置中的人脸样本库录入或删除样本</a>。移动和普通声音无需模型。人形使用内置 HOG。仅导入可信 ONNX 文件，导入成功后重启服务加载。原文件不会被覆盖。</p>' +
         '<div data-model-list></div><p role="status" data-model-status>正在读取模型…</p>',
       cancelText:'关闭', confirmText:'刷新状态',
       onClose:function(){controller.abort();closeModels=null;},

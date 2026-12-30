@@ -121,6 +121,10 @@
       try {
         var res = await CH.api.openHTTPPreview(id, opts.profile || 'main', controller.signal);
         if (closed || !res.ok || !res.body) {
+          if (res.status === 503) {
+            failure = res.headers?.get('X-Camera-Hub-Error') === 'transcode_busy'
+              ? '兼容转码已满，请尝试子码流或稍后重试' : '预览服务暂时不可用，请检查设备或代理后重试';
+          }
           if (res.body) await res.body.cancel();
           if (!closed) finish(failure);
           return;

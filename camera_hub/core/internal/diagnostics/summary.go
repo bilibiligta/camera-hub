@@ -31,6 +31,7 @@ func Record(area, level, message string) {
 // A library error can start with device data or contain whole response bodies.
 // Never retain a raw prefix, arbitrary reason phrase, identifier or packet.
 var stages = []string{
+	"国标广播 RTP 发送失败", "点对点对讲 RTP 发送失败",
 	"语音广播 MESSAGE 未匹配到最终响应，也未收到音频 INVITE",
 	"语音广播 MESSAGE 未收到最终 SIP 响应", "语音广播 MESSAGE 发送失败",
 	"语音广播未收到音频 INVITE", "尝试 SIP 语音广播", "语音广播被取消",

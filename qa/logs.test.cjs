@@ -88,6 +88,31 @@ test('log controls and reads are limited to administrators', async () => {
   assert.equal(s.calls.length, 1);
 });
 
+test('developer stages and durations survive export but never enter operation rows', async () => {
+  const s = settings();
+  await settle();
+  s.state.respond = (_, params) => {
+    const data = s.sample(params.get('category'));
+    Object.assign(data.entries[0], {level:'warn', result:'通道占用', duration_ms:0});
+    return data;
+  };
+  await s.fire('refresh');
+  assert.match(s.html, /开发者日志/);
+  assert.match(s.field('description').textContent, /耗时/);
+  assert.match(s.field('list').innerHTML, /警告.*talk.*建立对讲失败.*通道占用.*0 ms/);
+  await s.fire('export');
+  const row = JSON.parse(await s.state.blob.text()).entries[0];
+  assert.equal(row.result, '通道占用');
+  assert.equal(row.duration_ms, 0);
+  assert.equal(row.extra, undefined);
+  s.field('category').value = 'operations';
+  await s.fire('category', 'change');
+  assert.match(s.field('description').textContent, /登录/);
+  assert.doesNotMatch(s.field('list').innerHTML, /警告|通道占用|0 ms/);
+  await s.fire('export');
+  assert.doesNotMatch(await s.state.blob.text(), /duration_ms|result|synthetic-marker/);
+});
+
 test('selected category and local time range bound the download and confirmed removal', async () => {
   const s = settings();
   await settle();

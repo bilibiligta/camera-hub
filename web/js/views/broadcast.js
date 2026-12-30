@@ -96,6 +96,8 @@
 
   function render() {
     const devices = CH.store.state.devices.filter(d => d.Enabled && d.Capabilities?.Talk);
+    const speakers = CH.store.state.devices.filter(d => d.Enabled && d.Protocol === 'onvif').map(d =>
+      '<option value="' + esc(d.ID) + '">' + esc(d.Name || d.ID) + '</option>').join('');
     const targets = devices.map(d =>
       '<label><input type="checkbox" name="broadcast-device" value="' + esc(d.ID) + '">' +
       esc(d.Name || d.ID) + '<small>' + esc(CH.store.PROTOCOL_LABELS[d.Protocol] || d.Protocol) + '</small></label>'
@@ -105,6 +107,15 @@
       '<section class="page-head"><div><h1>广播中心</h1></div><div class="page-head-actions">' +
         '<button id="broadcast-new" class="button button-primary">新建任务</button>' +
         '<button id="broadcast-library-open" class="button">媒体库管理</button></div></section>' +
+      (speakers ? '<details class="card"><summary>设备喇叭音量</summary>' +
+        '<p class="muted">选择已接入的 ONVIF 设备。保存后立即改变设备音量，也会影响之后的广播和对讲。</p>' +
+        '<div class="row"><label class="field">设备<select id="broadcast-speaker">' + speakers + '</select></label>' +
+        '<button class="button" id="broadcast-speaker-read">读取音量</button></div>' +
+        '<div id="broadcast-speaker-controls" hidden><div class="row">' +
+        '<label class="field">喇叭音量<input type="range" step="1" id="broadcast-speaker-level"></label>' +
+        '<output id="broadcast-speaker-value" for="broadcast-speaker-level"></output>' +
+        '<button class="button" id="broadcast-speaker-save" disabled>保存到设备</button></div></div>' +
+        '<small role="status" id="broadcast-speaker-status"></small></details>' : '') +
       '<section class="card"><div class="card-head"><h2>任务记录 <small id="broadcast-count"></small></h2>' +
         '<button class="button button-sm" id="broadcast-tasks-refresh">刷新记录</button></div>' +
         '<div id="broadcast-tasks" class="bc-scroll"></div>' +
@@ -192,6 +203,62 @@
     let media = [], tasks = [], clips = [], maxBytes = fileLimit, instant = '';
     let speech, recording, submission, managing = false;
     const findMedia = id => media.find(item => item.id === id);
+
+    const speaker = el('speaker'), controls = el('speaker-controls'), level = el('speaker-level');
+    let speakerRequest, currentVolume;
+    function resetSpeaker() {
+      speakerRequest?.abort();
+      speakerRequest = currentVolume = null;
+      controls.hidden = true;
+      el('speaker-read').disabled = false;
+      el('speaker-status').textContent = '';
+    }
+    function showLevel() {
+      el('speaker-value').textContent = level.value + '（范围 ' + level.min + ' 至 ' + level.max + '）';
+      el('speaker-save').disabled = Number(level.value) === currentVolume?.level || !!speakerRequest;
+    }
+    async function speakerVolume(save) {
+      if (disposed || speakerRequest || !speaker.value || !admin('管理设备喇叭音量')) return;
+      const id = speaker.value, wanted = Number(level.value);
+      if (save && (!currentVolume || currentVolume.id !== id || !Number.isInteger(wanted) ||
+          wanted < currentVolume.min || wanted > currentVolume.max || wanted === currentVolume.level)) return;
+      const request = speakerRequest = new AbortController();
+      const info = el('speaker-status');
+      el('speaker-read').disabled = el('speaker-save').disabled = level.disabled = true;
+      speaker.disabled = save;
+      info.textContent = save ? '正在保存并回读设备音量…' : '正在读取设备音量…';
+      try {
+        const data = await api.request(save ? 'PUT' : 'GET', '/api/v1/broadcast/speaker/' + encodeURIComponent(id),
+          save ? {level:wanted} : undefined, {signal:request.signal, timeoutMs:12000});
+        if (disposed || speakerRequest !== request || speaker.value !== id) return;
+        if (![data?.min,data?.max,data?.level].every(Number.isInteger) || data.min >= data.max ||
+            data.level < data.min || data.level > data.max || (save && data.level !== wanted)) throw new Error();
+        currentVolume = {id,level:data.level,min:data.min,max:data.max};
+        level.min = String(data.min);
+        level.max = String(data.max);
+        level.value = String(data.level);
+        showLevel();
+        controls.hidden = false;
+        info.textContent = save ? '已保存，设备回读音量为 ' + data.level : '设备当前音量为 ' + data.level;
+      } catch (err) {
+        if (disposed || speakerRequest !== request) return;
+        controls.hidden = true;
+        currentVolume = null;
+        info.textContent = err.status === 403 ? '安全停期间无法调节音量' :
+          (!save && err.status === 400 ? '此设备未提供可调的喇叭音量' : '未能确认设备音量，请重新读取');
+      } finally {
+        if (!disposed && speakerRequest === request) {
+          speakerRequest = null;
+          speaker.disabled = el('speaker-read').disabled = level.disabled = false;
+        }
+      }
+    }
+    if (speaker) {
+      on('speaker','change',resetSpeaker);
+      on('speaker-level','input',showLevel);
+      on('speaker-read','click',() => speakerVolume(false));
+      on('speaker-save','click',() => speakerVolume(true));
+    }
 
     function drawClips() {
       el('segments').innerHTML = clips.map((clip,i) => {
@@ -622,6 +689,7 @@
     });
     dispose = () => {
       disposed = true;
+      speakerRequest?.abort();
       if (pollTimer) global.clearTimeout(pollTimer);
       discardDraft();
       media = [];
