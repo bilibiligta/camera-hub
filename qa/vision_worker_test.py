@@ -1,9 +1,13 @@
 """Local CPU smoke tests with synthetic frames. No camera data or remote calls."""
 import io
 from pathlib import Path
+import socket
+import socketserver
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "camera_hub" / "vision"))
@@ -21,6 +25,56 @@ class VisionWorkerTest(unittest.TestCase):
         result = io.BytesIO()
         worker.handle_request(engine, io.BytesIO(data), result)
         return result.getvalue()
+
+    def test_busy_inference_health_and_stall(self):
+        class LocalServer(worker.VisionDispatch, socketserver.BaseServer):
+            def shutdown_request(self, request):
+                request.close()
+
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(frame):
+            entered.set()
+            release.wait(8)
+            return 0
+
+        server = LocalServer(None, worker.Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(release.set)
+        server.engine = worker.Vision(self.models)
+        server.engine.detectors = {1: blocked}
+
+        def connect(mask):
+            client, peer = socket.socketpair()
+            self.addCleanup(client.close)
+            client.settimeout(.7)
+            client.sendall(b"CHV1" + bytes([mask]))
+            server.process_request(peer, None)
+            return client
+
+        def response(client):
+            with client.makefile("rb") as stream:
+                return struct.unpack("<4sB3f", stream.read(17))
+
+        def rejected(client):
+            try:
+                self.assertEqual(client.recv(1), b"")
+            except ConnectionResetError:
+                pass  # Windows resets a socket closed with unread bytes.
+
+        inference = connect(1)
+        inference.sendall(bytes(worker.FRAME_SIZE))
+        self.assertTrue(entered.wait(1))
+        queued = [connect(1) for _ in range(5)]
+        rejected(connect(1))
+        self.assertEqual(response(connect(0)), (b"CHV1", 1, -1, -1, -1))
+        time.sleep(3.05)
+        self.assertEqual(response(connect(0)), (b"CHV1", 0, -1, -1, -1))
+        release.set()
+        self.assertEqual(response(inference), (b"CHV1", 1, 0, -1, -1))
+        for client in queued:
+            rejected(client)
+        self.assertEqual(response(connect(0)), (b"CHV1", 1, -1, -1, -1))
 
     def test_no_gallery_or_cover_model_only_enables_human(self):
         engine = worker.Vision(self.models)

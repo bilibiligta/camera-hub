@@ -10,6 +10,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,6 +45,102 @@ func TestVisionScheduling(t *testing.T) {
 			t.Fatalf("native person detection suppressed unrelated analysis: %v %v", observed, active)
 		}
 	})
+}
+
+func TestVisionConcurrentHealth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Skip("Unix socket unavailable", err)
+	}
+	defer l.Close()
+	t.Setenv("CAMERA_HUB_VISION_SOCKET", path)
+	var requests atomic.Int32
+	started := make(chan struct{})
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetDeadline(time.Now().Add(time.Second))
+			var header [5]byte
+			if _, err := io.ReadFull(c, header[:]); err == nil && header == [5]byte{'C', 'H', 'V', '1', 0} {
+				var bits byte
+				if requests.Add(1) == 1 {
+					close(started)
+					time.Sleep(120 * time.Millisecond)
+					bits = 1
+				}
+				_, _ = c.Write([]byte{'C', 'H', 'V', '1', bits})
+				_ = binary.Write(c, binary.LittleEndian, [3]float32{-1, -1, -1})
+			}
+			c.Close()
+		}
+	}()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan map[string]bool, 1)
+	go func() { first <- VisionAvailable(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("health request missing")
+	}
+	results := make(chan map[string]bool, 8)
+	for range cap(results) {
+		go func() { results <- VisionAvailable(t.Context()) }()
+	}
+	cancel()
+	if len(<-first) != 0 {
+		t.Fatal("canceled caller received readiness")
+	}
+	for range cap(results) {
+		got := <-results
+		if !got["local-human"] || got["local-face"] || got["local-baby-cover"] {
+			t.Fatal("concurrent caller missed the shared worker response")
+		}
+		delete(got, "local-human")
+	}
+	if requests.Load() != 1 {
+		t.Fatal("duplicate probes queued behind inference")
+	}
+	if got := VisionAvailable(t.Context()); len(got) != 3 || got["local-human"] || requests.Load() != 2 {
+		t.Fatal("removed model still reported ready")
+	}
+	l.Close()
+	if len(VisionAvailable(t.Context())) != 0 {
+		t.Fatal("worker loss masked by previous result")
+	}
+}
+
+func TestVisionStalledProbeExpires(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Skip("Unix socket unavailable", err)
+	}
+	defer l.Close()
+	t.Setenv("CAMERA_HUB_VISION_SOCKET", path)
+	finished := make(chan error, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			finished <- err
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, err = io.Copy(io.Discard, c)
+		finished <- err
+	}()
+	start := time.Now()
+	if len(VisionAvailable(t.Context())) != 0 || time.Since(start) > 1500*time.Millisecond {
+		t.Fatal("stalled health probe did not fail within its own budget")
+	}
+	if err := <-finished; err != nil {
+		t.Fatal("probe did not release the connection")
+	}
 }
 
 func TestVisionEvents(t *testing.T) {

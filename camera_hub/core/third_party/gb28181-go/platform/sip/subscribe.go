@@ -464,5 +464,5 @@ func (s *Server) sendSubscriptionRequest(subject manscdp.CmdType, deviceID, netA
 	if expiresHdr != nil {
 		req.AppendHeader(expiresHdr)
 	}
-	return srv.Request(req)
+	return s.trackedRequest(srv.Request, req)
 }

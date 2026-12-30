@@ -139,6 +139,7 @@ type Server struct {
 	db         DeviceStore // nil in tests
 
 	gosipSrv gosip.Server
+	starting sync.Map // transaction.TxKey -> chan struct{}, only during Request
 	cancel   context.CancelFunc
 
 	mu      sync.Mutex
@@ -370,6 +371,7 @@ func (s *Server) Start(ctx context.Context) error {
 	srv := gosip.NewServer(gosip.ServerConfig{
 		Host:      host,
 		UserAgent: s.cfg.EffectiveUserAgent(),
+		MsgMapper: s.afterRegistration,
 	}, nil, nil, logger)
 	s.gosipSrv = srv
 
@@ -600,7 +602,7 @@ func (s *Server) sendMessage(deviceID string, body []byte) (sip.ClientTransactio
 	}
 	s.decorateOutgoing(deviceID, req)
 
-	tx, err := srv.Request(req)
+	tx, err := s.trackedRequest(srv.Request, req)
 	if err != nil {
 		return nil, fmt.Errorf("gb28181: send MESSAGE to %s: %w", deviceID, err)
 	}

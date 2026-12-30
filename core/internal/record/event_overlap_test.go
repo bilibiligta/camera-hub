@@ -66,6 +66,26 @@ func TestRepeatedTriggerExtendsTail(t *testing.T) {
 	}
 }
 
+func TestArchiveStopGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		capture, stop := context.WithCancel(t.Context())
+		job, cancel := archiveContext(capture)
+		defer cancel()
+		time.Sleep(time.Second)
+		stop()
+		synctest.Wait()
+		time.Sleep(3*time.Second - time.Millisecond)
+		if job.Err() != nil {
+			t.Fatal("sealed local media did not receive a close grace period")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if job.Err() == nil {
+			t.Fatal("remux remained active after close grace period")
+		}
+	})
+}
+
 func TestSustainedEventWindow(t *testing.T) {
 	r, _, _ := testRecorder(t)
 	origin := time.Now()

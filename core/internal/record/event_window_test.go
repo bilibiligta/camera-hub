@@ -264,3 +264,42 @@ func TestLongEventMediaBoundary(t *testing.T) {
 		t.Fatalf("split lost or duplicated media: %d frames", len(frames))
 	}
 }
+
+func TestSealedWindowSurvivesCaptureStop(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	r, _, _ := testRecorder(t)
+	tmp, dir := t.TempDir(), t.TempDir()
+	part := cachePart{name: "part000000000.mp4", to: 4 * time.Second}
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"testsrc2=size=64x64:rate=4", "-frames:v", "16", "-c:v", "libx264", "-preset", "ultrafast", "-g", "4", filepath.Join(tmp, part.name))
+	cmd.Env = recordEnv()
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	origin := time.Now()
+	b := &eventBuffer{plan: model.RecordingPlan{DeviceID: "test", EventPreSeconds: 2, EventPostSeconds: 2}, start: origin, trigger: origin.Add(2 * time.Second)}
+	capture, stop := context.WithCancel(t.Context())
+	defer stop()
+	seal, finishSeal := archiveContext(capture)
+	defer finishSeal()
+	_, err := r.advanceWindow(b, origin, 0, part.to, func(from, to time.Duration) error {
+		// The entire window is sealed. Capture stops just before local remux.
+		stop()
+		name, err := archiveWindow(seal, tmp, dir, []cachePart{part}, from, to, origin)
+		if err != nil {
+			return err
+		}
+		read := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", filepath.Join(dir, name), "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "pipe:1")
+		read.Env = recordEnv()
+		frames, err := read.Output()
+		if err != nil || len(frames) != 16 {
+			t.Fatalf("sealed event lost frames: %d, %v", len(frames), err)
+		}
+		return nil
+	}, part)
+	if err != nil || !b.trigger.IsZero() {
+		t.Fatalf("completed event lost on stop: %v", err)
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"camera-hub/internal/model"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // IPC 的各位和结果顺序固定。协议不携带设备标识、登记对象或图像路径。
@@ -29,27 +31,39 @@ func visionMask(names string) byte {
 	return bits
 }
 
-// VisionAvailable 只发送协议头。工作进程须确认相应模型已加载。
+var visionHealth singleflight.Group
+
+// VisionAvailable 只合并同一套接字上尚未完成的探测，不缓存已加载的模型。
 func VisionAvailable(ctx context.Context) map[string]bool {
 	result := make(map[string]bool)
-	if os.Getenv("CAMERA_HUB_VISION_SOCKET") == "" {
+	path := os.Getenv("CAMERA_HUB_VISION_SOCKET")
+	if path == "" || ctx.Err() != nil {
 		return result
 	}
-	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancel()
-	bits, _, err := visionRequest(ctx, 0, nil)
-	if err != nil {
+	// 任一设备停止分析或页面请求取消，不能中断其他调用方正在等待的探测。
+	pending := visionHealth.DoChan(path, func() (any, error) {
+		probe, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+		defer cancel()
+		bits, _, err := visionRequest(probe, path, 0, nil)
+		return bits, err
+	})
+	select {
+	case <-ctx.Done():
 		return result
-	}
-	for i, name := range visionNames {
-		result[name] = bits&(1<<i) != 0
+	case reply := <-pending:
+		if reply.Err != nil || ctx.Err() != nil {
+			return result
+		}
+		bits := reply.Val.(byte)
+		for i, name := range visionNames {
+			result[name] = bits&(1<<i) != 0
+		}
 	}
 	return result
 }
 
-func visionRequest(ctx context.Context, mask byte, frame []byte) (byte, [3]float32, error) {
+func visionRequest(ctx context.Context, path string, mask byte, frame []byte) (byte, [3]float32, error) {
 	var scores [3]float32
-	path := os.Getenv("CAMERA_HUB_VISION_SOCKET")
 	if path == "" || mask > 7 || (mask != 0 && len(frame) != visionFrameBytes) || (mask == 0 && len(frame) != 0) {
 		return 0, scores, model.ErrUnsupported
 	}
@@ -156,7 +170,7 @@ func analyzeVision(ctx context.Context, rd io.Reader, id string, cfg model.Algor
 		if (motion && n%2 != 0) || time.Now().Before(nextRetry) {
 			continue
 		}
-		available, scores, err := visionRequest(ctx, mask, frame)
+		available, scores, err := visionRequest(ctx, os.Getenv("CAMERA_HUB_VISION_SOCKET"), mask, frame)
 		if err != nil || available&mask == 0 {
 			if !motion {
 				if err != nil {

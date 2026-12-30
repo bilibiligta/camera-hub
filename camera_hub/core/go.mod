@@ -12,6 +12,7 @@ require (
 	github.com/mickeyzzc/gb28181-go v0.16.2
 	github.com/pion/logging v0.2.4
 	go.etcd.io/bbolt v1.5.1
+	golang.org/x/sync v0.25.0
 )
 
 require (

@@ -263,6 +263,8 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 		return err
 	}
 	defer func() { cancel(); _ = pipe.Close(); _ = cmd.Wait() }()
+	seal, finishSeal := archiveContext(run)
+	defer finishSeal()
 	watch := time.AfterFunc(recordStartupTimeout+recordVideoTimeout, cancel)
 	defer watch.Stop()
 	var parts []cachePart
@@ -293,7 +295,7 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 			if !watch.Stop() {
 				return errVideoStalled
 			}
-			name, err := archiveWindow(run, tmp, dir, parts, from, end, origin.Add(from))
+			name, err := archiveWindow(seal, tmp, dir, parts, from, end, origin.Add(from))
 			if err != nil {
 				return err
 			}
@@ -322,7 +324,25 @@ func (r *Recorder) captureWindow(ctx context.Context, b *eventBuffer) error {
 	return errVideoStalled
 }
 
+// 仅用于已封口分片的本地合并。采集立即停止，长事件的主段与尾段共享 3 秒宽限。
+func archiveContext(capture context.Context) (context.Context, context.CancelFunc) {
+	job, cancel := context.WithCancel(context.WithoutCancel(capture))
+	stop := context.AfterFunc(capture, func() {
+		select {
+		case <-job.Done():
+		case <-time.After(3 * time.Second):
+			cancel()
+		}
+	})
+	return job, func() {
+		stop()
+		cancel()
+	}
+}
+
 func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from, to time.Duration, stamp time.Time) (string, error) {
+	job, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	var list strings.Builder
 	var offset time.Duration
 	for _, p := range parts {
@@ -345,8 +365,6 @@ func archiveWindow(ctx context.Context, tmp, dir string, parts []cachePart, from
 		return "", err
 	}
 	defer os.Remove(listFile)
-	job, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 	sec := func(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), 'f', 6, 64) }
 	args := []string{"-nostdin", "-v", "error", "-f", "concat", "-safe", "1", "-protocol_whitelist", "file"}
 	// 带 B 帧的整段从负 DTS 开始，即使 -ss 0 也可能跳过第一个 GOP。

@@ -1,10 +1,14 @@
-"""One local, single-threaded detector. No network client or image storage."""
+"""One local inference thread. No network client or image storage."""
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 from pathlib import Path
+import socket
 import socketserver
 import struct
 import sys
+import threading
+import time
 
 os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = "8388608"
 os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
@@ -169,8 +173,68 @@ def handle_request(engine, reader, writer):
     writer.write(struct.pack("<4sB3f", b"CHV1", active, *scores))
 
 
+class VisionDispatch:
+    """Keep readiness off the serial inference queue. Never retain frame copies."""
+    timeout_seconds = 3
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._slots = threading.BoundedSemaphore(6)
+        self._lock = threading.Lock()
+        self._started = None
+
+    def process_request(self, request, client_address):
+        try:
+            # The Go client writes the five-byte header separately from its frame.
+            request.settimeout(.01)
+            header = request.recv(5, socket.MSG_PEEK)
+        except TimeoutError:
+            header = None
+        except OSError:
+            self.shutdown_request(request)
+            return
+        if header == b"CHV1\x00":
+            with self._lock:
+                stalled = self._started is not None and time.monotonic() - self._started >= self.timeout_seconds
+            try:
+                request.recv(5)
+                # The detector table is immutable after startup. Never run a detector here.
+                active = 0 if stalled else sum(self.engine.detectors)
+                request.sendall(struct.pack("<4sB3f", b"CHV1", active, -1, -1, -1))
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        if header == b"" or not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        self._pool.submit(self._infer, request, client_address, time.monotonic())
+
+    def _infer(self, request, client_address, queued):
+        try:
+            remaining = self.timeout_seconds - (time.monotonic() - queued)
+            if remaining <= 0:
+                return
+            request.settimeout(remaining)
+            with self._lock:
+                self._started = time.monotonic()
+            self.finish_request(request, client_address)
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                self._started = None
+            self._slots.release()
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self._pool.shutdown()
+
+
 class Handler(socketserver.StreamRequestHandler):
-    timeout = 3
 
     def handle(self):
         try:
@@ -217,7 +281,6 @@ class CryHandler(socketserver.StreamRequestHandler):
 
 
 def health(path):
-    import socket
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(3)
         client.connect(str(path))
@@ -234,19 +297,23 @@ def main():
     root = Path(os.environ.get("CAMERA_HUB_VISION_MODELS", "/models"))
     if sys.argv[1:] == ["health"]:
         return health(path)
-    handler = Handler
     if sys.argv[1:] == ["cry"]:
         path = Path(os.environ["CAMERA_HUB_CRY_SOCKET"])
         handler = CryHandler
+        server_type = socketserver.UnixStreamServer
         try:
             engine = Cry(root)
         except MODEL_ERRORS:
             raise SystemExit("Offline cry model not ready")
     else:
+        class VisionServer(VisionDispatch, socketserver.UnixStreamServer):
+            pass
+
+        server_type, handler = VisionServer, Handler
         engine = Vision(root)
     if path.is_socket():
         path.unlink()
-    with socketserver.UnixStreamServer(str(path), handler) as server:
+    with server_type(str(path), handler) as server:
         server.engine = engine
         server.serve_forever()
 
