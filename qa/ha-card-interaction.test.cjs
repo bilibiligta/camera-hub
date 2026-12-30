@@ -4,6 +4,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+
+test('Lovelace 内嵌播放器和对讲资源与当前源文件一致', () => {
+  require('node:child_process').execFileSync(process.execPath, [path.resolve(__dirname, '../deploy/sync-card.cjs')]);
+});
 const {setImmediate: flush} = require('node:timers/promises');
 
 const cardSource = new vm.Script(fs.readFileSync(path.join(__dirname,
