@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"camera-hub/internal/model"
+	"github.com/abema/go-mp4"
 )
 
 func TestWindowIsExplicitAndTemporary(t *testing.T) {
@@ -301,5 +302,74 @@ func TestSealedWindowSurvivesCaptureStop(t *testing.T) {
 	}, part)
 	if err != nil || !b.trigger.IsZero() {
 		t.Fatalf("completed event lost on stop: %v", err)
+	}
+}
+
+func TestRollingBFrameMediaClock(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tmp, dir := t.TempDir(), t.TempDir()
+	run := func(input []byte, args ...string) []byte {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+		cmd.Dir, cmd.Env = tmp, recordEnv()
+		cmd.Stdin = bytes.NewReader(input)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	// A two-frame decode delay is conspicuous at 1 fps. Each closed GOP has
+	// exactly seven frames even though the requested rolling interval is 2s.
+	source := run(nil, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=1:duration=21",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "7", "-bf", "2", "-sc_threshold", "0", "-f", "mpegts", "pipe:1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(source)
+	}))
+	defer server.Close()
+	args, err := segmentArgs(server.URL, "", 2, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []cachePart
+	for i, line := range strings.Split(strings.TrimSpace(string(run(nil, args...))), "\n") {
+		p, ok := parsePart(line)
+		if !ok || p.from != time.Duration(i)*7*time.Second || p.to != time.Duration(i+1)*7*time.Second {
+			t.Fatalf("wrong rolling timeline at GOP %d: %v to %v", i, p.from, p.to)
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("expected three closed GOPs, got %d", len(parts))
+	}
+	name, err := archiveWindow(ctx, tmp, dir, parts, 0, 21*time.Second, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(input []byte, path string) []byte {
+		return run(input, "-v", "error", "-xerror", "-i", path, "-map", "0:v:0", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+	}
+	want := decode(source, "pipe:0")
+	got := decode(nil, filepath.Join(dir, name))
+	if len(want) != 21*64*64*3/2 || !bytes.Equal(got, want) {
+		t.Fatalf("rolling archive changed frames: %d bytes, expected %d", len(got), len(want))
+	}
+	f, err := os.Open(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	headers, err := mp4.ExtractBoxesWithPayload(f, nil, []mp4.BoxPath{{mp4.BoxTypeMoov(), mp4.BoxTypeMvhd()}})
+	if err != nil || len(headers) != 1 {
+		t.Fatalf("invalid movie header: %v", err)
+	}
+	movie := headers[0].Payload.(*mp4.Mvhd)
+	if movie.Timescale == 0 || movie.GetDuration() != 21*uint64(movie.Timescale) {
+		t.Fatalf("unexpected archive duration: %d/%d seconds", movie.GetDuration(), movie.Timescale)
 	}
 }

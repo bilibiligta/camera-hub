@@ -194,6 +194,14 @@ func (s *Server) finishSubscription(sub *gbSubscription, resp sip.Response, deta
 	if !resp.IsSuccess() {
 		sub.lastRejection = code
 		sub.detail = fmt.Sprintf("设备拒绝告警订阅（SIP %d）", code)
+		// Report header presence only. Never include the peer's reason,
+		// challenge parameters, expiry value or response body in diagnostics.
+		if len(resp.GetHeaders("WWW-Authenticate")) != 0 || len(resp.GetHeaders("Proxy-Authenticate")) != 0 {
+			sub.detail += "，应答含认证挑战"
+		}
+		if len(resp.GetHeaders("Min-Expires")) != 0 {
+			sub.detail += "，应答含最短订阅期限"
+		}
 		return
 	}
 	if h := resp.GetHeaders("Expires"); len(h) > 0 {

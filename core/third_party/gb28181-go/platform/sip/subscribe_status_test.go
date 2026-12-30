@@ -21,6 +21,36 @@ func TestSubscriptionFromHost(t *testing.T) {
 	}
 }
 
+func TestAlarmRejectionHints(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    sip.StatusCode
+		headers []string
+		want    string
+	}{
+		{"plain", 403, nil, "设备拒绝告警订阅（SIP 403）"},
+		{"challenge", 401, []string{"www-authenticate"}, "设备拒绝告警订阅（SIP 401），应答含认证挑战"},
+		{"proxy", 407, []string{"Proxy-Authenticate"}, "设备拒绝告警订阅（SIP 407），应答含认证挑战"},
+		{"minimum", 423, []string{"Min-Expires"}, "设备拒绝告警订阅（SIP 423），应答含最短订阅期限"},
+		{"both", 403, []string{"WWW-Authenticate", "Proxy-Authenticate", "MIN-EXPIRES"}, "设备拒绝告警订阅（SIP 403），应答含认证挑战，应答含最短订阅期限"},
+		{"success", 200, []string{"WWW-Authenticate", "Min-Expires"}, "设备已接受告警订阅（SIP 200）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &gbSubscription{subject: manscdp.CmdAlarm, deviceID: "local", phase: "connecting", expires: time.Hour}
+			s := &Server{cfg: Config{Enabled: true}, subscriptions: map[string]*gbSubscription{"local|Alarm": sub}}
+			resp := sip.NewResponse("", "SIP/2.0", tc.code, "private-reason", nil, "private-body", nil)
+			for _, name := range append(tc.headers, "X-Untrusted") {
+				resp.AppendHeader(&sip.GenericHeader{HeaderName: name, Contents: "private-value\r\nMin-Expires: 12345"})
+			}
+			s.finishSubscription(sub, resp, "")
+			phase, detail := s.AlarmSubscription("local")
+			if detail != tc.want || (tc.code != 200 && phase != "retrying") {
+				t.Fatal("unexpected or unsafe subscription diagnostic")
+			}
+		})
+	}
+}
+
 func TestAlarmSubscriptionGenerations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{cfg: Config{Enabled: true}, subscriptions: make(map[string]*gbSubscription)}

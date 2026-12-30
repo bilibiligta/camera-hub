@@ -580,7 +580,8 @@ func segmentArgs(source, prefix string, segment int, audio, rolling bool) ([]str
 		"-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
 		"-segment_time", strconv.Itoa(segment), "-reset_timestamps", "1")
 	if rolling {
-		return append(args, "-segment_list", "pipe:1", "-segment_list_type", "csv", "part%09d.mp4"), nil
+		// 与仅事后事件保持一致。B 帧负 DTS 不应增加首段缓存时长或拼接间隔。
+		return append(args, "-avoid_negative_ts", "disabled", "-segment_list", "pipe:1", "-segment_list_type", "csv", "part%09d.mp4"), nil
 	}
 	return append(args, prefix+"%06d.mp4"), nil
 }
