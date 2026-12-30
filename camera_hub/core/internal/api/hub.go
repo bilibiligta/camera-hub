@@ -332,6 +332,7 @@ func (h *Hub) emit(event model.Event) {
 
 // Emit 供外部适配器注入事件（事件只产生提醒与可选录像，不驱动执行器）。
 func (h *Hub) Emit(event model.Event) {
+	var gb *protocol.GB28181Adapter
 	// SIP 告警同时包含注册设备与通道。只把明确匹配的通道映射到已配置的别名。
 	if event.Type == model.EventGB28181Alarm {
 		channel, _ := event.Data["channel_id"].(string)
@@ -352,6 +353,9 @@ func (h *Hub) Emit(event model.Event) {
 			matches = append(matches, id)
 		}
 		identified := len(matches) == 1
+		if identified && channel != "" {
+			gb, _ = h.adapters[matches[0]].(*protocol.GB28181Adapter)
+		}
 		// 某些设备在告警 XML 中发送父设备编号和未登记的通道编号。
 		// 只有同一父设备下恰好一个已配置通道时才回退映射，避免多通道误归属。
 		if len(matches) == 0 && event.DeviceID != "" {
@@ -382,6 +386,9 @@ func (h *Hub) Emit(event model.Event) {
 	}
 	select {
 	case h.events <- event:
+		if gb != nil && event.Type == model.EventMotion && h.algorithms != nil {
+			h.algorithms.ObserveGBMotion(event.DeviceID, gb, event.Timestamp)
+		}
 	default:
 	}
 }

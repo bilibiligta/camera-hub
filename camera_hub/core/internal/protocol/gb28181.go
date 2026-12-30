@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"camera-hub/internal/model"
 )
@@ -73,6 +74,13 @@ func (a *GB28181Adapter) AlarmSubscription() (string, string) {
 		return p.AlarmSubscription(a.channel)
 	}
 	return "idle", ""
+}
+
+func (a *GB28181Adapter) AlarmAcceptedAt() time.Time {
+	if p, ok := a.local().(interface{ AlarmAcceptedAt(string) time.Time }); ok {
+		return p.AlarmAcceptedAt(a.channel)
+	}
+	return time.Time{}
 }
 
 // playResponse 兼容常见媒体服务器返回字段。

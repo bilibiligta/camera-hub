@@ -124,7 +124,10 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previou
 	case manscdp.CmdMobilePosition:
 		query.Interval = 5
 	case manscdp.CmdAlarm:
-		event = "presence"
+		// WVP 2f25c2de SIPRequestHeaderProvider.createSubscribeRequest:
+		// each new dialogue has a numeric presence id. Use the same SN
+		// on retransmission without creating a second subscription.
+		event = "presence;id=" + strconv.Itoa(query.SN%10000)
 	}
 	body, err := manscdp.Encode(query)
 	if err != nil {
@@ -135,7 +138,7 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previou
 	serverHost := s.localIPFor(netAddr)
 	eventHdr := &sip.GenericHeader{HeaderName: "Event", Contents: event}
 	expHdr := sip.Expires(int(expires.Seconds()))
-	tx, err := s.sendRequestTo(sip.SUBSCRIBE, deviceID, netAddr, serverHost,
+	tx, err := s.sendSubscriptionRequest(subject, deviceID, netAddr, serverHost,
 		eventHdr, &expHdr, "Application/MANSCDP+xml", string(body))
 	if err != nil {
 		s.finishSubscription(sub, nil, "告警订阅发送失败")
@@ -417,10 +420,16 @@ func (s *Server) GB28181Positions(deviceID string) []platform.GBPosition {
 	return out
 }
 
-// sendRequestTo assembles and sends a request to a device, mirroring
-// SendMessage's addressing but with a configurable method and extra headers
-// (SUBSCRIBE needs Event + Expires). contentType/body are set when non-empty.
-func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) (sip.ClientTransaction, error) {
+// Only use a ten-digit GB domain in the identity URI. Arbitrary Digest
+// realms are not hostnames. Via and Contact always retain the local route.
+func subscriptionFromHost(subject manscdp.CmdType, realm, host string) string {
+	if subject == manscdp.CmdAlarm && len(realm) == 10 && strings.Trim(realm, "0123456789") == "" {
+		return realm
+	}
+	return host
+}
+
+func (s *Server) sendSubscriptionRequest(subject manscdp.CmdType, deviceID, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) (sip.ClientTransaction, error) {
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
@@ -438,14 +447,14 @@ func (s *Server) sendRequestTo(method sip.RequestMethod, deviceID, netAddr, serv
 	}
 	portVal := sip.Port(devPort)
 
-	from := s.newTaggedFrom(serverHost)
+	from := s.newTaggedFrom(subscriptionFromHost(subject, s.cfg.Realm, serverHost))
 	to := &sip.Address{
 		DisplayName: sip.String{Str: deviceID},
 		Uri:         &sip.SipUri{FUser: sip.String{Str: deviceID}, FHost: devHost, FPort: &portVal},
 	}
 	recipient := &sip.SipUri{FUser: sip.String{Str: deviceID}, FHost: devHost, FPort: &portVal, FUriParams: s.deviceTransportParams(deviceID)}
 
-	req, err := s.buildRequest(method, serverHost, from, to, recipient, "", contentType, body)
+	req, err := s.buildRequest(sip.SUBSCRIBE, serverHost, from, to, recipient, "", contentType, body)
 	if err != nil {
 		return nil, err
 	}

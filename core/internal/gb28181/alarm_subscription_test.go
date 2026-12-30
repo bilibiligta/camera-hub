@@ -1,6 +1,7 @@
 package gb28181
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,21 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 					t.Fatal("new Alarm subscription requires a distinct From tag")
 				}
 				tags[tag] = true
-				if !strings.Contains(m.Body, "<Query>") || strings.Contains(m.Body, "<Interval>") || !strings.EqualFold(m.Headers["Event"], "presence") {
+				event, id, found := strings.Cut(m.Headers["Event"], ";id=")
+				if _, err := strconv.ParseUint(id, 10, 16); !found || err != nil || !strings.EqualFold(event, "presence") {
+					t.Error("alarm Event lacks a numeric presence id")
+				}
+				if !strings.Contains(m.From, "sip:"+cam.svc.cfg.ServerID+"@"+cam.svc.cfg.Realm+">") {
+					t.Error("alarm From does not identify the configured GB domain")
+				}
+				if !strings.Contains(m.Contact, "@"+cam.conn.RemoteAddr().String()) ||
+					!strings.Contains(m.To, testDevice+"@"+cam.conn.LocalAddr().String()) ||
+					!strings.Contains(m.RequestURI, testDevice+"@"+cam.conn.LocalAddr().String()) {
+					t.Error("alarm subscription changed signaling routes")
+				}
+				if !strings.Contains(m.Body, "<Query>") || strings.Contains(m.Body, "<Interval>") ||
+					!strings.Contains(m.Body, "<DeviceID>"+testDevice+"</DeviceID>") || m.Expires == "" ||
+					!strings.EqualFold(m.ContentType, "Application/MANSCDP+xml") || m.ContentLength != len(m.Body) {
 					t.Fatal("invalid Alarm subscription request")
 				}
 				return m
@@ -43,6 +58,9 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 				t.Fatal("subscription detail exposed device data")
 			}
 			if phase == want && strings.Contains(detail, match) {
+				if got := cam.svc.AlarmAcceptedAt(testChannel); got.IsZero() == (want == "subscribed") {
+					t.Fatal("coverage lease did not follow alarm response")
+				}
 				return
 			}
 			if time.Now().After(until) {

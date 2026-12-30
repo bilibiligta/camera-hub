@@ -81,8 +81,9 @@ type PositionSource interface {
 }
 
 type subscription struct {
-	expiresAt time.Time
-	peer      net.Addr
+	eventHeader string
+	expiresAt   time.Time
+	peer        net.Addr
 	// The SUBSCRIBE's From (platform) — becomes the NOTIFY's To.
 	from string
 	// The SUBSCRIBE's To (this device) — becomes the NOTIFY's From.
@@ -104,42 +105,46 @@ func newSubscriptionRegistry() *subscriptionRegistry {
 	return &subscriptionRegistry{subs: make(map[SubscribeEvent]*subscription)}
 }
 
-func (r *subscriptionRegistry) upsert(event SubscribeEvent, expiresSecs int64, peer net.Addr, from, to, callID string, cseqBase uint32) {
+func (r *subscriptionRegistry) upsert(event SubscribeEvent, expiresSecs int64, peer net.Addr, from, to, callID, eventHeader string, cseqBase uint32) {
 	if expiresSecs < 1 {
 		expiresSecs = 1
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if eventHeader == "" {
+		eventHeader = string(event)
+	}
 	r.subs[event] = &subscription{
-		expiresAt: time.Now().Add(time.Duration(expiresSecs) * time.Second),
-		peer:      peer,
-		from:      from,
-		to:        to,
-		callID:    callID,
-		nextCSeq:  cseqBase + 1,
+		eventHeader: eventHeader,
+		expiresAt:   time.Now().Add(time.Duration(expiresSecs) * time.Second),
+		peer:        peer,
+		from:        from,
+		to:          to,
+		callID:      callID,
+		nextCSeq:    cseqBase + 1,
 	}
 }
 
 // active returns the live subscription (advancing its CSeq); expired
 // entries are dropped on read.
-func (r *subscriptionRegistry) active(event SubscribeEvent) (net.Addr, string, string, string, uint32, int64, bool) {
+func (r *subscriptionRegistry) active(event SubscribeEvent) (subscription, int64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	sub, ok := r.subs[event]
 	if !ok {
-		return nil, "", "", "", 0, 0, false
+		return subscription{}, 0, false
 	}
 	if !time.Now().Before(sub.expiresAt) {
 		delete(r.subs, event)
-		return nil, "", "", "", 0, 0, false
+		return subscription{}, 0, false
 	}
-	cseq := sub.nextCSeq
+	snapshot := *sub
 	sub.nextCSeq++
 	remaining := int64(time.Until(sub.expiresAt).Seconds())
 	if remaining < 1 {
 		remaining = 1
 	}
-	return sub.peer, sub.from, sub.to, sub.callID, cseq, remaining, true
+	return snapshot, remaining, true
 }
 
 func (r *subscriptionRegistry) isActive(event SubscribeEvent) bool {
@@ -271,14 +276,14 @@ func (n *DeviceNotifier) ptr(p *atomic.Pointer[string]) string {
 // sendNotify sends one NOTIFY on the subscription dialog. Direction
 // mirrors the SUBSCRIBE: our From is the device, To is the subscriber.
 func (n *DeviceNotifier) sendNotify(event SubscribeEvent, body string) bool {
-	peer, subFrom, subTo, callID, cseq, remainingSecs, ok := n.registry.active(event)
+	sub, remainingSecs, ok := n.registry.active(event)
 	if !ok {
 		return false
 	}
 	// TCP/TLS-dialog subscription: the NOTIFY rides the connection the
 	// SUBSCRIBE arrived on (routed via the server's connection table).
 	var tcpPeer *net.TCPAddr
-	if tp, isTCP := peer.(*net.TCPAddr); isTCP {
+	if tp, isTCP := sub.peer.(*net.TCPAddr); isTCP {
 		tcpPeer = tp
 		if fn := n.tcpSend.Load(); fn == nil {
 			slog.Warn("gb28181: TCP subscription without a TCP send path — NOTIFY dropped", "event", event)
@@ -301,17 +306,17 @@ func (n *DeviceNotifier) sendNotify(event SubscribeEvent, body string) bool {
 		RequestURI: fmt.Sprintf("sip:%s@%s", deviceID, domain),
 		// NOTIFY direction: From = the device (the SUBSCRIBE's To), To =
 		// the platform subscriber (the SUBSCRIBE's From).
-		From:        subTo,
-		To:          subFrom,
-		CallID:      callID,
-		CSeq:        fmt.Sprintf("%d NOTIFY", cseq),
+		From:        sub.to,
+		To:          sub.from,
+		CallID:      sub.callID,
+		CSeq:        fmt.Sprintf("%d NOTIFY", sub.nextCSeq),
 		MaxForwards: "70",
 		Via:         fmt.Sprintf("SIP/2.0/UDP %s:%d;rport;branch=%s", localIP, *localPort, notifyBranch()),
 		ContentType: "Application/MANSCDP+xml",
 		Body:        body,
 		UserAgent:   UserAgent,
 		Headers: map[string]string{
-			"Event": string(event),
+			"Event": sub.eventHeader,
 			// The advertised expiry is the subscription's real remaining
 			// lifetime (was a hard-coded 3600), so a client watching the
 			// header knows when the subscription actually lapses.
@@ -328,14 +333,14 @@ func (n *DeviceNotifier) sendNotify(event SubscribeEvent, body string) bool {
 		}
 		return false
 	}
-	if udpPeer, isUDP := peer.(*net.UDPAddr); isUDP {
+	if udpPeer, isUDP := sub.peer.(*net.UDPAddr); isUDP {
 		if _, err := conn.WriteToUDP(msg.Serialize(), udpPeer); err != nil {
 			slog.Warn("gb28181: NOTIFY send failed", "event", event, "error", err)
 			return false
 		}
 		return true
 	}
-	slog.Warn("gb28181: NOTIFY peer of unknown transport", "event", event, "peer", peer.String())
+	slog.Warn("gb28181: NOTIFY peer of unknown transport", "event", event)
 	return false
 }
 
@@ -367,7 +372,7 @@ func parseSubscribeInterval(body string) int {
 // source also starts (or re-cadences) the periodic report loop on the
 // SUBSCRIBE's Interval (default 5s).
 func (s *Server) handleSubscribe(msg SipMessage, addr net.Addr) {
-	eventStr := msg.Headers["Event"]
+	eventStr, _, _ := strings.Cut(msg.Headers["Event"], ";")
 	if eventStr == "" || strings.EqualFold(strings.TrimSpace(eventStr), "presence") {
 		// Some platforms only carry the subject in the body's CmdType
 		// (the SUBSCRIBE body mirrors the MANSCDP form).
@@ -402,7 +407,7 @@ func (s *Server) handleSubscribe(msg SipMessage, addr net.Addr) {
 					cseqBase = uint32(n)
 				}
 			}
-			s.notifier.registry.upsert(event, expires, addr, msg.From, msg.To, msg.CallID, cseqBase)
+			s.notifier.registry.upsert(event, expires, addr, msg.From, msg.To, msg.CallID, msg.Headers["Event"], cseqBase)
 			slog.Info("gb28181: SUBSCRIBE booked", "event", eventStr, "expires", expires, "from", addr.String())
 
 			if event == EventMobilePosition {

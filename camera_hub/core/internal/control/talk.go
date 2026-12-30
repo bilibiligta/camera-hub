@@ -42,8 +42,9 @@ type TalkController struct {
 	config  model.SafetyConfig
 	control *ControlLock
 
-	mu     sync.Mutex
-	active map[string]*talkState
+	mu       sync.Mutex
+	active   map[string]*talkState
+	draining map[*talkState]chan struct{}
 }
 
 // NewTalkController 构造对讲控制器。
@@ -52,11 +53,12 @@ func NewTalkController(adapters map[string]protocol.Adapter, safety *SafetyState
 		control = &ControlLock{}
 	}
 	return &TalkController{
-		lookup:  func(id string) protocol.Adapter { return adapters[id] },
-		safety:  safety,
-		config:  config,
-		control: control,
-		active:  make(map[string]*talkState),
+		lookup:   func(id string) protocol.Adapter { return adapters[id] },
+		safety:   safety,
+		config:   config,
+		control:  control,
+		active:   make(map[string]*talkState),
+		draining: make(map[*talkState]chan struct{}),
 	}
 }
 
@@ -307,21 +309,33 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 		c.mu.Unlock()
 		return
 	}
+	closeDevice := c.detachLocked(id, st, false)
+	c.mu.Unlock()
+	if closeDevice {
+		c.finishStop(id, st)
+	}
+}
+
+// Called under c.mu. Only the caller that detaches the session may close it.
+func (c *TalkController) detachLocked(id string, st *talkState, force bool) bool {
 	// Normal release drains the final frame. Pending opens and recovery must
 	// stop immediately so they cannot re-establish a released channel.
-	if st.cancel != nil && (st.pending || st.reconnecting) {
+	if st.cancel != nil && (force || st.pending || st.reconnecting) {
 		st.cancel()
 		st.cancel = nil
 	}
 	if st.pending {
-		c.mu.Unlock()
-		return
+		return false
 	}
 	delete(c.active, id)
+	c.draining[st] = make(chan struct{})
 	if st.timer != nil {
 		st.timer.Stop()
 	}
-	c.mu.Unlock()
+	return true
+}
+
+func (c *TalkController) finishStop(id string, st *talkState) {
 	st.writeMu.Lock()
 	defer st.writeMu.Unlock()
 	endTalk(st.adapter)
@@ -331,24 +345,37 @@ func (c *TalkController) stopIfIdle(id string, expected *talkState, idle bool) {
 		diagnostics.RecordAction(diagnostics.ActionTalkStop)
 	}
 	c.control.releaseTalk(id, st.continuous)
+	c.mu.Lock()
+	close(c.draining[st])
+	delete(c.draining, st)
+	c.mu.Unlock()
 }
 
 func (c *TalkController) CancelDevice(id string) { c.stopInternal(id, nil) }
 
 func (c *TalkController) ForceStopAll() {
 	c.mu.Lock()
-	states := make(map[string]*talkState, len(c.active))
-	for id, st := range c.active {
-		states[id] = st
-		// Interrupt all devices before waiting for any one adapter to close.
+	// A normal release may already be waiting for the last frame. Keep that
+	// close owner, but interrupt its write and wait until it releases control.
+	wait := make([]<-chan struct{}, 0, len(c.draining))
+	for st, done := range c.draining {
 		if st.cancel != nil {
 			st.cancel()
-			st.cancel = nil
+		}
+		wait = append(wait, done)
+	}
+	states := make(map[string]*talkState, len(c.active))
+	for id, st := range c.active {
+		if c.detachLocked(id, st, true) {
+			states[id] = st
 		}
 	}
 	c.mu.Unlock()
 	for id, st := range states {
-		c.stopInternal(id, st)
+		c.finishStop(id, st)
+	}
+	for _, done := range wait {
+		<-done
 	}
 }
 

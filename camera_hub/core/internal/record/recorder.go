@@ -48,7 +48,7 @@ type recording struct {
 	prefix    string
 	ready     bool
 	takenOver bool      // 事件录像在定时窗口开始后继续写入，撤销原延录截止时间。
-	expired   bool      // 延录已到期，正在封口，不能续期或转为定时录像。
+	expired   bool      // 延录到期或已手动停止，正在封口，不能续期或转为定时录像。
 	deadline  time.Time // 由 Recorder.mu 保护，首帧后才开始计时。
 }
 
@@ -407,7 +407,7 @@ func (r *Recorder) start(ctx context.Context, id string, opts RecordOptions, kin
 
 func (r *Recorder) stopAfter(item *recording, duration time.Duration) {
 	r.mu.Lock()
-	if item.takenOver {
+	if item.takenOver || item.expired {
 		r.mu.Unlock()
 		return
 	}
@@ -610,14 +610,25 @@ func (r *Recorder) Stop(ctx context.Context, id string) error {
 	}
 	r.mu.Lock()
 	item := r.active[id]
-	// 手动停止定时录像后，本次时段内不再被定时任务立即拉起。
-	if item != nil && item.kind == "schedule" {
-		r.pausedUntil[id] = r.schedules[id].endOfWindow(time.Now())
+	// 窗口刚开始时，调度器可能尚未将事件任务接管。停录与接管在锁内
+	// 使用同一时刻判断，防止取消中的任务被接管，或封口后立即重启。
+	now := time.Now()
+	if item != nil && (item.kind == "schedule" || (item.kind == "motion" && r.allowedLocked(id, "schedule", now))) {
+		r.pausedUntil[id] = r.schedules[id].endOfWindow(now)
+		if item.kind == "motion" {
+			item.expired = true
+			item.deadline = time.Time{}
+		}
 	}
 	r.mu.Unlock()
 	if item != nil {
 		item.cancel()
-		<-item.done
+		// 请求超时只结束调用方等待。封口期间仍由原任务持有设备并保留原片。
+		select {
+		case <-item.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }

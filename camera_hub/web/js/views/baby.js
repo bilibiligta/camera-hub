@@ -108,7 +108,7 @@
         '<span class="lock-inline">' + CH.icon('lock') + '仅查看</span>') +
       '</div><div class="card-pad"><div class="analysis-status" id="algo-status" role="status">' + statusHTML() + '</div>' +
       '<div class="setting-row" style="padding-left:0;padding-right:0"><div class="setting-text"><strong>启用平台分析</strong>' +
-      '<p id="algo-priority">只勾选设备缺少的检测项。ONVIF、XM 订阅收到同类告警后暂停对应分析。</p></div>' +
+      '<p id="algo-priority">只勾选设备缺少的检测项。ONVIF、XM 收到同类告警后暂停对应分析。国标通道在有效订阅内收到移动告警后暂停同通道的移动检测。</p></div>' +
       u.switchHTML('algo-enabled', '启用', s.algorithmEnabled, '', disabled) + '</div>' +
       '<p id="algo-service" class="field-hint mt-3">' + serviceStatus() + '</p>' +
       '<div class="analysis-list" tabindex="0" aria-label="各摄像头检测项">' +

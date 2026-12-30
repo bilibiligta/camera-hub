@@ -39,6 +39,7 @@ type Registry struct {
 	detectors       map[string]Detector
 	enabled         bool
 	jobs            map[jobKey]*job
+	gbMotion        map[string]gbMotionProof
 	coverageChanged bool
 }
 
@@ -135,6 +136,7 @@ func (r *Registry) CloseAll() {
 	defer r.update.Unlock()
 	r.stopIf(func(jobKey, *job) bool { return true })
 	r.mu.Lock()
+	r.gbMotion = nil
 	detectors := make([]Detector, 0, len(r.detectors))
 	for _, detector := range r.detectors {
 		detectors = append(detectors, detector)

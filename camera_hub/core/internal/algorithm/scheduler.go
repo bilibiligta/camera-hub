@@ -82,6 +82,7 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 	r.update.Lock()
 	defer r.update.Unlock()
 	r.RefreshCoverage()
+	covered := r.gbMotionCoverage(inputs)
 	cfg = model.NormalizeAlgorithm(cfg)
 	local := r.Enabled() && cfg.Enabled
 	wanted := make(map[jobKey]jobSpec)
@@ -101,6 +102,9 @@ func (r *Registry) Sync(ctx context.Context, inputs map[string]Input, cfg model.
 		}
 		var video []string
 		for _, modelName := range cfg.ModelsFor(*d) {
+			if modelName == "local-motion" && covered[id] {
+				continue
+			}
 			if !model.RequiresAudio(modelName) {
 				if modelName == "local-motion" || os.Getenv("CAMERA_HUB_VISION_SOCKET") != "" {
 					video = append(video, modelName)
@@ -331,6 +335,7 @@ func (r *Registry) checkEpochLocked(j *job) bool {
 func (r *Registry) RefreshCoverage() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.expireGBMotionLocked()
 	for k, j := range r.jobs {
 		if k.kind == deviceEvents && len(j.observed) != 0 {
 			r.checkEpochLocked(j)
@@ -363,6 +368,10 @@ func (r *Registry) Coverage() (map[string][]model.EventType, map[string][]string
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	observed := make(map[string][]model.EventType)
+	r.expireGBMotionLocked()
+	for id := range r.gbMotion {
+		observed[id] = []model.EventType{model.EventMotion}
+	}
 	local := make(map[string][]string)
 	for k, j := range r.jobs {
 		if j.ctx.Err() != nil {

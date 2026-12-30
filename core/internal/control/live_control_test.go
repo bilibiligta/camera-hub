@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"camera-hub/internal/model"
@@ -170,6 +171,74 @@ func TestTalkPendingAndTimeout(t *testing.T) {
 	if a.stops.Load() != 1 {
 		t.Fatal("missing movement timeout")
 	}
+}
+
+func TestForceStopInterruptsDrainingFrame(t *testing.T) {
+	ctx, a, talk, _ := liveControls(t, 3000)
+	a.writeStarted, a.writeRelease = make(chan struct{}), make(chan struct{})
+	defer close(a.writeRelease)
+	if err := talk.Start(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	go func() { written <- talk.WriteAudio(ctx, "test", make([]byte, 160)) }()
+	<-a.writeStarted
+	stopped := make(chan error, 1)
+	go func() { stopped <- talk.Stop(ctx, "test") }()
+	for deadline := time.Now().Add(time.Second); talk.Status("test").Active && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if talk.Status("test").Active || len(stopped) != 0 {
+		t.Fatal("normal stop did not drain the frame")
+	}
+	talk.safety.StopAll()
+	talk.ForceStopAll()
+	if a.ends.Load() != 1 || !talk.control.TryAcquire() {
+		t.Fatal("safety stop missed the draining session")
+	}
+	talk.control.Release()
+	if !errors.Is(<-written, context.Canceled) || <-stopped != nil {
+		t.Fatal("draining write was not interrupted cleanly")
+	}
+}
+
+type blockedCloseAdapter struct {
+	*liveAdapter
+	release <-chan struct{}
+}
+
+func (a *blockedCloseAdapter) Talk(ctx context.Context, on bool) error {
+	if !on {
+		<-a.release
+	}
+	return a.liveAdapter.Talk(ctx, on)
+}
+
+func TestForceStopRevokesWholeBroadcastBeforeClosing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, talk, _ := liveControls(t, 3000)
+		release := make(chan struct{})
+		sources := make(map[string]protocol.Adapter)
+		talk.SetLookup(func(id string) protocol.Adapter { return sources[id] })
+		for _, id := range []string{"first", "second"} {
+			a := &liveAdapter{stubAdapter: &stubAdapter{device: &model.Device{ID: id, Enabled: true, Capabilities: model.Capabilities{Talk: true}}}}
+			sources[id] = &blockedCloseAdapter{liveAdapter: a, release: release}
+			if err := talk.StartBroadcast(ctx, id); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() { talk.ForceStopAll(); close(done) }()
+		synctest.Wait()
+		for id := range sources {
+			if err := talk.WriteAudio(ctx, id, make([]byte, 160)); !errors.Is(err, model.ErrDisabled) {
+				t.Error("late frame accepted during forced shutdown")
+			}
+		}
+		close(release)
+		<-done
+	})
 }
 
 func TestTalkStopWaitsForInFlightAudioWithoutHoldingControllerMutex(t *testing.T) {

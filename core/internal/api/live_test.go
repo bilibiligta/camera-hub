@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"camera-hub/internal/algorithm"
 	"camera-hub/internal/model"
 	"camera-hub/internal/protocol"
 )
@@ -121,6 +122,38 @@ type leasePlatform struct {
 	protocol.GBPlatform
 	calls  atomic.Int32
 	source string
+}
+
+type alarmLeasePlatform struct {
+	leasePlatform
+	accepted time.Time
+}
+
+func (p *alarmLeasePlatform) AlarmAcceptedAt(string) time.Time { return p.accepted }
+
+func TestGBMotionProofOnlyFromMatchedChannel(t *testing.T) {
+	p := &alarmLeasePlatform{accepted: time.Now().Add(-time.Second)}
+	cfg := model.DeviceConfig{ID: "hall", Protocol: model.ProtocolGB28181, GB28181DeviceID: "parent", GB28181Channel: "video", Enabled: true}
+	a := protocol.NewGB28181Adapter(cfg, nil, nil)
+	a.SetPlatform(p)
+	h := &Hub{events: make(chan model.Event, 1), algorithms: algorithm.NewRegistry(nil),
+		configs: map[string]model.DeviceConfig{"hall": cfg}, adapters: map[string]protocol.Adapter{"hall": a}}
+	check := func(channel, kind string, at time.Time, want bool) {
+		t.Helper()
+		h.Emit(model.Event{Type: model.EventGB28181Alarm, DeviceID: "parent", Timestamp: at,
+			Data: map[string]any{"channel_id": channel, "native_type": kind}})
+		<-h.events
+		observed, _ := h.algorithms.Coverage()
+		if (len(observed["hall"]) > 0) != want || p.calls.Load() != 0 {
+			t.Fatal("invalid native coverage or unexpected media request")
+		}
+	}
+	check("unknown", "motion", time.Now(), false)
+	check("video", "human", time.Now(), false)
+	check("video", "motion", p.accepted.Add(-time.Second), false)
+	check("video", "motion", time.Now(), true)
+	p.accepted = time.Time{}
+	check("video", "motion", time.Now(), false)
 }
 
 func (p *leasePlatform) SourceURL(context.Context, string) (string, error) {

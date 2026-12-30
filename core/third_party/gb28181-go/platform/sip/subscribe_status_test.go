@@ -10,6 +10,17 @@ import (
 	"github.com/mickeyzzc/gb28181-go/manscdp"
 )
 
+func TestSubscriptionFromHost(t *testing.T) {
+	const host = "localhost"
+	const domain = "3402000000"
+	if subscriptionFromHost(manscdp.CmdAlarm, domain, host) != domain ||
+		subscriptionFromHost(manscdp.CmdCatalog, domain, host) != host ||
+		subscriptionFromHost(manscdp.CmdAlarm, "custom@abc", host) != host ||
+		subscriptionFromHost(manscdp.CmdAlarm, "123", host) != host {
+		t.Fatal("unexpected subscription identity domain")
+	}
+}
+
 func TestAlarmSubscriptionGenerations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{cfg: Config{Enabled: true}, subscriptions: make(map[string]*gbSubscription)}

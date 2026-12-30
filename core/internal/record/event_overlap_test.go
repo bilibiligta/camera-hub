@@ -166,6 +166,66 @@ func TestPostOnlySchedulePriority(t *testing.T) {
 	})
 }
 
+func TestPostOnlyStopAcrossScheduleHandoff(t *testing.T) {
+	for _, mode := range []string{"before", "after", "continuous"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, _, admin := testRecorder(t)
+				if err := r.safety.SetAutomation(admin, true); err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				s := Schedule{Enabled: true, Days: Weekdays{int(now.Weekday())}, Start: now.Format("15:04"), End: now.Add(time.Minute).Format("15:04")}
+				if mode == "continuous" {
+					s = Schedule{Enabled: true, Continuous: true}
+				}
+				r.schedules["test"] = s
+				ctx, cancel := context.WithCancel(t.Context())
+				item := &recording{kind: "motion", ready: true, cancel: cancel, done: make(chan struct{})}
+				r.active["test"] = item
+				defer r.finish("test", item, nil)
+				r.stopAfter(item, time.Hour)
+				if mode == "after" {
+					r.reconcile(t.Context(), now)
+				}
+				result := make(chan error, 1)
+				request, stop := context.WithTimeout(admin, time.Second)
+				defer stop()
+				go func() { result <- r.Stop(request, "test") }()
+				synctest.Wait()
+				if ctx.Err() == nil || r.allowedLocked("test", "schedule", now) || r.allowedLocked("test", "motion", now) {
+					t.Error("stop did not pause the current recording window")
+				}
+				r.reconcile(t.Context(), now)
+				if mode != "after" && item.takenOver {
+					t.Error("a cancelled event was promoted to scheduled recording")
+				}
+				r.stopAfter(item, time.Hour) // late first-frame callback
+				if !item.deadline.IsZero() {
+					t.Error("late first frame restored a cancelled deadline")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				select {
+				case err := <-result:
+					if err != context.DeadlineExceeded {
+						t.Errorf("wrong request result while sealing: %v", err)
+					}
+				default:
+					t.Error("stop kept waiting for a slow remux after request expiry")
+				}
+				nextKind := "motion"
+				if s.Continuous {
+					nextKind = "schedule"
+				}
+				if r.active["test"] != item || !r.allowedLocked("test", nextKind, s.endOfWindow(now)) {
+					t.Error("lost ownership during sealing or failed to resume after pause")
+				}
+			})
+		})
+	}
+}
+
 func TestPostOnlyTail(t *testing.T) {
 	for _, kind := range []string{"motion", "manual", "schedule"} {
 		t.Run(kind, func(t *testing.T) {
