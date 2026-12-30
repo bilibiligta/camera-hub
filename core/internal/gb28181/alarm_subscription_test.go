@@ -86,8 +86,9 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 	resp.StatusCode = 403
 	cam.send(resp)
 	check("retrying", "403")
-	// An authenticated REGISTER should retry immediately, without waiting
-	// for the rejected transaction's backoff or losing the catalog.
+	check("retrying", "重新注册或离线恢复")
+	// An authenticated REGISTER should start a fresh transaction even
+	// though the plain 403 stopped periodic retries.
 	cam.registerWithOnlineCount(1)
 	resub := next()
 	check("connecting", "等待")

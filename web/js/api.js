@@ -207,11 +207,12 @@
     return response;
   }
 
-  async function replaySignal(recordingId, sdp, caller) {
+  async function replaySignal(recordingId, sdp, caller, offset) {
     if (typeof recordingId !== 'string' || !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\.mp4$/i.test(recordingId) || recordingId.includes('..')) {
       throw apiError('无效的录像文件', 400);
     }
-    return postSDP(apiURL(ENDPOINTS.recordingsDelete(recordingId) + '/webrtc'), sdp, caller);
+    var seek = Number.isFinite(offset) && offset > 0 ? '?offset_ms=' + Math.floor(offset * 1000) : '';
+    return postSDP(apiURL(ENDPOINTS.recordingsDelete(recordingId) + '/webrtc' + seek), sdp, caller);
   }
 
   async function postSDP(url, sdp, caller) {

@@ -25,9 +25,10 @@ type Limiter interface {
 }
 
 type PreviewOptions struct {
-	Transcode bool
-	Bitrate   string
-	Limiter   Limiter
+	ReplayOffset time.Duration
+	Transcode    bool
+	Bitrate      string
+	Limiter      Limiter
 }
 
 func codec(f format.Format) webrtc.RTPCodecCapability {

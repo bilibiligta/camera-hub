@@ -279,6 +279,18 @@ test('recorded audio is available on manual playback without autoplay', async()=
   } finally {dialog.close();}
   assert.equal(attached[1].closed,true);
   assert.equal(audio.at(-1),false);
+  assert.equal(attached[0].recordingOffset,undefined);
+  compat.disabled=false;
+  page.CH.replayEvent(clips()[0].ID, 8.5);
+  await new Promise(resolve=>setImmediate(resolve));
+  try {
+    video.duration=20;
+    video.onloadedmetadata();
+    assert.equal(video.currentTime,8.5);
+    compat.onclick();
+    assert.equal(attached[2].recordingOffset,8.5);
+    assert.equal(attached[2].recordingId,clips()[0].ID);
+  } finally { dialog.close(); }
 });
 
 test('recording keeps its own master switch without exposing an automation switch',()=>{

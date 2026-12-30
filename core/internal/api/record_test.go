@@ -107,7 +107,14 @@ func TestRecordingBrowserReplay(t *testing.T) {
 			if err := cmd.Run(); err != nil {
 				t.Fatal(err)
 			}
-			receiveEmbeddedAV(t, server, token, "/api/v1/recordings/test/"+tc.name+"/webrtc")
+			path := "/api/v1/recordings/test/" + tc.name + "/webrtc"
+			receiveEmbeddedAV(t, server, token, path)
+			receiveEmbeddedAV(t, server, token, path+"?offset_ms=1250")
+			for _, q := range []string{"-1", "0.5", "86400001", "100&offset_ms=200", ""} {
+				if result := doRequest(t, server, "POST", path+"?offset_ms="+q, "Bearer "+token, ""); result.Code != 400 {
+					t.Fatalf("invalid seek status %d", result.Code)
+				}
+			}
 		})
 	}
 	if hits.Load() != 0 {

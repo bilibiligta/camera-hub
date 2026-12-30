@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,6 +28,18 @@ type onvifOutputConfig struct {
 	OutputLevel *int32
 	// Do not discard vendor extensions when writing a whole configuration.
 	Other []struct{} `xml:",any"`
+	Attrs []xml.Attr `xml:",any,attr"`
+}
+
+func (c *onvifOutputConfig) writable() bool {
+	// Namespace declarations do not change the output. An unrecognised
+	// vendor attribute, like an extra child, could be lost on a full SET.
+	for _, attr := range c.Attrs {
+		if attr.Name.Space != "xmlns" && !(attr.Name.Space == "" && attr.Name.Local == "xmlns") {
+			return false
+		}
+	}
+	return len(c.Other) == 0
 }
 
 type onvifOutputOptions struct {
@@ -57,13 +70,13 @@ func (a *ONVIFAdapter) SpeakerVolume(ctx context.Context, level *int32, canWrite
 		return v, err
 	}
 	sel := selectONVIFProfiles(profiles.Profiles, a.profile, a.device.Capabilities.PTZ, a.device.ONVIFLowPreview && a.profile != "@low")
-	var token string
+	var token, output string
 	for _, p := range profiles.Profiles {
-		if sel.main != "" && p.Token == sel.main && p.AudioOutput != nil {
-			if token != "" {
+		if sel.main != "" && p.Token == sel.main {
+			if token != "" || len(p.AudioOutput) != 1 || strings.TrimSpace(p.AudioOutput[0].Token) == "" {
 				return v, model.ErrUnsupported
 			}
-			token = p.AudioOutput.Token
+			token, output = p.AudioOutput[0].Token, p.AudioOutput[0].OutputToken
 		}
 	}
 	if strings.TrimSpace(token) == "" {
@@ -74,16 +87,23 @@ func (a *ONVIFAdapter) SpeakerVolume(ctx context.Context, level *int32, canWrite
 	if err != nil {
 		return v, err
 	}
-	c := cfg.OutputConfig
-	if c == nil || c.Token != token || c.Name == nil || c.UseCount == nil || c.OutputLevel == nil || strings.TrimSpace(c.OutputToken) == "" || len(c.Other) != 0 {
+	if len(cfg.OutputConfig) != 1 {
 		return v, model.ErrUnsupported
 	}
-	options, err := call("GetAudioOutputConfigurationOptions", arg)
+	c := cfg.OutputConfig[0]
+	if c.Token != token || c.Name == nil || c.UseCount == nil || c.OutputLevel == nil ||
+		strings.TrimSpace(c.OutputToken) == "" || (output != "" && c.OutputToken != output) {
+		return v, model.ErrUnsupported
+	}
+	options, err := call("GetAudioOutputConfigurationOptions", arg+"<trt:ProfileToken>"+xmlEscape(sel.main)+"</trt:ProfileToken>")
 	if err != nil {
 		return v, err
 	}
-	o := options.OutputOptions
-	if o == nil || !slices.Contains(o.Tokens, c.OutputToken) || o.Min == nil || o.Max == nil || *o.Min >= *o.Max || *c.OutputLevel < *o.Min || *c.OutputLevel > *o.Max {
+	if len(options.OutputOptions) != 1 {
+		return v, model.ErrUnsupported
+	}
+	o := options.OutputOptions[0]
+	if !slices.Contains(o.Tokens, c.OutputToken) || o.Min == nil || o.Max == nil || *o.Min >= *o.Max || *c.OutputLevel < *o.Min || *c.OutputLevel > *o.Max {
 		return v, model.ErrUnsupported
 	}
 	v = SpeakerVolume{Level: *c.OutputLevel, Min: *o.Min, Max: *o.Max}
@@ -92,6 +112,9 @@ func (a *ONVIFAdapter) SpeakerVolume(ctx context.Context, level *int32, canWrite
 	}
 	if *level < v.Min || *level > v.Max {
 		return v, ErrSpeakerRange
+	}
+	if !c.writable() {
+		return v, model.ErrUnsupported
 	}
 	if canWrite == nil || !canWrite() {
 		return v, model.ErrDisabled
@@ -109,8 +132,13 @@ func (a *ONVIFAdapter) SpeakerVolume(ctx context.Context, level *int32, canWrite
 	if err != nil {
 		return v, err
 	}
-	readback := confirmed.OutputConfig
-	if readback == nil || readback.Token != token || readback.OutputToken != c.OutputToken || readback.OutputLevel == nil || *readback.OutputLevel != *level {
+	if len(confirmed.OutputConfig) != 1 {
+		return v, errors.New("设备未确认喇叭音量")
+	}
+	readback := confirmed.OutputConfig[0]
+	if readback.Token != token || readback.OutputToken != c.OutputToken || readback.OutputLevel == nil || *readback.OutputLevel != *level ||
+		readback.Name == nil || *readback.Name != *c.Name ||
+		(readback.SendPrimacy == nil) != (c.SendPrimacy == nil) || (c.SendPrimacy != nil && *readback.SendPrimacy != *c.SendPrimacy) {
 		return v, errors.New("设备未确认喇叭音量")
 	}
 	v.Level = *readback.OutputLevel

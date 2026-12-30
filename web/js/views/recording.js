@@ -543,13 +543,13 @@
         sound.hidden = true;
       }
       try {
-        player = CH.WebRTCPlayer.attach({container:stage, recordingId:id,
+        player = CH.WebRTCPlayer.attach({container:stage, recordingId:id, recordingOffset:offset,
           deviceId:'recording:' + id.split('/')[0], autoRecover:false,
           onStatus:function (state) {
             if (!dialog.open) return;
             if (state === 'error') failed();
             if (state === 'live') {
-              text.textContent = '兼容播放中';
+              text.textContent = offset > 0 ? '兼容播放中，已定位到告警附近的关键帧' : '兼容播放中';
               sound.hidden = false;
             }
           }});

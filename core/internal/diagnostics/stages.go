@@ -25,9 +25,17 @@ const (
 	BroadcastOpen
 	ScheduledOpen
 	XiaomiReconnect
+	ReplayOffer
+	ReplaySeekOffer
+	SpeakerRead
+	SpeakerWrite
 )
 
 var stageNames = [...]struct{ area, label string }{
+	ReplayOffer:     {"webrtc", "兼容回放 · 协商 SDP"},
+	ReplaySeekOffer: {"webrtc", "告警定位回放 · 协商 SDP"},
+	SpeakerRead:     {"broadcast", "设备喇叭 · 读取输出能力与范围"},
+	SpeakerWrite:    {"broadcast", "设备喇叭 · 设置并回读音量"},
 	HTTPInput:       {"media", "HTTP 预览 · 获取媒体源"},
 	HTTPProbe:       {"media", "HTTP 预览 · 探测视频编码"},
 	HTTPRemux:       {"media", "HTTP 预览 · 原码流封装初始化"},

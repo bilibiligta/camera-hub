@@ -59,6 +59,14 @@ func conversionInput(src string, file *os.File, opts PreviewOptions, video, audi
 		args = append(args, "-vaapi_device", "/dev/dri/renderD128")
 	}
 	if file != nil {
+		if opts.ReplayOffset > 0 {
+			// Seek on the already opened descriptor. Preserve the preceding GOP
+			// and its audio together when packet-copying video.
+			args = append(args, "-ss", strconv.FormatFloat(opts.ReplayOffset.Seconds(), 'f', 3, 64))
+			if !encodeVideo {
+				args = append(args, "-noaccurate_seek")
+			}
+		}
 		args = append(args, "-re", "-protocol_whitelist", "fd", "-i", "fd:")
 	} else {
 		tracks := "video+audio"
@@ -216,9 +224,9 @@ func recordingInput(file *os.File, opts PreviewOptions) (*Input, error) {
 }
 
 // Replay owns file after entry. Start playback when ICE connects, not while the client is gathering candidates.
-func Replay(ctx, life context.Context, file *os.File, offer []byte, limit Limiter) ([]byte, error) {
+func Replay(ctx, life context.Context, file *os.File, offer []byte, limit Limiter, offset time.Duration) ([]byte, error) {
 	raw := strings.ToLower(string(offer))
-	input, err := recordingInput(file, PreviewOptions{Transcode: !strings.Contains(raw, "h265/"), Limiter: limit})
+	input, err := recordingInput(file, PreviewOptions{ReplayOffset: offset, Transcode: !strings.Contains(raw, "h265/"), Limiter: limit})
 	if err != nil {
 		file.Close()
 		return nil, err

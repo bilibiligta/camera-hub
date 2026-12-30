@@ -61,7 +61,13 @@ func (s *Server) handleSpeakerVolume(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	stage := diagnostics.SpeakerRead
+	if body.Level != nil {
+		stage = diagnostics.SpeakerWrite
+	}
+	start := time.Now()
 	volume, err := camera.SpeakerVolume(ctx, body.Level, canWrite)
+	diagnostics.RecordStage(stage, start, err)
 	switch {
 	case err == nil:
 		if body.Level != nil {

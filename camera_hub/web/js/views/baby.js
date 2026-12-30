@@ -32,7 +32,7 @@
 
   function report(d) {
     var s = CH.store.state.settings, id = d.ID;
-    var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[s.eventSubscriptions?.[id]];
+    var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'等待重试'}[s.eventSubscriptions?.[id]];
     var parts = [];
     if (phase) parts.push(phase);
     else if (d.Protocol === 'gb28181') parts.push('国标平台接收告警');

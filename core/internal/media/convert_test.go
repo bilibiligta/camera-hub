@@ -158,3 +158,38 @@ func TestReplayLocalMP4RTP(t *testing.T) {
 		}
 	}
 }
+
+func TestEventSeekFragmentedReplay(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "event.mp4")
+	args := []string{"-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-c:a", "aac", "-c:v", "libx264", "-threads", "1", "-t", "6", "-g", "10", "-bf", "0", "-sc_threshold", "0", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", path}
+	if err := exec.CommandContext(ctx, "ffmpeg", args...).Run(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	input, err := recordingInput(f, PreviewOptions{ReplayOffset: 4300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.release()
+	var frames, sound atomic.Int32
+	err = input.Run(ctx, func(m *description.Media, p *rtp.Packet) {
+		if m.Type == description.MediaTypeVideo && p.Marker {
+			frames.Add(1)
+		}
+		if m.Type == description.MediaTypeAudio {
+			sound.Add(1)
+		}
+	})
+	if err != nil || frames.Load() < 16 || frames.Load() > 22 || sound.Load() < 75 || sound.Load() > 115 {
+		t.Fatalf("seek failed: %v frames=%d audio=%d", err, frames.Load(), sound.Load())
+	}
+}

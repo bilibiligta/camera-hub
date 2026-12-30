@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/ghettovoice/gosip/sip"
 	"github.com/mickeyzzc/gb28181-go/manscdp"
+	"github.com/mickeyzzc/gb28181-go/platform"
 )
 
 func TestSubscriptionFromHost(t *testing.T) {
@@ -28,7 +30,11 @@ func TestAlarmRejectionHints(t *testing.T) {
 		headers []string
 		want    string
 	}{
-		{"plain", 403, nil, "设备拒绝告警订阅（SIP 403）"},
+		{"plain", 403, nil, "设备拒绝告警订阅（SIP 403），设备重新注册或离线恢复后再试"},
+		{"forbiddenChallenge", 403, []string{"WWW-Authenticate"}, "设备拒绝告警订阅（SIP 403），应答含认证挑战"},
+		{"forbiddenProxy", 403, []string{"Proxy-Authenticate"}, "设备拒绝告警订阅（SIP 403），应答含认证挑战"},
+		{"forbiddenMinimum", 403, []string{"Min-Expires"}, "设备拒绝告警订阅（SIP 403），应答含最短订阅期限"},
+		{"temporary", 503, nil, "设备拒绝告警订阅（SIP 503）"},
 		{"challenge", 401, []string{"www-authenticate"}, "设备拒绝告警订阅（SIP 401），应答含认证挑战"},
 		{"proxy", 407, []string{"Proxy-Authenticate"}, "设备拒绝告警订阅（SIP 407），应答含认证挑战"},
 		{"minimum", 423, []string{"Min-Expires"}, "设备拒绝告警订阅（SIP 423），应答含最短订阅期限"},
@@ -47,8 +53,30 @@ func TestAlarmRejectionHints(t *testing.T) {
 			if detail != tc.want || (tc.code != 200 && phase != "retrying") {
 				t.Fatal("unexpected or unsafe subscription diagnostic")
 			}
+			if sub.refreshAt.IsZero() != (tc.code == 403 && len(tc.headers) == 0) {
+				t.Fatal("unexpected retry policy")
+			}
 		})
 	}
+}
+
+func TestAlarmForbiddenWaitsForReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		devices := platform.NewDeviceManager(time.Hour)
+		devices.Register(&platform.Device{ID: "local", NetAddr: "127.0.0.1:5060"})
+		sub := &gbSubscription{subject: manscdp.CmdAlarm, deviceID: "local", phase: "connecting", retired: make(chan struct{})}
+		s := &Server{cfg: Config{Enabled: true}, deviceMgr: devices, subscriptions: map[string]*gbSubscription{"local|Alarm": sub}}
+		s.finishSubscription(sub, sip.NewResponse("", "SIP/2.0", 403, "", nil, "", nil), "")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.subscribeLoop(ctx)
+		synctest.Wait()
+		time.Sleep(3 * subRetryDelay)
+		synctest.Wait()
+		if s.subscriptions["local|Alarm"] != sub || !s.AlarmAcceptedAt("local").IsZero() {
+			t.Fatal("forbidden subscription was retried or granted coverage")
+		}
+	})
 }
 
 func TestAlarmSubscriptionGenerations(t *testing.T) {

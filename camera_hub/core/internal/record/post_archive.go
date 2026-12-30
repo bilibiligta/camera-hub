@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -42,6 +43,15 @@ func postArgs(args []string) []string {
 	// 写出视频会让前一段的 AAC 跟进下一段。保留 FFmpeg 有界的 10 秒交织窗口。
 	if i := slices.Index(args, "-max_interleave_delta"); i >= 0 {
 		args[i+1] = "10000000"
+		// HTTP TS 源批量到达的 AAC PES 可落后视频 12–14 秒。默认 10 秒
+		// 会被解复用器当作时钟跳变，错移两轨。只对带音频的长事件扩至
+		// 19 秒，仍由 FFmpeg 修正 20 秒级跳变，不影响 RTSP 与普通录像。
+		if input := slices.Index(args, "-i"); input >= 0 && input+1 < len(args) {
+			src := args[input+1]
+			if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+				args = slices.Insert(args, input, "-dts_delta_threshold", "19")
+			}
+		}
 	}
 	// stdout 仍用于视频帧进度。stderr 只输出已封口清单，禁用诊断文本。
 	// B 帧的解码时间可能为负。不要让分片器把首段整体后移并虚增 CSV 时长。

@@ -36,6 +36,8 @@ test('model imports, password changes and recording playback remain on authentic
   await assert.rejects(api.replaySignal('../file.mp4','sdp'));
   await api.replaySignal('cam/clip.mp4','sdp');
   assert.equal(calls[3].url,'/api/v1/recordings/cam/clip.mp4/webrtc');
+  await api.replaySignal('cam/clip.mp4','sdp',undefined,8.5);
+  assert.equal(calls[4].url,'/api/v1/recordings/cam/clip.mp4/webrtc?offset_ms=8500');
   for(const call of calls) assert.ok(call.opts.headers.Authorization);
 });
 

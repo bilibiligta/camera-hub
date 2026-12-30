@@ -196,11 +196,19 @@ func (s *Server) finishSubscription(sub *gbSubscription, resp sip.Response, deta
 		sub.detail = fmt.Sprintf("设备拒绝告警订阅（SIP %d）", code)
 		// Report header presence only. Never include the peer's reason,
 		// challenge parameters, expiry value or response body in diagnostics.
-		if len(resp.GetHeaders("WWW-Authenticate")) != 0 || len(resp.GetHeaders("Proxy-Authenticate")) != 0 {
+		challenge := len(resp.GetHeaders("WWW-Authenticate")) != 0 || len(resp.GetHeaders("Proxy-Authenticate")) != 0
+		minExpires := len(resp.GetHeaders("Min-Expires")) != 0
+		if challenge {
 			sub.detail += "，应答含认证挑战"
 		}
-		if len(resp.GetHeaders("Min-Expires")) != 0 {
+		if minExpires {
 			sub.detail += "，应答含最短订阅期限"
+		}
+		// RFC 3261 §21.4.4: don't repeat an unchanged forbidden request.
+		// Keep the subject so REGISTER or OFF -> OK can start a new one.
+		if sub.subject == manscdp.CmdAlarm && code == 403 && !challenge && !minExpires {
+			sub.refreshAt = time.Time{}
+			sub.detail += "，设备重新注册或离线恢复后再试"
 		}
 		return
 	}

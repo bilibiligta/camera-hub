@@ -8,6 +8,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -362,6 +363,15 @@ func (s *Server) handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
 
 // 管理界面和嵌入接口分别完成鉴权后，共用文件校验与按需回放。
 func (s *Server) openRecordingReplay(w http.ResponseWriter, r *http.Request, id, name string) {
+	var offset time.Duration
+	if values, ok := r.URL.Query()["offset_ms"]; ok {
+		ms, err := strconv.ParseUint(values[0], 10, 32)
+		if err != nil || len(values) != 1 || ms > 86400000 {
+			writeError(w, http.StatusBadRequest, errors.New("录像定位时间无效"))
+			return
+		}
+		offset = time.Duration(ms) * time.Millisecond
+	}
 	recorder := s.hub.Recorder()
 	dir := recorder.Config().Dir
 	if recorder.IsWriting(dir, id, name) {
@@ -388,12 +398,21 @@ func (s *Server) openRecordingReplay(w http.ResponseWriter, r *http.Request, id,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	response, err := media.Replay(ctx, life, file, offer, s.hub.transcodeLimiter)
+	stage := diagnostics.ReplayOffer
+	if offset > 0 {
+		stage = diagnostics.ReplaySeekOffer
+	}
+	started := time.Now()
+	response, err := media.Replay(ctx, life, file, offer, s.hub.transcodeLimiter, offset)
+	if err == nil && (len(response) == 0 || len(response) > maxSDP) {
+		err = media.ErrFormat
+	}
+	diagnostics.RecordStage(stage, started, err)
 	if errors.Is(err, media.ErrBudget) {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return
 	}
-	if err != nil || len(response) == 0 || len(response) > maxSDP {
+	if err != nil {
 		writeError(w, http.StatusBadGateway, errors.New("录像回放协商失败，请检查录像编码与文件完整性"))
 		return
 	}

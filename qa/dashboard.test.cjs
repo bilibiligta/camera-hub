@@ -312,7 +312,7 @@ test('按设备选择补充能力，声明、上报和本地调度互相独立',
   assert.match(b.html, /门口 &lt;一&gt;/);
   assert.match(b.html, /设备声明.*人形/);
   assert.match(b.html, /原生已收到.*移动/);
-  assert.match(b.html, /重试中/);
+  assert.match(b.html, /等待重试/);
   assert.doesNotMatch(b.html, /原生已收到 移动侦测、人形/);
   settings.native_observed.two = ['sound'];
   settings.local_scheduled = {};
@@ -664,7 +664,7 @@ test('设备订阅状态独立刷新，不打断已选筛选条件', async () =>
   const source = b.el('events-source');
   source.value='local';
   source.fire('change');
-  for (const [phase,label] of [['retrying','重试中'],['subscribed','已订阅'],['idle','未订阅']]) {
+  for (const [phase,label] of [['retrying','等待重试'],['subscribed','已订阅'],['idle','未订阅']]) {
     b.algorithm.subscriptions = {one:phase};
     await b.poll();
     assert.ok(b.el('events-observed').innerHTML.includes(label));

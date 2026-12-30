@@ -422,7 +422,7 @@
         if (!active()) return;
         signalController = typeof AbortController === 'function' ? new AbortController() : null;
         var pending = opts.recordingId
-          ? CH.api.replaySignal(opts.recordingId, sdp, signalController && signalController.signal)
+          ? CH.api.replaySignal(opts.recordingId, sdp, signalController && signalController.signal, opts.recordingOffset)
           : CH.api.webrtcSignal(deviceId, sdp, opts.gbChannel, opts.profile, signalController && signalController.signal, opts.archiveIndex, opts.archiveStart);
         signaling = true;
         var answerSDP = await pending;

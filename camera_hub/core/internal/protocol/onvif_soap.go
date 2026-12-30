@@ -26,8 +26,9 @@ const (
 )
 
 type onvifProfile struct {
-	AudioOutput *struct {
-		Token string `xml:"token,attr"`
+	AudioOutput []struct {
+		Token       string `xml:"token,attr"`
+		OutputToken string
 	} `xml:"Extension>AudioOutputConfiguration"`
 	Token  string `xml:"token,attr"`
 	Source string `xml:"VideoSourceConfiguration>SourceToken"`
@@ -40,8 +41,8 @@ type onvifProfile struct {
 
 // 按元素本地名解析，兼容不同厂商使用的前缀。
 type onvifResponse struct {
-	OutputConfig  *onvifOutputConfig  `xml:"Configuration"`
-	OutputOptions *onvifOutputOptions `xml:"Options"`
+	OutputConfig  []onvifOutputConfig  `xml:"Configuration"`
+	OutputOptions []onvifOutputOptions `xml:"Options"`
 	XMLName       xml.Name
 	TopicSet      eventTopics
 	Summary       *struct {

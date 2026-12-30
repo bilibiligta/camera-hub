@@ -90,7 +90,7 @@
       var topics = (state.settings.eventTopics || {})[device.ID];
       var declared = Array.isArray(topics) ? topics.map(function (kind) { return CH.store.eventType(kind)?.label; }).filter(Boolean) : [];
       var status = (state.settings.eventSubscriptions || {})[device.ID];
-      var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'重试中'}[status];
+      var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'等待重试'}[status];
       if (phase && state.settings.eventSubscriptionErrors?.[device.ID]) phase += ' · ' + state.settings.eventSubscriptionErrors[device.ID];
       var epoch = state.settings.eventSubscriptionEpochs?.[device.ID];
       if (phase && Number.isInteger(epoch) && epoch > 0) phase += ' · 本次连接已重订 ' + epoch + ' 次';
