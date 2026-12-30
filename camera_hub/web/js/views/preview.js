@@ -553,6 +553,7 @@
     }
     function disconnect() {
       clearTimeout(view.fallbackTimer);
+      view.pendingFallback = null;
       stopControls('playback');
       view.generation++;
       if (view.player) view.player.dispose();
@@ -573,7 +574,9 @@
       view.http = useHTTP;
       if (transport) transport.title = (useHTTP ? '当前使用网页兼容' : '当前使用 WebRTC') + ' · 可切换连接方式';
       function tryHTTP() {
-        if (generation !== view.generation || !current(view) || view.userStopped || document.hidden || view.state === 'live') return;
+        if (generation !== view.generation || !current(view) || view.userStopped || view.state === 'live' || !device().Enabled) return;
+        // 后台不新建媒体连接，返回前台后仍须核对当前设备和播放器代次。
+        if (document.hidden) { view.pendingFallback = tryHTTP; return; }
         connect(true);
       }
       var automatic = canHTTP && mode === 'auto' && !useHTTP;
@@ -584,9 +587,11 @@
         onStatus: function (state,detail) {
           if (generation !== view.generation || !current(view)) return;
           playerStatus(view, state);
-          if (state === 'live' || state === 'closed') clearTimeout(view.fallbackTimer);
-          if (state === 'error' && automatic) {
+          if (state === 'live' || state === 'closed' || state === 'error') {
             clearTimeout(view.fallbackTimer);
+            view.pendingFallback = null;
+          }
+          if (state === 'error' && automatic) {
             if (!/认证失败|授权|没有权限|HTTP 40[13]|转码已满/.test(detail || '')) view.fallbackTimer = setTimeout(tryHTTP,0);
           }
           if (useHTTP && retry) {
@@ -703,6 +708,11 @@
   });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) stopControls('hidden');
+    else if (preview?.pendingFallback) {
+      var resume = preview.pendingFallback;
+      preview.pendingFallback = null;
+      resume();
+    }
     refreshControls();
   });
   CH.store.subscribe('ptz-stop', function () {

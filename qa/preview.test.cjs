@@ -251,6 +251,50 @@ test('自动模式只在未收到首帧时切换一次，停播和登录失效�
   }
 });
 
+test('后台超时或普通错误回到前台后仅切换一次兼容预览', () => {
+  for (const reason of ['timeout', 'error']) {
+    const b = browser({http:true});
+    b.document.hidden = true;
+    b.document.fire('visibilitychange');
+    if (reason === 'error') b.players[0].onStatus('error', '实时画面协商失败');
+    b.advance(reason === 'error' ? 1 : 13000);
+    assert.equal(b.players.length, 1);
+    b.document.hidden = false;
+    b.document.fire('visibilitychange');
+    b.document.fire('visibilitychange');
+    b.advance(26000);
+    assert.equal(b.players.length, 2, reason);
+    assert.equal(b.players[0].closed, 1);
+    assert.equal(b.players[1].http, true);
+    b.leave();
+  }
+});
+
+test('后台待切换的兼容预览在恢复、停播、换设备、离开或鉴权失败时作废', () => {
+  for (const action of ['live', 'stop', 'change', 'sub', 'leave', 'HTTP 401', 'HTTP 403', '摄像头认证失败', '兼容转码已满']) {
+    const b = browser({http:true});
+    b.document.hidden = true;
+    b.document.fire('visibilitychange');
+    b.advance(13000);
+    if (action === 'live') {
+      b.live();
+      b.players[0].onStatus('connecting');
+    }
+    else if (action === 'stop') b.el('preview-toggle').fire('click');
+    else if (action === 'change') b.change('two');
+    else if (action === 'sub') b.el('sub').fire('click');
+    else if (action === 'leave') b.leave();
+    else b.players[0].onStatus('error', action);
+    b.document.hidden = false;
+    b.document.fire('visibilitychange');
+    b.advance(1000);
+    assert.equal(b.players.length, ['change', 'sub'].includes(action) ? 2 : 1, action);
+    assert.ok(!b.players.some(p => p.http), action);
+    if (action === 'change') assert.equal(b.players[1].deviceId, 'two');
+    b.leave();
+  }
+});
+
 test('手动停止后重新播放仍启用断流恢复，停止期间不重建连接', () => {
   const b = browser();
   assert.equal(b.players[0].autoRecover,true);
