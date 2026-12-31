@@ -134,3 +134,16 @@ test('recording changes use one partial update and preserve unrelated settings',
   assert.equal(calls.length,2);
   assert.deepEqual(JSON.parse(calls[1].opts.body),{recording_path:'/share/archive',record:{days:6,max_gb:24}});
 });
+
+test('告警录像取帧只传事件定位参数且不使用浏览器缓存', async () => {
+  const {api,calls,respond}=client();
+  const e={DeviceID:'cam',Type:'motion',Timestamp:'2026-01-01T08:00:00+08:00'};
+  respond(()=>new Response(new Uint8Array([1]),{headers:{'Content-Type':'image/jpeg'}}));
+  await api.eventImage(e,undefined,true);
+  assert.equal(calls[0].url,'/api/v1/event-media?kind=frame&device_id=cam&type=motion&at=2026-01-01T08%3A00%3A00%2B08%3A00');
+  assert.equal(calls[0].opts.cache,'no-store');
+  assert.equal(calls[0].opts.redirect,'error');
+  assert.ok(calls[0].opts.headers.Authorization);
+  respond(()=>new Response('no',{status:429}));
+  await assert.rejects(api.eventImage(e,undefined,true),e=>e.status===429);
+});

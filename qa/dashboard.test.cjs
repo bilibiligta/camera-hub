@@ -402,6 +402,36 @@ test('告警字段转义，通道零正常显示，筛选器和规则切换不�
   assert.deepEqual(b.errors, []);
 });
 
+test('告警截图缺失时只在点击后取录像帧，不触发回放', async () => {
+  const calls = [];
+  const b = await browser('events', {api: {
+    async eventImage(e, signal, archive) { calls.push(!!archive); if (!archive) throw {status:404}; return new Blob(['fixture']); },
+    async eventRecording(e) { calls.push(e.Type); return {name:'clip.mp4',offset:8.5}; }
+  }});
+  const thumb = {setAttribute(){},replaceChildren(img) { this.image = img; }};
+  const row = {isConnected:true, dataset:{eventRow:'0'}, querySelector:s=>s==='img'?thumb.image:thumb};
+  const select = b.document.querySelectorAll;
+  b.document.querySelectorAll = s => s === '#events-feed [data-event-row]' ? [row] : select(s);
+  let zoom;
+  b.document.createElement = tag => tag === 'img' ? {cloneNode(){return {src:this.src};}} : {
+    querySelector(){return {};}, appendChild(img){this.image=img;}, showModal(){this.open=true;},close(){this.open=false;}
+  };
+  b.document.body = {appendChild(dialog){zoom=dialog;}};
+  b.events = [{...event('human',{source:'onvif'}),timestamp:new Date(Date.now()-60000).toISOString()}];
+  await b.poll();
+  await flush();
+  assert.equal(thumb.textContent,'录像取帧');
+  assert.deepEqual(calls,[false]);
+  const click = b.el('events-feed').listeners.click;
+  await click({target:{closest:s=>s==='.event-shot'?thumb:row}});
+  assert.equal(zoom.open,true);
+  assert.equal(zoom.image.src,thumb.image.src);
+  assert.deepEqual(calls,[false,true]);
+  await click({target:{closest:s=>s==='.event-shot'?thumb:row}});
+  assert.deepEqual(calls,[false,true]);
+  b.go('overview');
+});
+
 test('事件中心按实时告警加载图片，放大与按时段回放互不触发，离页撤销请求', async () => {
   const calls = [];
   const b = await browser('events', {api: {

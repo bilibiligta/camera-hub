@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"camera-hub/internal/record"
 	"context"
 	"encoding/json"
 	"image/jpeg"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -204,7 +206,8 @@ func (s *Server) handleEventMedia(w http.ResponseWriter, r *http.Request) {
 	stamp, err := time.Parse(time.RFC3339Nano, q.Get("at"))
 	e := model.Event{DeviceID: q.Get("device_id"), Type: model.EventType(q.Get("type")), Timestamp: stamp}
 	image := q.Get("kind") == "image"
-	if err != nil || !validDeviceID.MatchString(e.DeviceID) || !e.Type.Known() || (!image && q.Get("kind") != "recording") {
+	frame := q.Get("kind") == "frame"
+	if err != nil || !validDeviceID.MatchString(e.DeviceID) || !e.Type.Known() || (!image && !frame && q.Get("kind") != "recording") {
 		writeError(w, http.StatusBadRequest, model.ErrUnsupported)
 		return
 	}
@@ -223,9 +226,50 @@ func (s *Server) handleEventMedia(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 		return
 	}
-	name, offset, ok := s.hub.Recorder().EventRecording(e.DeviceID, stamp)
+	// Only an explicit request may start an archive decoder. Do not touch the
+	// camera, extend thumbnail retention or accept a client-provided file path.
+	if frame {
+		if time.Since(stamp) > imageLifetime {
+			handleError(w, model.ErrNotFound)
+			return
+		}
+		if !s.archiveFrame.CompareAndSwap(false, true) {
+			writeError(w, 429, errSnapshot)
+			return
+		}
+		defer s.archiveFrame.Store(false)
+	}
+	recorder := s.hub.Recorder()
+	dir := recorder.Config().Dir
+	name, offset, ok := recorder.EventRecording(e.DeviceID, stamp)
 	if !ok {
 		handleError(w, model.ErrNotFound)
+		return
+	}
+	if frame {
+		if dir != recorder.Config().Dir || recorder.IsWriting(dir, e.DeviceID, name) {
+			handleError(w, model.ErrNotFound)
+			return
+		}
+		file, err := record.OpenRecording(dir, e.DeviceID, name)
+		if err != nil {
+			handleError(w, model.ErrNotFound)
+			return
+		}
+		defer file.Close()
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		jpegData, err := thumbnailJPEG(ctx, file, "-ss", strconv.FormatFloat(offset.Seconds(), 'f', 6, 64), "-protocol_whitelist", "fd", "-i", "fd:")
+		if err != nil || ctx.Err() != nil {
+			handleError(w, model.ErrNotFound)
+			return
+		}
+		if _, err := store.media(e, false); err != nil || !s.auth.sessionActive(r.Header.Get("Authorization")) || dir != recorder.Config().Dir {
+			handleError(w, model.ErrNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(jpegData)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "offset": offset.Seconds()})

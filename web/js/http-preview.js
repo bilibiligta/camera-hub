@@ -104,15 +104,30 @@
           buffer.removeEventListener('updateend', complete);
           buffer.removeEventListener('error', complete);
           buffer.removeEventListener('abort', complete);
-          if (event && event.type !== 'updateend') reject(new Error('MSE'));
+          if (event && event.type !== 'updateend') reject(event.cause || new Error('MSE'));
           else resolve();
         }
         pending = complete;
         buffer.addEventListener('updateend', complete);
         buffer.addEventListener('error', complete);
         buffer.addEventListener('abort', complete);
-        try { action(); } catch (_) { complete({type:'error'}); }
+        try { action(); } catch (err) { complete({type:'error',cause:err}); }
       });
+    }
+
+    async function append(data) {
+      function write() { buffer.appendBuffer(data); }
+      try {
+        await update(write);
+      } catch (err) {
+        // 同步配额拒绝不会接收本块。仅裁剪已播放的历史，等待完成后原块重试一次。
+        if (closed || err?.name !== 'QuotaExceededError') throw err;
+        var end = video.currentTime - 8;
+        var ranges = buffer.buffered;
+        if (!Number.isFinite(end) || !ranges.length || end <= ranges.start(0)) throw err;
+        await update(function () { buffer.remove(0, end); });
+        if (!closed) await update(write);
+      }
     }
 
     async function open() {
@@ -141,7 +156,7 @@
           if (chunk.done) { finish(failure); return; }
           if (!chunk.value.byteLength) continue;
           bytes += chunk.value.byteLength;
-          await update(function () { buffer.appendBuffer(chunk.value); });
+          await append(chunk.value);
           if (closed) return;
           var ranges = buffer.buffered;
           if (!ranges.length) continue;

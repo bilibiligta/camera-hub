@@ -286,10 +286,10 @@
       '&type=' + encodeURIComponent(e.Type) + '&at=' + encodeURIComponent(e.Timestamp);
   }
 
-  async function eventImage(e, signal) {
+  async function eventImage(e, signal, fromArchive) {
     var token = getToken();
     if (!token) throw apiError('请先登录', 401);
-    var res = await fetch(apiURL(eventMediaPath(e, 'image')), {
+    var res = await fetch(apiURL(eventMediaPath(e, fromArchive ? 'frame' : 'image')), {
       headers: {Authorization: 'Bearer ' + token}, mode: 'same-origin', credentials: 'same-origin',
       cache: 'no-store', redirect: 'error', signal: signal
     });

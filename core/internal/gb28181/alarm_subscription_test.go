@@ -1,11 +1,13 @@
 package gb28181
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"camera-hub/internal/model"
 	"github.com/mickeyzzc/gb28181-go/device"
 	"github.com/mickeyzzc/gb28181-go/manscdp"
 )
@@ -87,6 +89,27 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 	cam.send(resp)
 	check("retrying", "403")
 	check("retrying", "重新注册或离线恢复")
+	// A rejected subscription must not discard spontaneous native alarms.
+	// Receiving one event must not grant a lease for future events either.
+	for i, method := range []string{"MESSAGE", "NOTIFY"} {
+		msg := cam.request(method)
+		msg.ContentType = "Application/MANSCDP+xml"
+		desc := []string{"Office motion", "Entrance motion detected near vendor"}[i]
+		msg.Body = fmt.Sprintf(`<Notify><CmdType>Alarm</CmdType><SN>%d</SN><DeviceID>%s</DeviceID><AlarmMethod>5</AlarmMethod><AlarmDescription>%s</AlarmDescription><Info><AlarmType>2</AlarmType></Info></Notify>`, i+10, testChannel, desc)
+		cam.send(msg)
+		if res := cam.wait("", ""); res.StatusCode != 200 || res.CallID != msg.CallID {
+			t.Fatalf("%s alarm not acknowledged after subscription rejection", method)
+		}
+		select {
+		case evt := <-cam.sink.events:
+			if evt.Data["native_type"] != string(model.EventMotion) || evt.Data["source"] != "gb28181" || evt.Data["channel_id"] != testChannel {
+				t.Errorf("%s lost native motion category after subscription rejection", method)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s alarm not delivered", method)
+		}
+		check("retrying", "403")
+	}
 	// An authenticated REGISTER should start a fresh transaction even
 	// though the plain 403 stopped periodic retries.
 	cam.registerWithOnlineCount(1)

@@ -24,14 +24,15 @@ import (
 // Server 提供 REST API 与 Web UI 静态资源。
 // 所有 /api/v1 接口强制鉴权；所有写操作额外要求管理员角色与人工会话上下文。
 type Server struct {
-	httpViewers atomic.Int32
-	snapshots   snapshotCache
-	gbPrefs     *gbPreferences
-	discovering atomic.Bool
-	speaking    atomic.Bool
-	hub         *Hub
-	auth        *Authenticator
-	staticDir   string
+	httpViewers  atomic.Int32
+	archiveFrame atomic.Bool
+	snapshots    snapshotCache
+	gbPrefs      *gbPreferences
+	discovering  atomic.Bool
+	speaking     atomic.Bool
+	hub          *Hub
+	auth         *Authenticator
+	staticDir    string
 	// xiaomiPTZ 是小米云台代理；执行器只在人工会话下动作，复用与 PTZController 相同的安全约束。
 	xiaomiPTZ *XiaomiPTZProxy
 	// embedTokens 管理外部自动化（HA 等）使用的专用嵌入令牌。

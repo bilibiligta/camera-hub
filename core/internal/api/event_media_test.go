@@ -51,7 +51,7 @@ func TestEventMediaFromAlarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"image", "recording"} {
+	for _, kind := range []string{"image", "recording", "frame"} {
 		if w := doRequest(t, s, "GET", path+"&kind="+kind, "Bearer "+token, ""); w.Code != http.StatusForbidden {
 			t.Fatal("event-only account gained media access")
 		}
@@ -87,6 +87,45 @@ func TestEventMediaFromAlarm(t *testing.T) {
 	if json.Unmarshal(w.Body.Bytes(), &ref) != nil || ref.Name != name || ref.Offset < 8 || ref.Offset >= 9 {
 		t.Fatalf("wrong event recording offset: %d", w.Code)
 	}
+	// A separate archived event without a live frame must never substitute
+	// the current RTSP feed. The clip is black for 4s and white thereafter.
+	older := now.Add(-time.Minute).Truncate(time.Second)
+	missed := model.Event{DeviceID: "shot", Type: model.EventMotion, Timestamp: older}
+	db := s.hub.historyStore()
+	if err := db.append(missed); err != nil {
+		t.Fatal(err)
+	}
+	oldName := older.Local().Add(-5*time.Second).Format("20060102_150405") + "_ABCDEFGHIJKL_000000.mp4"
+	file := filepath.Join(folder, oldName)
+	makeClip := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:size=64x64:rate=2:duration=8,drawbox=color=white:t=fill:enable='gte(t,4)'", "-threads", "1", "-c:v", "libx264", file)
+	if err := makeClip.Run(); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := path
+	path = "/api/v1/event-media?device_id=shot&type=motion&at=" + url.QueryEscape(older.Format(time.RFC3339Nano))
+	if get("image") != 404 {
+		t.Fatal("missing shot should have no live image")
+	}
+	s.archiveFrame.Store(true)
+	if get("frame") != 429 {
+		t.Fatal("duplicate decode")
+	}
+	s.archiveFrame.Store(false)
+	result := doRequest(t, s, "GET", path+"&kind=frame", hdr, "")
+	img, err := jpeg.Decode(result.Body)
+	if result.Code != 200 || err != nil || result.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("missing frame: %d", result.Code)
+	}
+	if r, _, _, _ := img.At(20, 20).RGBA(); r < 60000 {
+		t.Fatal("expected second half of archive")
+	}
+	if get("image") != 404 {
+		t.Fatal("archive frame should not be persisted")
+	}
+	if os.Remove(file) != nil || get("frame") != 404 {
+		t.Fatal("substituted live image after removal")
+	}
+	path = oldPath
 	if err := os.Remove(filepath.Join(folder, name)); err != nil {
 		t.Fatal(err)
 	}

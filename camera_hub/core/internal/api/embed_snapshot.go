@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -171,12 +172,23 @@ func captureThumbnail(ctx context.Context, src string) ([]byte, error) {
 	if err != nil || u.Scheme != "rtsp" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errSnapshot
 	}
+	return thumbnailJPEG(ctx, nil, "-rtsp_transport", "tcp", "-timeout", "6000000", "-allowed_media_types", "video", "-analyzeduration", "500000", "-probesize", "524288", "-i", src)
+}
+
+func thumbnailJPEG(ctx context.Context, file *os.File, input ...string) ([]byte, error) {
 	process, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(process, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
-		"-rtsp_transport", "tcp", "-timeout", "6000000", "-allowed_media_types", "video", "-analyzeduration", "500000", "-probesize", "524288",
-		"-i", src, "-an", "-frames:v", "1", "-vf", "scale=w='min(640,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease",
-		"-threads", "1", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "pipe:1")
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1"}
+	args = append(args, input...)
+	args = append(args, "-an", "-frames:v", "1", "-vf", "scale=w='min(640,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease", "-threads", "1", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "pipe:1")
+	cmd := exec.CommandContext(process, "ffmpeg", args...)
+	cmd.Stdin = file
+	cmd.Env = []string{}
+	for _, k := range []string{"PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"} {
+		if v, ok := os.LookupEnv(k); ok {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	pipe, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return nil, errSnapshot

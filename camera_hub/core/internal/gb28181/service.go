@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -570,15 +571,25 @@ func (s *Service) registrarURL(streamName string) string {
 	return s.registrar.StreamURL(streamName)
 }
 
+// 英文结束标记可能用下划线分隔，或连写为 MotionDetectionEnded 等。
+// 不能按任意子串匹配，否则 Office、vendor 等场所描述也会被当成 off、end。
+var videoAlarmEnd = regexp.MustCompile(`(?i)(^|[^a-z])` +
+	`(video|motion|detect(ion)?|alarm|event|status|state|tamper|intrusion|linecross|loiter)*` +
+	`(clear(ed|ing)?|reset(ting)?|restor(e[ds]?|ation|ing)|recover(ed|y|ing)?|inactive|false|off(line)?|` +
+	`stop(ped|ping)?|end(ed|ing|s)?|leav(es?|ing)|exit(ed|ing)?|cancel(l?ed|lation|l?ing)?)` +
+	`(alarm|event|status|state)?($|[^a-z])`)
+
 // GB/T 28181-2022 A.2.5.3 的单次视频告警，不推断持续状态或目标身份。
 // 描述只用于排除解除通知，不用关键字猜测事件类型。
 func nativeVideoAlarm(a gbsip.GB28181AlarmEvent) model.EventType {
 	if a.VideoAlarmType == "" || strings.TrimSpace(a.AlarmMethod) != "5" {
 		return ""
 	}
-	desc := strings.ToLower(a.AlarmDescription)
-	for _, end := range []string{"解除", "恢复", "复位", "结束", "取消", "离开", "消除", "停止", "clear", "reset", "restor", "recover", "inactive", "false", "off", "stop", "end", "leave", "exit", "cancel"} {
-		if strings.Contains(desc, end) {
+	if videoAlarmEnd.MatchString(a.AlarmDescription) {
+		return ""
+	}
+	for _, end := range []string{"解除", "恢复", "复位", "结束", "取消", "离开", "消除", "停止"} {
+		if strings.Contains(a.AlarmDescription, end) {
 			return ""
 		}
 	}

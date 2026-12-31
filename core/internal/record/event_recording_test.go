@@ -45,3 +45,91 @@ func TestEventRecordingUsesSegmentTimeline(t *testing.T) {
 		t.Fatal("exposed unsealed segment")
 	}
 }
+
+func TestEventRecordingAfterRetention(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	for _, format := range []string{"mp4", "fragmented"} {
+		t.Run(format, func(t *testing.T) {
+			r, _, _ := testRecorder(t)
+			dir, err := prepareDirectory(r.Config().Dir, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now().Truncate(time.Second).Add(-time.Hour)
+			prefix := start.Format("20060102_150405") + "_ABCDEFGHIJKL_"
+			args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=64x64:rate=4:duration=20", "-c:v", "libx264", "-g", "4", "-bf", "0", "-f", "segment", "-segment_time", "10", "-reset_timestamps", "1"}
+			if format == "fragmented" {
+				args = append(args, "-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof")
+			}
+			cmd := exec.CommandContext(t.Context(), "ffmpeg", append(args, prefix+"%06d.mp4")...)
+			cmd.Dir, cmd.Env = dir, recordEnv()
+			if err := cmd.Run(); err != nil {
+				t.Fatal(err)
+			}
+			first, second := prefix+"000000.mp4", prefix+"000001.mp4"
+			stamp := func(name string, sec int) {
+				at := start.Add(time.Duration(sec) * time.Second)
+				if err := os.Chtimes(filepath.Join(dir, name), at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stamp(first, 10)
+			stamp(second, 25)
+			if _, _, ok := r.EventRecording("test", start.Add(21*time.Second)); ok {
+				t.Error("late seal extended video beyond the last frame")
+			}
+			stamp(second, 20)
+			last, err := os.Stat(filepath.Join(dir, second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyRetention(dir, 0, last.Size()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, first)); !os.IsNotExist(err) {
+				t.Fatal("first segment was not removed")
+			}
+			for _, sec := range []int{9, 10, 16, 20, 21} {
+				name, offset, ok := r.EventRecording("test", start.Add(time.Duration(sec)*time.Second))
+				want := sec >= 10 && sec < 20
+				if ok != want || (ok && (name != second || offset != time.Duration(sec-10)*time.Second)) {
+					t.Errorf("wrong mapping after retention at %ds: matched=%v offset=%v", sec, ok, offset)
+				}
+			}
+			if err := os.Truncate(filepath.Join(dir, second), last.Size()-16); err != nil {
+				t.Fatal(err)
+			}
+			stamp(second, 20)
+			if _, _, ok := r.EventRecording("test", start.Add(16*time.Second)); ok {
+				t.Fatal("matched a damaged recording")
+			}
+		})
+	}
+}
+
+func TestEventRecordingIgnoresAudioTail(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires FFmpeg")
+	}
+	r, _, _ := testRecorder(t)
+	dir, err := prepareDirectory(r.Config().Dir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Truncate(time.Second).Add(-time.Minute)
+	name := start.Format("20060102_150405") + "_ABCDEFGHIJKL_000000.mp4"
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=64x64:rate=4:duration=5",
+		"-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=9", "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", name)
+	cmd.Dir, cmd.Env = dir, recordEnv()
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := r.EventRecording("test", start.Add(4*time.Second)); !ok {
+		t.Fatal("video missing")
+	}
+	if _, _, ok := r.EventRecording("test", start.Add(6*time.Second)); ok {
+		t.Fatal("matched only an audio tail")
+	}
+}

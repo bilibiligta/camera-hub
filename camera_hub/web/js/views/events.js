@@ -148,6 +148,7 @@
       item.ready = CH.api.eventImage(e, signal).then(function(blob) {
         if (!signal.aborted && token === CH.api.getToken() && images.get(key) === item) item.url = URL.createObjectURL(blob);
       }).catch(function(err) {
+        item.missing = err.status === 404 && Date.now() - Date.parse(e.Timestamp) < 7 * 86400000;
         // The event can arrive over SSE before its frame has been committed.
         if (err.status === 404 && Math.abs(Date.now() - Date.parse(e.Timestamp)) < 6000) {
           setTimeout(function() {
@@ -159,11 +160,21 @@
       });
     }
     item.ready.then(function() {
-      if (!item.url || !row.isConnected || signal.aborted || token !== CH.api.getToken()) return;
+      if (!row.isConnected || signal.aborted || token !== CH.api.getToken() || images.get(key) !== item) return;
+      if (!item.url) {
+        if (item.missing) {
+          var missing = row.querySelector('.event-shot');
+          missing.textContent = '录像取帧';
+          missing.title = '无告警截图，点击从已完成的录像提取';
+          missing.setAttribute('aria-label', missing.title);
+          missing.disabled = false;
+        }
+        return;
+      }
       var button = row.querySelector('.event-shot');
       var img = document.createElement('img');
       img.src = item.url;
-      img.alt = '告警截图';
+      img.alt = item.archive ? '告警时段录像画面' : '告警截图';
       button.replaceChildren(img);
       button.disabled = false;
       button.title = '点击放大';
@@ -188,11 +199,39 @@
     var id = ++replayRequest;
     if (ev.target.closest('.event-shot')) {
       var image = row.querySelector('img');
-      if (!image) return;
+      if (!image) {
+        var key = JSON.stringify([e.DeviceID, e.Type, e.Timestamp]);
+        var item = images.get(key), button = row.querySelector('.event-shot');
+        if (!item?.missing || item.loading) return;
+        item.loading = true;
+        button.textContent = '读取中…';
+        try {
+          var blob = await CH.api.eventImage(e, signal, true);
+          if (!row.isConnected || signal.aborted || token !== CH.api.getToken() || images.get(key) !== item) return;
+          item.url = URL.createObjectURL(blob);
+          item.missing = false;
+          item.archive = true;
+          image = document.createElement('img');
+          image.src = item.url;
+          image.alt = '告警时段录像画面';
+          button.replaceChildren(image);
+          button.title = '放大录像画面';
+          button.setAttribute('aria-label', button.title);
+          if (id !== replayRequest) return;
+        } catch (err) {
+          if (!signal.aborted && id === replayRequest && token === CH.api.getToken()) {
+            u.toast(err.status === 429 ? '正在读取其他录像，请稍后重试。' : '暂时无法取帧，请确认该时段的录像已完成且未清理。', 'warn');
+          }
+          return;
+        } finally {
+          item.loading = false;
+          if (!item.url && row.isConnected) button.textContent = '录像取帧';
+        }
+      }
       var dialog = document.createElement('dialog');
       dialog.className = 'card card-pad event-zoom';
       dialog.innerHTML = '<div class="row-between"><strong>告警截图</strong><button class="button" type="button">关闭</button></div>';
-      dialog.querySelector('strong').textContent += ' · ' + u.fmtDateTime(e.Timestamp);
+      dialog.querySelector('strong').textContent = (image.alt || '告警截图') + ' · ' + u.fmtDateTime(e.Timestamp);
       dialog.appendChild(image.cloneNode());
       dialog.querySelector('button').onclick = function() { dialog.close(); };
       dialog.onclose = function() { dialog.remove(); };

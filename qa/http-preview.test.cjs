@@ -170,6 +170,55 @@ test('serializes arbitrary HTTP chunks, catches up and trims before reading more
   assert.equal(p.states.at(-1)[0],'closed');
 });
 
+test('MSE quota pressure trims played history and retries the same chunk once before reading more',async()=>{
+  const p=setup();
+  await p.open();
+  p.video.currentTime=12;
+  p.sb.buffered={length:1,start:()=>0,end:()=>13};
+  const append=p.sb.appendBuffer;
+  const attempts=[];
+  p.sb.appendBuffer=function(chunk){
+    attempts.push(chunk);
+    if(attempts.length===1)throw new DOMException('full','QuotaExceededError');
+    append.call(this,chunk);
+  };
+  await p.feed(64);
+  assert.deepEqual(p.trims,[[0,4]]);
+  assert.equal(p.reader.count,1);
+  assert.equal(attempts.length,1);
+  p.sb.finish();await flush();
+  assert.equal(attempts.length,2);
+  assert.equal(attempts[0],attempts[1]);
+  assert.equal(p.reader.count,1);
+  p.sb.finish();await flush();
+  assert.equal(p.reader.count,2);
+  assert.ok(!p.reader.cancelled);
+  p.player.dispose();
+});
+
+test('MSE quota retry is bounded, skips unsafe trims and respects disposal',async()=>{
+  for(const mode of ['full','short','dispose','other']){
+    const p=setup();
+    await p.open();
+    p.video.currentTime=mode==='short'?7:12;
+    p.sb.buffered={length:1,start:()=>0,end:()=>13};
+    let attempts=0;
+    p.sb.appendBuffer=()=>{
+      attempts++;
+      throw new DOMException('synthetic-marker',mode==='other'?'InvalidStateError':'QuotaExceededError');
+    };
+    await p.feed(64);
+    if(mode==='dispose')p.player.dispose();
+    p.sb.finish();await flush();
+    assert.equal(attempts,mode==='full'?2:1,mode);
+    assert.equal(p.trims.length,mode==='short'||mode==='other'?0:1,mode);
+    assert.equal(p.reader.count,1);
+    assert.ok(p.reader.cancelled && p.reader.unlocked && p.source.released);
+    assert.equal(p.states.at(-1)[0],mode==='dispose'?'closed':'error');
+    assert.doesNotMatch(JSON.stringify(p.states),/synthetic-marker/);
+  }
+});
+
 test('Safari managed media and pagehide during append release pending work',async()=>{
   const p=setup({safari:true,codecs:'video/mp4; codecs="avc1.640028"'});
   await p.open();
