@@ -1743,7 +1743,7 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 	case manscdp.Alarm:
 		// Some firmwares deliver alarms as MESSAGE instead of NOTIFY —
 		// route both into the same pipeline.
-		s.handleAlarm(p)
+		s.handleAlarm(req, p)
 	case manscdp.UploadSnapShotFinished:
 		slog.Info("gb28181: snapshot finished notify", "device", p.DeviceID,
 			"session", p.SessionID, "files", len(p.SnapShotList))

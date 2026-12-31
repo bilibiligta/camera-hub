@@ -195,13 +195,21 @@ func (s *Server) handleEmbedDevices(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	scope := s.embedTokens.deviceScope(tokenID)
-	out := make([]*model.Device, 0)
+	scope, features, valid := s.embedTokens.deviceGrants(tokenID)
+	if !valid {
+		writeError(w, http.StatusUnauthorized, errors.New(embedResultMessage(embedCheckBadToken)))
+		return
+	}
+	type grantedDevice struct {
+		*model.Device
+		GrantedFeatures []string `json:"granted_features"`
+	}
+	out := make([]grantedDevice, 0)
 	for _, device := range s.hub.Devices() {
 		if !deviceAllowed(scope, device.ID) {
 			continue
 		}
-		out = append(out, device)
+		out = append(out, grantedDevice{device, features})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -471,7 +479,11 @@ type embedRecordingView struct {
 // handleEmbedRecordings 返回指定设备的录像文件列表（只读取，不受安全停影响）。
 // 先按令牌设备范围鉴权，再按录像记录的 DeviceID 二次过滤，防止路径猜测越权。
 func (s *Server) handleEmbedRecordings(w http.ResponseWriter, r *http.Request, id, tokenID string) {
-	scope := s.embedTokens.deviceScope(tokenID)
+	scope, _, valid := s.embedTokens.deviceGrants(tokenID)
+	if !valid {
+		writeError(w, http.StatusUnauthorized, errors.New(embedResultMessage(embedCheckBadToken)))
+		return
+	}
 	if !deviceAllowed(scope, id) {
 		writeError(w, http.StatusForbidden, errors.New(embedResultMessage(embedCheckDeviceDenied)))
 		return
@@ -536,7 +548,11 @@ func embedRecordingStreamName(deviceID, name string) string {
 // handleEmbedRecordingPlay 在 record 授权范围内打开已完成的普通录像。
 // GET 只返回相对信令入口。POST 用已打开的本机文件建立单独回放，不向媒体服务注册文件。
 func (s *Server) handleEmbedRecordingPlay(w http.ResponseWriter, r *http.Request, deviceID, name, tokenID string) {
-	scope := s.embedTokens.deviceScope(tokenID)
+	scope, _, valid := s.embedTokens.deviceGrants(tokenID)
+	if !valid {
+		writeError(w, http.StatusUnauthorized, errors.New(embedResultMessage(embedCheckBadToken)))
+		return
+	}
 	if !deviceAllowed(scope, deviceID) {
 		writeError(w, http.StatusForbidden, errors.New(embedResultMessage(embedCheckDeviceDenied)))
 		return
@@ -574,7 +590,11 @@ func (s *Server) handleEmbedEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	scope := s.embedTokens.deviceScope(tokenID)
+	scope, _, valid := s.embedTokens.deviceGrants(tokenID)
+	if !valid {
+		writeError(w, http.StatusUnauthorized, errors.New(embedResultMessage(embedCheckBadToken)))
+		return
+	}
 	out := make([]model.Event, 0)
 	for _, event := range s.hub.RecentEvents() {
 		if !deviceAllowed(scope, event.DeviceID) {

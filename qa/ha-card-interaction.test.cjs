@@ -493,6 +493,55 @@ test('原生设备缺少单帧图时，取消预览后在内存保留缩小的�
   s.disconnect();
 });
 
+test('四格配置三路时不生成空白格，只读授权逐路隐藏写入控件', async () => {
+  const s=setup({layout:4,device_ids:['c1','c2','c3']});
+  assert.equal(s.role('grid').children.length,3);
+  for (const id of ['c1','c2','c3']) s.hass.states['camera.'+id].attributes.granted_features=['live','record','algo','alarm'];
+  s.hass.states['switch.analysis']={entity_id:'switch.analysis',state:'off',attributes:{device_id:'c1',camera_hub_kind:'analysis_control'}};
+  s.update();
+  s.tiles()[0].click();await flush();
+  assert.equal(s.offers().length,1);
+  assert.equal(s.role('ptz').hidden,true);
+  assert.equal(s.role('talk').hidden,true);
+  assert.equal(s.role('record').hidden,false);
+  assert.equal(s.role('algo-type').textContent,'event1');
+  for(const button of s.card.querySelectorAll('[data-control]')){
+    assert.equal(button.hidden,true);
+    button.click();
+  }
+  s.action('talk').fire('pointerdown');
+  s.card.querySelector('[data-direction="up"]').fire('pointerdown');
+  s.action('refresh-recordings').click();await flush();
+  assert.deepEqual(s.services.map(c=>c.name),['play_recordings']);
+  assert.equal(s.mics.length,0);
+  s.disconnect();
+});
+
+test('撤销单路授权会清除静态图和过期操作，保留另一路播放及获准告警', async()=>{
+  const s=setup(pair);
+  s.action('multi').click();
+  s.tiles()[0].click();await flush();
+  s.tiles()[1].click();await flush();
+  const stale=s.card.querySelector('[data-control="record_control"]').onclick;
+  s.hass.states['camera.c2'].attributes.granted_features=['alarm'];
+  s.update();await flush();
+  assert.equal(s.active().length,1);
+  assert.equal(s.tiles()[1].querySelector('img').hidden,true);
+  s.tiles()[1].click();await flush();
+  assert.equal(s.offers().length,2);
+  assert.equal(s.role('record').hidden,true);
+  assert.equal(s.role('algo').hidden,true);
+  assert.equal(s.role('algo-type').textContent,'');
+  assert.match(s.role('alarm-count').textContent,/2/);
+  stale();
+  s.action('refresh-recordings').click();
+  assert.equal(s.services.length,0);
+  assert.equal(s.action('stop-all').hidden,false);
+  s.action('stop-all').click();
+  assert.equal(s.active().length,0);
+  s.disconnect();
+});
+
 test('明确无媒体权限时不申请预览和麦克风，撤销权限时停止已开启媒体', async () => {
   const s = setup(pair);
   s.tiles()[0].click(); await flush();
@@ -505,6 +554,11 @@ test('明确无媒体权限时不申请预览和麦克风，撤销权限时停�
   s.action('talk').fire('pointerdown'); await flush();
   assert.equal(s.mics.length,1);
   assert.equal(s.peers.length,1);
+  assert.equal(s.role('ptz').hidden,true);
+  assert.equal(s.role('record').hidden,true);
+  assert.equal(s.action('multi').hidden,true);
+  s.action('refresh-recordings').click();
+  assert.equal(s.services.length,0);
   assert.match(s.role('alarm-count').textContent,/2/);
   s.disconnect();
 });

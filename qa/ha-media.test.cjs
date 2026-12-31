@@ -3,6 +3,11 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
+test('HA config flow manifest parses directly as UTF-8 without BOM', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../custom_components/camera_hub/manifest.json'), 'utf8'));
+  assert.equal(manifest.domain, 'camera_hub');
+  assert.equal(manifest.config_flow, true);
+});
 const turn = require('node:timers/promises').setImmediate;
 test('HA card sends actual microphone frames and stops on release without changing playback', async () => {
   let Card, processor, stopped = false;

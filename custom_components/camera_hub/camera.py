@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import CameraHubApi, CameraHubApiError
-from .const import DOMAIN
+from .const import DOMAIN, granted_features, permits
 
 PARALLEL_UPDATES = 0
 
@@ -115,7 +115,9 @@ class CameraHubCamera(CoordinatorEntity, Camera):
         profiles = ["main"]
         if isinstance(sub, str) and sub.strip():
             profiles.append("sub")
+        grants = granted_features(device)
         return {
+            **({"granted_features": grants} if grants is not None else {}),
             "device_id": self._device_id,
             "protocol": device.get("protocol"),
             "online": device.get("online", self.available),
@@ -140,7 +142,7 @@ class CameraHubCamera(CoordinatorEntity, Camera):
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        if self._snapshot_task is not None and not self.available:
+        if self._snapshot_task is not None and not self._can_snapshot():
             self._cancel_snapshot()
         super()._handle_coordinator_update()
 
@@ -157,11 +159,14 @@ class CameraHubCamera(CoordinatorEntity, Camera):
         self._snapshot_suspended = False
         await super().async_added_to_hass()
 
+    def _can_snapshot(self) -> bool:
+        return self.available and permits(self._device, "live")
+
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """复用同一设备正在进行的取图请求。缩放和短时缓存由后端负责。"""
-        if not self.available:
+        if not self._can_snapshot():
             return None
         if self._snapshot_task is None:
             self._snapshot_task = self.hass.async_create_task(
@@ -171,7 +176,7 @@ class CameraHubCamera(CoordinatorEntity, Camera):
         self._snapshot_waiters += 1
         try:
             image = await asyncio.shield(task)
-            return image if task is self._snapshot_task and self.available else None
+            return image if task is self._snapshot_task and self._can_snapshot() else None
         except asyncio.CancelledError:
             # 失效的共享请求返回空图，但调用方主动取消必须继续传播。
             reader = asyncio.current_task()

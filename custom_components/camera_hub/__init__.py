@@ -52,6 +52,7 @@ from .const import (
     SERVICE_PTZ,
     SERVICE_TALK,
     STREAM_PROFILES,
+    permits,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -144,8 +145,14 @@ class CameraHubCoordinator(DataUpdateCoordinator):
             raise UpdateFailed(str(err)) from err
 
         events_available = False
+        visible = {str(d.get("id")) for d in devices if permits(d, "alarm", "algo")}
+        scoped = any("granted_features" in d for d in devices)
+        if scoped and not visible:
+            return {"devices": devices, "events": [], "events_available": False}
         try:
             events = await self.api.async_get_events()
+            if scoped:
+                events = [e for e in events if str(e.get("device_id")) in visible]
             events_available = True
         except CameraHubAuthError:
             _LOGGER.warning("事件列表被权限屏蔽（403），已降级为空列表")
@@ -214,15 +221,17 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 def _get_runtime_for_device(
-    hass: HomeAssistant, device_id: str, *, require_known: bool = False
+    hass: HomeAssistant, device_id: str, *, require_known: bool = False, feature: str = ""
 ) -> CameraHubRuntime | None:
     """按设备 ID 找到所属实例的运行时数据。"""
     runtimes = list(hass.data.get(DOMAIN, {}).values())
     for runtime in runtimes:
         data = runtime.coordinator.data or {}
         for device in data.get("devices", []):
+            if "granted_features" in device:
+                require_known = True
             if str(device.get("id")) == str(device_id):
-                return runtime
+                return runtime if not feature or permits(device, feature) else None
     # 保留旧服务的单实例兜底。媒体命令只接受授权列表中的设备。
     return runtimes[0] if not require_known and len(runtimes) == 1 else None
 
@@ -256,7 +265,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _handle_ptz(call: ServiceCall) -> None:
         device_id = call.data[ATTR_DEVICE_ID]
-        runtime = _get_runtime_for_device(hass, device_id)
+        runtime = _get_runtime_for_device(hass, device_id, feature="ptz")
         if runtime is None:
             raise HomeAssistantError("未找到包含该设备的 Camera Hub 集成实例")
         try:
@@ -273,7 +282,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _handle_talk(call: ServiceCall) -> None:
         device_id = call.data[ATTR_DEVICE_ID]
-        runtime = _get_runtime_for_device(hass, device_id)
+        runtime = _get_runtime_for_device(hass, device_id, feature="talk")
         if runtime is None:
             raise HomeAssistantError("未找到包含该设备的 Camera Hub 集成实例")
         try:
@@ -286,7 +295,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def _handle_play_recordings(call: ServiceCall) -> None:
         device_id = call.data[ATTR_DEVICE_ID]
         recording_id = call.data.get(ATTR_RECORDING_ID)
-        runtime = _get_runtime_for_device(hass, device_id)
+        runtime = _get_runtime_for_device(hass, device_id, feature="record")
         if runtime is None:
             raise HomeAssistantError("未找到包含该设备的 Camera Hub 集成实例")
         try:
@@ -296,6 +305,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
         except CameraHubApiError as err:
             raise HomeAssistantError(f"读取录像列表失败: {err}") from err
 
+        if _get_runtime_for_device(hass, device_id, feature="record") is not runtime:
+            raise HomeAssistantError("设备或录像权限已变更")
         # 列表可能带有回放入口。卡片点播时用文件名另行发起带权限校验的协商。
         fields = ("device_id", "name", "id", "recording_id", "size", "modified_at")
         recordings = [
@@ -345,14 +356,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
 async def _media_command(hass, connection, msg):
     """仅允许管理员在当前连接内操作，音频不经过服务事件总线。"""
     device = msg["device_id"]
+    action = msg["action"]
+    feature = ("record" if msg.get("recording") else "live") if action == "offer" else "talk"
     runtime = (
-        _get_runtime_for_device(hass, device, require_known=True)
+        _get_runtime_for_device(hass, device, require_known=True, feature=feature)
         if connection.user.is_admin else None
     )
     session = hashlib.sha256(
         f"{connection.user.id}:{id(connection)}:{msg['session']}".encode()
     ).hexdigest()[:32]
-    action = msg["action"]
     if runtime is None:
         # 只释放本连接已登记的会话，不为失权请求新建任何控制操作。
         if action in ("audio", "stop"):
@@ -379,7 +391,7 @@ async def _media_command(hass, connection, msg):
             if talk.disconnected:
                 return
             if talk.closing or not connection.user.is_admin or (
-                _get_runtime_for_device(hass, device, require_known=True) is not runtime
+                _get_runtime_for_device(hass, device, require_known=True, feature=feature) is not runtime
             ):
                 await asyncio.shield(talk.close())
                 raise CameraHubApiError("对讲已结束")
@@ -396,7 +408,7 @@ async def _media_command(hass, connection, msg):
                 hass, request, "camera_hub media offer"
             )
             if not connection.user.is_admin or (
-                _get_runtime_for_device(hass, device, require_known=True) is not runtime
+                _get_runtime_for_device(hass, device, require_known=True, feature=feature) is not runtime
             ):
                 connection.send_error(msg["id"], "unauthorized", "设备或访问权限已变更")
                 return

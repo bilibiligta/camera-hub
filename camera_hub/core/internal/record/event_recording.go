@@ -61,7 +61,7 @@ func eventVideoDuration(f *os.File, size int64) time.Duration {
 			ticks := video.GetDuration()
 			if ticks == 0 {
 				scale = b.Timescale
-				ticks = eventFragmentEnd(f, size, video.TrackID)
+				ticks = eventFragmentEnd(f, size, video.TrackID, int64(moov.Offset+moov.Size))
 			}
 			if scale == 0 || ticks > uint64(scale)*uint64(longestPlaybackSegment/time.Second) {
 				return 0
@@ -73,15 +73,14 @@ func eventVideoDuration(f *os.File, size int64) time.Duration {
 }
 
 // The final mfro points at the random-access index. Seek directly to the last
-// video fragment, avoiding a scan of every GOP over a NAS. Missing or damaged
-// indexes do not establish a reliable end time, so never guess from the plan.
-func eventFragmentEnd(f *os.File, size int64, track uint32) uint64 {
+// video fragment, avoiding a scan of every GOP over a NAS.
+func eventFragmentEnd(f *os.File, size int64, track uint32, first int64) uint64 {
 	if size < 16 {
 		return 0
 	}
 	tail, err := mp4.ExtractBoxWithPayload(io.NewSectionReader(f, size-16, 16), nil, mp4.BoxPath{mp4.BoxTypeMfro()})
 	if err != nil || len(tail) != 1 {
-		return 0
+		return unindexedFragmentEnd(f, first, size, track)
 	}
 	indexSize := int64(tail[0].Payload.(*mp4.Mfro).Size)
 	if indexSize < 16 || indexSize >= size || indexSize > 4<<20 {
@@ -101,32 +100,80 @@ func eventFragmentEnd(f *os.File, size int64, track uint32) uint64 {
 		if off >= uint64(index) {
 			return 0
 		}
-		part := io.NewSectionReader(f, int64(off), index-int64(off))
-		box, err := mp4.ReadBoxInfo(part)
-		if err != nil || box.Type != mp4.BoxTypeMoof() || box.Size > uint64(part.Size()) || box.Size > 4<<20 {
+		frag, ok := readEventFragment(f, int64(off), index)
+		if !ok {
 			return 0
 		}
-		if _, err = box.SeekToEnd(part); err != nil {
+		end, _ := frag.videoEnd(track)
+		return end
+	}
+	return 0
+}
+
+// FFmpeg can omit the optional mfra trailer. Only accept complete pairs up
+// to the exact EOF. Skip the mdat payload and never ignore a damaged trailer.
+func unindexedFragmentEnd(f *os.File, first, size int64, track uint32) uint64 {
+	var prev eventFragment
+	for range 4096 {
+		frag, ok := readEventFragment(f, first, size)
+		if !ok {
 			return 0
 		}
-		data, err := mp4.ReadBoxInfo(part)
-		if err != nil || data.Type != mp4.BoxTypeMdat() || data.Size <= data.HeaderSize || data.Size > uint64(part.Size())-box.Size {
-			return 0
+		first = frag.next
+		if first == size {
+			end, valid := frag.videoEnd(track)
+			if valid && end == 0 && prev.moof != nil {
+				// AAC may have a final audio-only fragment after the last video GOP.
+				end, _ = prev.videoEnd(track)
+			}
+			return end
 		}
-		info, err := mp4.Probe(io.NewSectionReader(part, 0, int64(box.Size)))
-		if err != nil {
-			return 0
+		prev = frag
+	}
+	return 0
+}
+
+type eventFragment struct {
+	moof    *io.SectionReader
+	payload uint64
+	next    int64
+}
+
+func readEventFragment(f *os.File, off, limit int64) (eventFragment, bool) {
+	part := io.NewSectionReader(f, off, limit-off)
+	box, err := mp4.ReadBoxInfo(part)
+	if err != nil || box.Type != mp4.BoxTypeMoof() || box.Size <= box.HeaderSize || box.Size > 4<<20 || box.Size > uint64(part.Size()) {
+		return eventFragment{}, false
+	}
+	if _, err = box.SeekToEnd(part); err != nil {
+		return eventFragment{}, false
+	}
+	data, err := mp4.ReadBoxInfo(part)
+	if err != nil || data.Type != mp4.BoxTypeMdat() || data.ExtendToEOF || data.Size <= data.HeaderSize || data.Size > uint64(part.Size())-box.Size {
+		return eventFragment{}, false
+	}
+	return eventFragment{moof: io.NewSectionReader(f, off, int64(box.Size)), payload: data.Size - data.HeaderSize, next: off + int64(box.Size+data.Size)}, true
+}
+
+func (frag eventFragment) videoEnd(track uint32) (uint64, bool) {
+	info, err := mp4.Probe(frag.moof)
+	if err != nil || len(info.Segments) == 0 {
+		return 0, false
+	}
+	var end uint64
+	for _, seg := range info.Segments {
+		if seg.Duration == 0 || seg.Size == 0 || uint64(seg.Size) > frag.payload {
+			return 0, false
 		}
-		for _, segment := range info.Segments {
-			if segment.TrackID == track && segment.Duration > 0 && segment.Size > 0 && uint64(segment.Size) <= data.Size-data.HeaderSize {
-				end := segment.BaseMediaDecodeTime + uint64(segment.Duration)
-				if end > segment.BaseMediaDecodeTime {
-					return end
-				}
+		frag.payload -= uint64(seg.Size)
+		if seg.TrackID == track {
+			end = seg.BaseMediaDecodeTime + uint64(seg.Duration)
+			if end <= seg.BaseMediaDecodeTime {
+				return 0, false
 			}
 		}
 	}
-	return 0
+	return end, true
 }
 
 // EventRecording resolves playback only on demand. Later FFmpeg segments share

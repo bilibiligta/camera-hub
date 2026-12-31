@@ -121,6 +121,43 @@ func TestAlarmSubscriptionLoopback(t *testing.T) {
 	if _, detail := cam.svc.AlarmSubscription(testChannel); strings.Contains(detail, "403") {
 		t.Fatal("rejection outlived a successful resubscription")
 	}
+	// A delayed notification may still be useful to the user, but must
+	// not prove native coverage for the new subscription.
+	notify := func(dialog device.SipMessage, state, at string, stale bool) {
+		t.Helper()
+		msg := cam.request("NOTIFY")
+		msg.CallID = dialog.CallID
+		msg.Headers = map[string]string{"Event": dialog.Headers["Event"], "Subscription-State": state}
+		msg.ContentType = "Application/MANSCDP+xml"
+		msg.Body = fmt.Sprintf(`<Notify><CmdType>Alarm</CmdType><SN>21</SN><DeviceID>%s</DeviceID><AlarmMethod>5</AlarmMethod><AlarmTime>%s</AlarmTime><Info><AlarmType>2</AlarmType></Info></Notify>`, testChannel, at)
+		cam.send(msg)
+		if res := cam.wait("", ""); res.StatusCode != 200 || res.CallID != msg.CallID {
+			t.Fatal("alarm notification was not acknowledged")
+		}
+		select {
+		case evt := <-cam.sink.events:
+			if evt.Data["native_type"] != string(model.EventMotion) || (evt.Data["gb_stale"] == true) != stale {
+				t.Errorf("incorrect coverage eligibility for %s, want stale=%v", state, stale)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("notification was dropped")
+		}
+	}
+	notify(first, "active", "", true)
+	notify(first, "terminated;reason=timeout", "", true)
+	check("subscribed", "200")
+	notify(resub, "pending", "", true)
+	notify(resub, "active", time.Now().Add(-time.Hour).Format(time.RFC3339), true)
+	notify(resub, "active", time.Now().Format(time.RFC3339), false)
+	notify(resub, "active", "", false)
+	end := cam.request("NOTIFY")
+	end.CallID = resub.CallID
+	end.Headers = map[string]string{"Event": resub.Headers["Event"], "Subscription-State": "terminated;reason=rejected"}
+	cam.send(end)
+	if res := cam.wait("", ""); res.StatusCode != 200 || res.CallID != end.CallID {
+		t.Fatal("empty subscription termination was not acknowledged")
+	}
+	check("retrying", "终止")
 
 	// A device may report OFF and then OK without a new REGISTER.
 	cam.registerWithOnlineCount(1)

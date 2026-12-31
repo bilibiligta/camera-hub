@@ -1,4 +1,4 @@
-﻿{
+{
   "domain": "camera_hub",
   "name": "Camera Hub",
   "codeowners": ["@bilibiligta"],
@@ -8,7 +8,7 @@
   "iot_class": "local_polling",
   "requirements": [],
   "dependencies": ["http", "websocket_api"],
-  "version": "1.7.56",
+  "version": "1.7.57",
   "issue_tracker": "https://github.com/bilibiligta/camera-hub/issues"
 }
 

@@ -151,6 +151,12 @@ func TestGBMotionProofOnlyFromMatchedChannel(t *testing.T) {
 	check("unknown", "motion", time.Now(), false)
 	check("video", "human", time.Now(), false)
 	check("video", "motion", p.accepted.Add(-time.Second), false)
+	h.Emit(model.Event{Type: model.EventGB28181Alarm, DeviceID: "parent", Timestamp: time.Now(), Data: map[string]any{"channel_id": "video", "native_type": "motion", "gb_stale": true}})
+	received := <-h.events
+	observed, _ := h.algorithms.Coverage()
+	if received.Type != model.EventMotion || received.Data["gb_stale"] != nil || len(observed["hall"]) != 0 {
+		t.Fatal("stale notification must remain an alarm without proving coverage")
+	}
 	check("video", "motion", time.Now(), true)
 	p.accepted = time.Time{}
 	check("video", "motion", time.Now(), false)

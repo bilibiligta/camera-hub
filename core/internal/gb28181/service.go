@@ -640,6 +640,9 @@ func (s *Service) alarmLoop(ctx context.Context) {
 			}
 			if kind := nativeVideoAlarm(alarm); kind != "" {
 				event.Data["native_type"] = string(kind)
+				if alarm.Stale {
+					event.Data["gb_stale"] = true
+				}
 			}
 			s.sink.Emit(event)
 		}

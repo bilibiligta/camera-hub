@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import CameraHubApi, CameraHubApiError, CameraHubAuthError
-from .const import DEFAULT_PTZ_DURATION_MS, DOMAIN
+from .const import DEFAULT_PTZ_DURATION_MS, DOMAIN, device_permits, permits
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -52,7 +52,7 @@ async def async_setup_entry(
     """按协调器数据动态创建按钮（设备列表可能变化）。"""
     runtime = hass.data[DOMAIN][entry.entry_id]
     coordinator = runtime.coordinator
-    added: set[str] = set()
+    added: set[tuple[str, str]] = set()
 
     @callback
     def _async_sync_entities() -> None:
@@ -60,15 +60,16 @@ async def async_setup_entry(
         new_entities: list[ButtonEntity] = []
         for device in data.get("devices", []):
             device_id = str(device.get("id") or "")
-            if not device_id or device_id in added:
+            if not device_id:
                 continue
-            added.add(device_id)
             caps = _capabilities(device)
             # 未声明能力时保守创建，由后端 403 决定可用性
-            if not caps or "talk" in caps:
+            if (device_id, "talk") not in added and permits(device, "talk") and (not caps or "talk" in caps):
+                added.add((device_id, "talk"))
                 new_entities.append(CameraHubTalkButton(coordinator, runtime.api, device, True))
                 new_entities.append(CameraHubTalkButton(coordinator, runtime.api, device, False))
-            if not caps or "ptz" in caps:
+            if (device_id, "ptz") not in added and permits(device, "ptz") and (not caps or "ptz" in caps):
+                added.add((device_id, "ptz"))
                 for label, direction in _PTZ_BUTTONS:
                     new_entities.append(
                         CameraHubPtzButton(coordinator, runtime.api, device, label, direction)
@@ -82,6 +83,11 @@ async def async_setup_entry(
 
 class _BaseButton(CoordinatorEntity, ButtonEntity):
     _attr_has_entity_name = True
+    _feature: str
+
+    @property
+    def available(self) -> bool:
+        return super().available and device_permits(self.coordinator, self._device_id, self._feature)
 
     def __init__(self, coordinator, api: CameraHubApi, device: dict[str, Any]) -> None:
         super().__init__(coordinator)
@@ -98,6 +104,8 @@ class _BaseButton(CoordinatorEntity, ButtonEntity):
 class CameraHubTalkButton(_BaseButton):
     """对讲按压按钮：按下=true 开始，松开=false 结束。"""
 
+    _feature = "talk"
+
     def __init__(self, coordinator, api: CameraHubApi, device: dict[str, Any], on: bool) -> None:
         super().__init__(coordinator, api, device)
         self._on = on
@@ -107,6 +115,8 @@ class CameraHubTalkButton(_BaseButton):
         self._attr_icon = "mdi:microphone" if on else "mdi:microphone-off"
 
     async def async_press(self) -> None:
+        if not self.available:
+            return
         try:
             await self._api.async_talk(self._device_id, self._on)
         except CameraHubAuthError:
@@ -117,6 +127,8 @@ class CameraHubTalkButton(_BaseButton):
 
 class CameraHubPtzButton(_BaseButton):
     """云台方向按压按钮：单次固定短时长，上限由 API 层保证。"""
+
+    _feature = "ptz"
 
     def __init__(
         self,
@@ -137,6 +149,8 @@ class CameraHubPtzButton(_BaseButton):
         )
 
     async def async_press(self) -> None:
+        if not self.available:
+            return
         try:
             await self._api.async_ptz(
                 self._device_id, self._direction, DEFAULT_PTZ_DURATION_MS

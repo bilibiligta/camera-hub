@@ -10,7 +10,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, permits
 from .sensor import _events, _latest, _summary
 
 _NATIVE_ALERTS = {
@@ -33,13 +33,20 @@ async def async_setup_entry(
 ) -> None:
     runtime = hass.data[DOMAIN][entry.entry_id]
     coordinator = runtime.coordinator
-    async_add_entities([CameraHubBabyCryBinarySensor(coordinator)])
+    hub_added = False
     added: set[tuple[str, str]] = set()
 
     def sync_entities() -> None:
+        nonlocal hub_added
         entities = []
-        for device in (coordinator.data or {}).get("devices", []):
+        devices = (coordinator.data or {}).get("devices", [])
+        if not hub_added and (not devices or any(permits(d, "alarm", "algo") for d in devices)):
+            entities.append(CameraHubBabyCryBinarySensor(coordinator))
+            hub_added = True
+        for device in devices:
             device_id = str(device.get("id") or "")
+            if not permits(device, "alarm", "algo"):
+                continue
             for kind in _NATIVE_ALERTS:
                 key = (device_id, kind)
                 if device_id and key not in added:
@@ -69,7 +76,8 @@ class CameraHubDeviceAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def available(self) -> bool:
         data = self.coordinator.data or {}
         return super().available and data.get("events_available", True) and any(
-            str(d.get("id")) == self._device_id for d in data.get("devices", [])
+            str(d.get("id")) == self._device_id and permits(d, "alarm", "algo")
+            for d in data.get("devices", [])
         )
 
     def _matching(self) -> list[dict[str, Any]]:

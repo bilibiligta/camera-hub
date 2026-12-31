@@ -333,6 +333,7 @@ func (h *Hub) emit(event model.Event) {
 
 // Emit 供外部适配器注入事件（事件只产生提醒与可选录像，不驱动执行器）。
 func (h *Hub) Emit(event model.Event) {
+	stale, _ := event.Data["gb_stale"].(bool)
 	var gb *protocol.GB28181Adapter
 	// SIP 告警同时包含注册设备与通道。只把明确匹配的通道映射到已配置的别名。
 	if event.Type == model.EventGB28181Alarm {
@@ -387,7 +388,7 @@ func (h *Hub) Emit(event model.Event) {
 	}
 	select {
 	case h.events <- event:
-		if gb != nil && event.Type == model.EventMotion && h.algorithms != nil {
+		if !stale && gb != nil && event.Type == model.EventMotion && h.algorithms != nil {
 			h.algorithms.ObserveGBMotion(event.DeviceID, gb, event.Timestamp)
 		}
 	default:

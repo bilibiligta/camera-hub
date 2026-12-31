@@ -62,6 +62,10 @@ def load_integration():
     module("homeassistant.components")
     module("homeassistant.components.camera", Camera=Camera,
            CameraEntityFeature=CameraEntityFeature)
+    module("homeassistant.components.button", ButtonEntity=type("ButtonEntity", (), {}))
+    module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (), {}))
+    module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}))
+    module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}))
     module("homeassistant.components.http", StaticPathConfig=object)
     module("homeassistant.components.websocket_api", async_response=identity,
            websocket_command=lambda schema: lambda fn: attach_schema(fn, schema))
@@ -88,6 +92,7 @@ def load_integration():
     with patch.dict(sys.modules, {**modules, "camera_hub": hub}):
         spec.loader.exec_module(hub)
         from camera_hub.camera import CameraHubCamera, async_setup_entry
+        from camera_hub import button, switch, sensor, binary_sensor
     return hub, CameraHubCamera, async_setup_entry
 
 
@@ -159,6 +164,72 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                "action": "offer", "payload": SDP, "recording": "", "session": SESSION}
         self.conn.reset_mock()
         await hub._media_command(self.hass, self.conn, {**msg, **changes})
+
+    async def test_device_grants_restrict_snapshots_offers_and_talk(self):
+        self.assertNotIn("granted_features", self.camera.extra_state_attributes)
+        for grants in (None, "live", {}, ["live", False], [self.auth, "talk"], []):
+            self.device["granted_features"] = grants
+            self.assertEqual(self.camera.extra_state_attributes["granted_features"], [])
+            self.assertIsNone(await self.camera.async_camera_image())
+            await self.command()
+            self.conn.send_error.assert_called_once()
+            await self.command(action="start", payload="")
+            self.conn.send_error.assert_called_once()
+        self.device["granted_features"] = ["live", "live"]
+        self.assertEqual(self.camera.extra_state_attributes["granted_features"], ["live"])
+        await self.command(recording="clip")
+        self.conn.send_error.assert_called_once()
+        self.http.request.assert_not_called()
+        self.response(JPEG)
+        self.assertEqual(await self.camera.async_camera_image(), JPEG)
+
+    async def test_event_grants_skip_polling_and_filter_devices(self):
+        api = SimpleNamespace(async_get_devices=AsyncMock(return_value=[self.device]),
+                              async_get_events=AsyncMock(return_value=[{"device_id":self.device_id},{"device_id":"other"}]))
+        poll = hub.CameraHubCoordinator._async_update_data
+        coordinator = SimpleNamespace(api=api)
+        self.device["granted_features"] = ["live"]
+        self.assertFalse((await poll(coordinator))["events_available"])
+        api.async_get_events.assert_not_called()
+        api.async_get_devices.return_value.append({"id":"other","granted_features":["alarm"]})
+        self.assertEqual((await poll(coordinator))["events"], [{"device_id":"other"}])
+        api.async_get_devices.return_value = [{"id":"legacy"}]
+        self.assertEqual(len((await poll(coordinator))["events"]), 2)
+
+    async def test_read_only_devices_do_not_create_or_poll_controls(self):
+        runtime = self.hass.data[hub.DOMAIN]["entry"]
+        runtime.api = AsyncMock()
+        self.device.update(capabilities=["record","talk","ptz"], granted_features=["live"])
+        callbacks, buttons, switches, sensors = [], [], [], []
+        self.coordinator.async_add_listener = callbacks.append
+        entry = Mock(entry_id="entry", runtime_data=runtime)
+        await hub.button.async_setup_entry(self.hass, entry, buttons.extend)
+        await hub.switch.async_setup_entry(self.hass, entry, lambda items, update: switches.extend(items))
+        await hub.sensor.async_setup_entry(self.hass, entry, sensors.extend)
+        await hub.binary_sensor.async_setup_entry(self.hass, entry, sensors.extend)
+        self.assertFalse(buttons or switches)
+        self.assertFalse(sensors)
+        self.device["granted_features"] = ["alarm", "ptz", "record_control"]
+        for sync in callbacks:
+            sync()
+            sync()
+        self.assertEqual(len(buttons), 6)
+        self.assertEqual([s.kind for s in switches], ["record_control"])
+        self.assertTrue(any(hasattr(s,"_device_id") and s.available for s in sensors))
+        await buttons[0].async_press()
+        await switches[0].async_update()
+        runtime.api.async_ptz.assert_awaited_once()
+        runtime.api.async_control.assert_awaited_once()
+        self.device["granted_features"] = []
+        self.assertFalse(buttons[0].available)
+        self.assertFalse(any(hasattr(s,"_device_id") and s.available for s in sensors))
+        await buttons[0].async_press()
+        await switches[0].async_update()
+        self.assertFalse(switches[0]._attr_available)
+        with self.assertRaises(hub.HomeAssistantError):
+            await switches[0].async_turn_on()
+        runtime.api.async_control.assert_awaited_once()
+        runtime.api.async_ptz.assert_awaited_once()
 
     async def test_entity_setup_idle_and_profile_discovery(self):
         self.coordinator.async_add_listener = Mock()

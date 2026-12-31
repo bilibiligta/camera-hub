@@ -13,6 +13,29 @@ from urllib.parse import quote
 # 集成域名（与目录名、manifest.json 的 domain 一致）
 DOMAIN = "camera_hub"
 
+_FEATURES = frozenset(("live", "talk", "ptz", "record", "alarm", "algo",
+                       "analysis_control", "record_control"))
+
+
+def granted_features(device):
+    """None is a legacy response. An explicit malformed grant never enables access."""
+    if "granted_features" not in device:
+        return None
+    values = device["granted_features"]
+    if not isinstance(values, list) or not all(isinstance(v, str) and v in _FEATURES for v in values):
+        return []
+    return list(dict.fromkeys(values))
+
+
+def permits(device, *features):
+    grants = granted_features(device)
+    return grants is None or any(feature in grants for feature in features)
+
+
+def device_permits(coordinator, device_id, feature):
+    return any(str(d.get("id")) == str(device_id) and permits(d, feature)
+               for d in (coordinator.data or {}).get("devices", []))
+
 # 需要转发的平台
 PLATFORMS: list[str] = ["camera", "sensor", "binary_sensor", "button", "switch"]
 

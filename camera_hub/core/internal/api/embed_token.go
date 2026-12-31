@@ -512,13 +512,13 @@ func (m *EmbedTokenManager) ValidateEmbedToken(token, remoteIP, feature, deviceI
 	return result == embedCheckOK, nil
 }
 
-// deviceScope 返回指定令牌的设备范围副本（空数组表示不限制）。
-func (m *EmbedTokenManager) deviceScope(id string) []string {
+// deviceGrants 在同一读锁内获取授权快照，区分全设备范围和失效令牌。
+func (m *EmbedTokenManager) deviceGrants(id string) ([]string, []string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	token, ok := m.tokens[id]
-	if !ok {
-		return nil
+	if !ok || token.Revoked || (!token.ExpiresAt.IsZero() && !time.Now().Before(token.ExpiresAt)) {
+		return nil, nil, false
 	}
-	return append([]string(nil), token.DeviceIDs...)
+	return append([]string(nil), token.DeviceIDs...), append([]string{}, token.Features...), true
 }

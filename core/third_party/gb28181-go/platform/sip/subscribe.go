@@ -37,6 +37,7 @@ const (
 
 // gbSubscription tracks one active SUBSCRIBE (device + subject).
 type gbSubscription struct {
+	callID        string
 	deviceID      string
 	subject       manscdp.CmdType
 	expires       time.Duration
@@ -138,7 +139,7 @@ func (s *Server) sendSubscribe(deviceID string, subject manscdp.CmdType, previou
 	serverHost := s.localIPFor(netAddr)
 	eventHdr := &sip.GenericHeader{HeaderName: "Event", Contents: event}
 	expHdr := sip.Expires(int(expires.Seconds()))
-	tx, err := s.sendSubscriptionRequest(subject, deviceID, netAddr, serverHost,
+	tx, err := s.sendSubscriptionRequest(sub, netAddr, serverHost,
 		eventHdr, &expHdr, "Application/MANSCDP+xml", string(body))
 	if err != nil {
 		s.finishSubscription(sub, nil, "告警订阅发送失败")
@@ -315,8 +316,13 @@ func (s *Server) unsubscribeDevice(deviceID string) {
 // handleNotify processes a SIP NOTIFY from a device: catalog-change, alarm,
 // or mobile-position reports (GB/T 28181-2016 § 9.5).
 func (s *Server) handleNotify(req sip.Request, tx sip.ServerTransaction) {
+	terminated := s.endAlarmSubscription(req)
 	body := req.Body()
 	if body == "" {
+		if terminated {
+			s.respond(req, tx, statusOK, "OK", nil)
+			return
+		}
 		s.respond(req, tx, statusBadRequest, "Empty body", nil)
 		return
 	}
@@ -334,7 +340,7 @@ func (s *Server) handleNotify(req sip.Request, tx sip.ServerTransaction) {
 		slog.Info("gb28181: catalog change notified", "device", p.DeviceID, "channels", len(p.Item))
 		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
 	case manscdp.Alarm:
-		s.handleAlarm(p)
+		s.handleAlarm(req, p)
 	case manscdp.MobilePosition:
 		s.handleMobilePosition(p)
 	case manscdp.Subscribe, manscdp.CatalogQuery, manscdp.Catalog, manscdp.RecordInfoQuery:
@@ -349,7 +355,8 @@ func (s *Server) handleNotify(req sip.Request, tx sip.ServerTransaction) {
 
 // handleAlarm ingests one alarm notification: resolve the camera, publish to
 // the event bus (SSE / notifications), and keep a ring for the REST API.
-func (s *Server) handleAlarm(a manscdp.Alarm) {
+func (s *Server) handleAlarm(req sip.Request, a manscdp.Alarm) {
+	receivedAt := time.Now()
 	// The alarm body's DeviceID is the alarming channel (GB/T 28181-2016
 	// § 9.5.2); group rings and camera lookup by the OWNING device.
 	ownerID := s.deviceOfChannel(a.DeviceID)
@@ -372,7 +379,8 @@ func (s *Server) handleAlarm(a manscdp.Alarm) {
 		AlarmType:        a.AlarmType,
 		AlarmTime:        a.AlarmTime,
 		AlarmDescription: a.AlarmDescription,
-		ReceivedAt:       time.Now(),
+		ReceivedAt:       receivedAt,
+		Stale:            s.staleAlarm(req, ownerID, a.AlarmTime, receivedAt),
 	}
 	if evt.AlarmType == "" && len(a.Info) == 1 && len(a.Info[0].Types) == 1 {
 		evt.AlarmType = a.Info[0].Types[0]
@@ -445,7 +453,8 @@ func subscriptionFromHost(subject manscdp.CmdType, realm, host string) string {
 	return host
 }
 
-func (s *Server) sendSubscriptionRequest(subject manscdp.CmdType, deviceID, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) (sip.ClientTransaction, error) {
+func (s *Server) sendSubscriptionRequest(sub *gbSubscription, netAddr, serverHost string, eventHdr sip.Header, expiresHdr sip.Header, contentType, body string) (sip.ClientTransaction, error) {
+	deviceID := sub.deviceID
 	s.mu.Lock()
 	srv := s.gosipSrv
 	s.mu.Unlock()
@@ -463,7 +472,7 @@ func (s *Server) sendSubscriptionRequest(subject manscdp.CmdType, deviceID, netA
 	}
 	portVal := sip.Port(devPort)
 
-	from := s.newTaggedFrom(subscriptionFromHost(subject, s.cfg.Realm, serverHost))
+	from := s.newTaggedFrom(subscriptionFromHost(sub.subject, s.cfg.Realm, serverHost))
 	to := &sip.Address{
 		DisplayName: sip.String{Str: deviceID},
 		Uri:         &sip.SipUri{FUser: sip.String{Str: deviceID}, FHost: devHost, FPort: &portVal},
@@ -479,6 +488,12 @@ func (s *Server) sendSubscriptionRequest(subject manscdp.CmdType, deviceID, netA
 	}
 	if expiresHdr != nil {
 		req.AppendHeader(expiresHdr)
+	}
+	// NOTIFY can arrive even before the SUBSCRIBE response.
+	if id, ok := req.CallID(); ok {
+		s.subMu.Lock()
+		sub.callID = id.String()
+		s.subMu.Unlock()
 	}
 	return s.trackedRequest(srv.Request, req)
 }

@@ -50,7 +50,7 @@ func TestEventRecordingAfterRetention(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("requires FFmpeg")
 	}
-	for _, format := range []string{"mp4", "fragmented"} {
+	for _, format := range []string{"mp4", "fragmented", "bframes", "bframes-no-index"} {
 		t.Run(format, func(t *testing.T) {
 			r, _, _ := testRecorder(t)
 			dir, err := prepareDirectory(r.Config().Dir, "test")
@@ -59,9 +59,19 @@ func TestEventRecordingAfterRetention(t *testing.T) {
 			}
 			start := time.Now().Truncate(time.Second).Add(-time.Hour)
 			prefix := start.Format("20060102_150405") + "_ABCDEFGHIJKL_"
-			args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=64x64:rate=4:duration=20", "-c:v", "libx264", "-g", "4", "-bf", "0", "-f", "segment", "-segment_time", "10", "-reset_timestamps", "1"}
-			if format == "fragmented" {
-				args = append(args, "-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof")
+			args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=4:duration=20"}
+			bframes := "0"
+			if format == "bframes" || format == "bframes-no-index" {
+				args = append(args, "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=20", "-c:a", "aac")
+				bframes = "2"
+			}
+			args = append(args, "-c:v", "libx264", "-g", "4", "-bf", bframes, "-sc_threshold", "0", "-f", "segment", "-segment_time", "10", "-reset_timestamps", "1")
+			if format != "mp4" {
+				flags := "movflags=+frag_keyframe+empty_moov+default_base_moof"
+				if format == "bframes-no-index" {
+					flags += "+skip_trailer"
+				}
+				args = append(args, "-segment_format_options", flags)
 			}
 			cmd := exec.CommandContext(t.Context(), "ffmpeg", append(args, prefix+"%06d.mp4")...)
 			cmd.Dir, cmd.Env = dir, recordEnv()
@@ -90,6 +100,11 @@ func TestEventRecordingAfterRetention(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, first)); !os.IsNotExist(err) {
 				t.Fatal("first segment was not removed")
+			}
+			decode := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-nostdin", "-xerror", "-i", filepath.Join(dir, second), "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
+			decode.Env = recordEnv()
+			if frames, err := decode.Output(); err != nil || len(frames) != 40 {
+				t.Fatalf("retained video frames=%d, err=%v", len(frames), err)
 			}
 			for _, sec := range []int{9, 10, 16, 20, 21} {
 				name, offset, ok := r.EventRecording("test", start.Add(time.Duration(sec)*time.Second))

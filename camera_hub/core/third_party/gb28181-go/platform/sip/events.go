@@ -30,6 +30,7 @@ type GB28181AlarmEvent struct {
 	AlarmPriority    string    `json:"alarm_priority,omitempty"` // 1高 2中 3低
 	AlarmMethod      string    `json:"alarm_method,omitempty"`   // 2 device, 5 video, 6 equipment fault
 	VideoAlarmType   string    `json:"-"`
+	Stale            bool      `json:"-"`
 	AlarmType        string    `json:"alarm_type,omitempty"`
 	AlarmTime        string    `json:"alarm_time,omitempty"`
 	AlarmDescription string    `json:"alarm_description,omitempty"`

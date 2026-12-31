@@ -117,9 +117,15 @@ func TestEmbedAPIDeviceScope(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("设备列表应成功: %d %s", w.Code, w.Body.String())
 	}
-	var devices []model.Device
+	var devices []struct {
+		model.Device
+		Grants []string `json:"granted_features"`
+	}
 	if err := json.Unmarshal(w.Body.Bytes(), &devices); err != nil {
 		t.Fatalf("解析设备列表失败: %v", err)
+	}
+	if len(devices) != 1 || len(devices[0].Grants) != 2 || devices[0].Grants[0] != "live" || devices[0].Grants[1] != "record" {
+		t.Fatal("unexpected embed grants")
 	}
 	if len(devices) != 1 || devices[0].ID != "cam-1" {
 		t.Fatalf("设备列表未按范围过滤: %+v", devices)

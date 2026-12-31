@@ -6,7 +6,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from .api import CameraHubApiError
-from .const import DOMAIN
+from .const import DOMAIN, device_permits, permits
 
 SCAN_INTERVAL = timedelta(seconds=30)
 
@@ -19,13 +19,17 @@ async def async_setup_entry(hass, entry, async_add_entities):
         entities = []
         for device in (runtime.coordinator.data or {}).get("devices", []):
             key = device.get("id")
-            if not key or key in known:
+            if not key:
                 continue
-            known.add(key)
             for kind, label in (("analysis_control", "平台分析"), ("record_control", "手动录像")):
-                if kind == "record_control" and not device.get("capabilities", {}).get("record"):
+                if (key, kind) in known or not permits(device, kind):
                     continue
-                entities.append(HubSwitch(runtime.api, device, kind, label))
+                caps = device.get("capabilities") or {}
+                if kind == "record_control" and not (caps.get("record") if isinstance(caps, dict)
+                                                      else isinstance(caps, list) and "record" in caps):
+                    continue
+                known.add((key, kind))
+                entities.append(HubSwitch(runtime, device, kind, label))
         if entities:
             async_add_entities(entities, True)
 
@@ -36,8 +40,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class HubSwitch(SwitchEntity):
     _attr_has_entity_name = True
 
-    def __init__(self, api, device, kind, label):
-        self.api = api
+    def __init__(self, runtime, device, kind, label):
+        self.api = runtime.api
+        self.coordinator = runtime.coordinator
         self.key = device["id"]
         self.kind = kind
         self._attr_name = label
@@ -46,9 +51,14 @@ class HubSwitch(SwitchEntity):
         self._attr_extra_state_attributes = {"device_id": self.key, "camera_hub_kind": kind}
 
     async def _sync(self, enabled=None):
+        if not device_permits(self.coordinator, self.key, self.kind):
+            self._attr_available = False
+            if enabled is not None:
+                raise HomeAssistantError("当前设备未授权此操作")
+            return
         try:
             self._attr_is_on = await self.api.async_control(self.key, self.kind, enabled)
-            self._attr_available = True
+            self._attr_available = device_permits(self.coordinator, self.key, self.kind)
         except CameraHubApiError as exc:
             self._attr_available = False
             if enabled is not None:

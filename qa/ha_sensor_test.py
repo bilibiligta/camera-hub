@@ -1,9 +1,11 @@
 """Run without a Home Assistant instance. Only the coordinator surface is simulated."""
 import ast
 import pathlib
+import runpy
 from types import SimpleNamespace
 
 root = pathlib.Path(__file__).resolve().parents[1] / "custom_components" / "camera_hub"
+permits = runpy.run_path(str(root / "const.py"))["permits"]
 for path in root.glob("*.py"):
     ast.parse(path.read_text(encoding="utf-8"))
 
@@ -16,7 +18,7 @@ class Coordinator:
 tree = ast.parse((root / "sensor.py").read_text(encoding="utf-8"))
 tree.body = [item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))
              and item.name in {"_summary", "_events", "_latest", "CameraHubDeviceEventSensor", "_BaseEventSensor", "CameraHubBabyCrySensor"}]
-scope = dict(CoordinatorEntity=Coordinator, SensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict)
+scope = dict(CoordinatorEntity=Coordinator, SensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict, permits=permits)
 exec(compile(tree, "sensor.py", "exec"), scope)
 data = {"devices": [{"id":"front"}], "events": [
     {"device_id":"front","type":"motion","timestamp":"2026-01-01"},
@@ -30,12 +32,16 @@ assert sensor.extra_state_attributes["last_event"]["device_id"] == "front"
 data["events_available"] = False
 assert not sensor.available
 data["events_available"] = True
+data["devices"][0]["granted_features"] = ["live"]
+assert not sensor.available
+data["devices"][0]["granted_features"] = ["algo"]
+assert sensor.available
 data["devices"] = []
 assert not sensor.available
 tree = ast.parse((root / "binary_sensor.py").read_text(encoding="utf-8"))
 tree.body = [item for item in tree.body if isinstance(item, (ast.Assign, ast.FunctionDef, ast.ClassDef))
              and (not isinstance(item, ast.ClassDef) or item.name in {"CameraHubBabyCryBinarySensor", "CameraHubDeviceAlertBinarySensor"})]
-scope = dict(CoordinatorEntity=Coordinator, BinarySensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict,
+scope = dict(CoordinatorEntity=Coordinator, BinarySensorEntity=object, DOMAIN="camera_hub", Any=object, DeviceInfo=dict, permits=permits,
              _events=lambda coordinator: coordinator.data.get("events", []),
              _latest=lambda events: max(events, key=lambda e: str(e.get("timestamp", ""))) if events else None,
              _summary=lambda event: {"type": event.get("type"), "device_id": event.get("device_id"), "timestamp": event.get("timestamp")})
@@ -74,6 +80,10 @@ cry_data["events_available"] = False
 assert not cry.available
 alert = scope["CameraHubDeviceAlertBinarySensor"](SimpleNamespace(data={"devices":[{"id":"front"}], "events_available":True, "events":[{"device_id":"front","type":"motion","timestamp":"2026-01-04"}]}), "entry", "front", "motion")
 assert alert.available and alert.is_on and alert.extra_state_attributes["alert_type"] == "motion"
+alert.coordinator.data["devices"][0]["granted_features"] = None
+assert not alert.available
+alert.coordinator.data["devices"][0]["granted_features"] = ["alarm"]
+assert alert.available
 for kind in ("video_tamper", "face_recognized", "baby_face_covered", "baby_cry"):
     state = {"devices":[{"id":"front"}], "events_available":True,
              "events":[{"device_id":"front","type":kind,"timestamp":"2026-01-04",

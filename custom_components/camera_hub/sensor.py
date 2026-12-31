@@ -16,7 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, permits
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -68,23 +68,21 @@ async def async_setup_entry(
 ) -> None:
     """创建事件相关传感器。"""
     runtime = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
-        [
-            CameraHubLastEventSensor(runtime.coordinator),
-            CameraHubEventCountSensor(runtime.coordinator),
-        ]
-    )
-
-
     coordinator = runtime.coordinator
     added: set[str] = set()
+    hub_added = False
 
     @callback
     def sync_sensors() -> None:
+        nonlocal hub_added
         new = []
-        for device in (coordinator.data or {}).get("devices", []):
+        devices = (coordinator.data or {}).get("devices", [])
+        if not hub_added and (not devices or any(permits(d, "alarm", "algo") for d in devices)):
+            new.extend((CameraHubLastEventSensor(coordinator), CameraHubEventCountSensor(coordinator)))
+            hub_added = True
+        for device in devices:
             identifier = str(device.get("id") or "")
-            if identifier and identifier not in added:
+            if identifier and identifier not in added and permits(device, "alarm", "algo"):
                 new.append(CameraHubDeviceEventSensor(coordinator, entry.entry_id, identifier))
                 added.add(identifier)
         if new:
@@ -111,7 +109,8 @@ class CameraHubDeviceEventSensor(CoordinatorEntity, SensorEntity):
     def available(self) -> bool:
         data = self.coordinator.data or {}
         return super().available and data.get("events_available", True) and any(
-            str(device.get("id")) == self._identifier for device in data.get("devices", [])
+            str(device.get("id")) == self._identifier and permits(device, "alarm", "algo")
+            for device in data.get("devices", [])
         )
 
     def _matching(self) -> list[dict[str, Any]]:
@@ -137,6 +136,10 @@ class CameraHubDeviceEventSensor(CoordinatorEntity, SensorEntity):
 class _BaseEventSensor(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
     _kind = ""  # 供 Lovelace 卡片稳定识别，不依赖中文 entity_id 的 slug
+
+    @property
+    def available(self) -> bool:
+        return super().available and (self.coordinator.data or {}).get("events_available", True)
 
     def __init__(self, coordinator) -> None:
         super().__init__(coordinator)

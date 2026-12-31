@@ -142,3 +142,55 @@ func TestAlarmSubscriptionGenerations(t *testing.T) {
 		check("retrying", "最终应答")
 	})
 }
+
+func TestAlarmLeasePeerAndTermination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		devices := platform.NewDeviceManager(time.Hour)
+		const peer = "127.0.0.1:5060"
+		devices.Register(&platform.Device{ID: "local", NetAddr: peer, Transport: "tcp"})
+		s := &Server{cfg: Config{Enabled: true}, deviceMgr: devices, subscriptions: make(map[string]*gbSubscription)}
+		id := sip.CallID("dialog")
+		from := &sip.FromHeader{Address: &sip.SipUri{FUser: sip.String{Str: "local"}, FHost: "localhost"}}
+		sub := &gbSubscription{subject: manscdp.CmdAlarm, deviceID: "local", callID: id.String(), phase: "connecting", expires: time.Hour}
+		s.subscriptions["local|Alarm"] = sub
+		term := &sip.GenericHeader{HeaderName: "Subscription-State", Contents: "Terminated;reason=probation;retry-after=120"}
+		notice := sip.NewRequest("", sip.NOTIFY, &sip.SipUri{FHost: "localhost"}, "SIP/2.0", []sip.Header{from, &id, term}, "", nil)
+		notice.SetSource("127.0.0.1:5099")
+		if s.endAlarmSubscription(notice) {
+			t.Fatal("old connection revoked the current subscription")
+		}
+		notice.SetSource(peer)
+		if !s.endAlarmSubscription(notice) || !sub.refreshAt.Equal(time.Now().Add(120*time.Second)) {
+			t.Fatal("early termination lost its retry delay")
+		}
+		accepted := sip.NewResponse("", "SIP/2.0", 200, "", nil, "", nil)
+		s.finishSubscription(sub, accepted, "")
+		if !s.AlarmAcceptedAt("local").IsZero() {
+			t.Fatal("late acceptance revived a terminated subscription")
+		}
+		next := &gbSubscription{subject: manscdp.CmdAlarm, deviceID: "local", phase: "connecting", expires: time.Hour}
+		s.subscriptions["local|Alarm"] = next
+		s.finishSubscription(next, accepted, "")
+		for _, method := range []sip.RequestMethod{sip.MESSAGE, sip.NOTIFY} {
+			legacy := sip.NewRequest("", method, &sip.SipUri{FHost: "localhost"}, "SIP/2.0", []sip.Header{from, &id}, "", nil)
+			legacy.SetSource(peer)
+			old := time.Now().Add(-time.Hour).Local().Format("2006-01-02T15:04:05")
+			if !s.staleAlarm(legacy, "local", old, time.Now()) || s.staleAlarm(legacy, "local", "", time.Now()) {
+				t.Fatal("legacy event time classification failed")
+			}
+			legacy.SetSource("127.0.0.1:5099")
+			if !s.staleAlarm(legacy, "local", "", time.Now()) {
+				t.Fatal("old TCP session granted native coverage")
+			}
+			devices.Register(&platform.Device{ID: "local", NetAddr: peer, Transport: "udp"})
+			if s.staleAlarm(legacy, "local", "", time.Now()) {
+				t.Fatal("valid UDP port change prevented coverage")
+			}
+			legacy.SetSource("127.0.0.2:5060")
+			if !s.staleAlarm(legacy, "local", "", time.Now()) {
+				t.Fatal("previous device address granted native coverage")
+			}
+			devices.Register(&platform.Device{ID: "local", NetAddr: peer, Transport: "tcp"})
+		}
+	})
+}
