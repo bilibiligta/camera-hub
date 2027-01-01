@@ -106,6 +106,37 @@ def _clean(payload):
     return result
 
 
+def _local_summary(runtime):
+    """Count fields already returned to this entry. Never query host metrics here."""
+    main = runtime.coordinator
+    if not main.last_update_success:
+        return None
+    devices = [d for d in (main.data or {}).get("devices", [])
+               if {"live", "analysis_control"}.issubset(granted_features(d) or [])]
+    if not devices or not all(type(d.get("enabled")) is bool for d in devices):
+        return None
+    active = [d for d in devices if d["enabled"]]
+    values = {"cameras_enabled": len(active)}
+    if all(isinstance(d.get("protocol"), str) for d in active):
+        for protocol in ("gb28181", "onvif", "xm", "rtsp", "xiaomi"):
+            key = "gb" if protocol == "gb28181" else protocol
+            values[key + "_cameras"] = sum(d["protocol"] == protocol for d in active)
+    if all(type(d.get("stream_ready")) is bool for d in active):
+        values["stream_ready"] = sum(d["stream_ready"] for d in active)
+    for key in ("media_inputs", "media_readers"):
+        if all(type(d.get(key)) is int and d[key] >= 0 for d in active):
+            values[key] = sum(d[key] for d in active)
+    alg = getattr(runtime, "algorithms", None)
+    allowed = [d["id"] for d in active if "analysis_control" in d["granted_features"]]
+    if (allowed and alg and alg.last_update_success and alg.data
+            and all(alg.data.get(key) for key in allowed)):
+        rows = [row for key in allowed for row in alg.data[key].values()]
+        values["algorithms_selected"] = sum(row["enabled"] for row in rows)
+        for state in ("running", "native", "unavailable", "scheduled", "paused"):
+            values["algorithms_" + state] = sum(row["status"] == state for row in rows)
+    return _clean(values)
+
+
 class PlatformStatusCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, runtime):
         super().__init__(
@@ -122,15 +153,25 @@ class PlatformStatusCoordinator(DataUpdateCoordinator):
             for device in (main.data or {}).get("devices", [])
         )
 
+    local_keys = frozenset()
+
+    def _summary(self):
+        result = _local_summary(self.runtime)
+        self.local_keys = frozenset(result or {})
+        return result
+
     @callback
     def access_changed(self):
         # Invalidate immediately on device refresh, including a failed scope check.
-        if self.data is not None and not self.permitted():
-            self.async_set_updated_data(None)
+        if not self.permitted():
+            self.async_set_updated_data(self._summary())
 
     async def _async_update_data(self):
         snapshot = self.runtime.coordinator.data
-        if not self.permitted() or self._unsupported_snapshot is snapshot:
+        if not self.permitted():
+            return self._summary()
+        self.local_keys = frozenset()
+        if self._unsupported_snapshot is snapshot:
             return None
         try:
             payload = await self.runtime.api.async_get_platform_status()
@@ -146,19 +187,24 @@ class PlatformStatusCoordinator(DataUpdateCoordinator):
 def setup_platform_entities(entry, coordinator, add_entities, entity_type):
     if coordinator is None:
         return
-    added = False
+    added = set()
 
     @callback
     def sync():
-        nonlocal added
-        if added or not coordinator.last_update_success or coordinator.data is None:
+        if not coordinator.last_update_success or coordinator.data is None:
             return
-        if coordinator.permitted():
-            added = True
-            add_entities([entity_type(coordinator, entry.entry_id, key) for key in entity_type.keys])
+        full = coordinator.permitted()
+        keys = [k for k in entity_type.keys if k not in added and (full or k in coordinator.data)]
+        if keys:
+            added.update(keys)
+            add_entities([entity_type(coordinator, entry.entry_id, key) for key in keys])
 
     sync()
     entry.async_on_unload(coordinator.async_add_listener(sync))
+    # Use the same snapshot as the individual algorithm entities.
+    algorithms = getattr(coordinator.runtime, "algorithms", None)
+    if entity_type is PlatformSensor and algorithms is not None:
+        entry.async_on_unload(algorithms.async_add_listener(coordinator.access_changed))
 
 
 class _PlatformEntity(CoordinatorEntity):
@@ -174,8 +220,12 @@ class _PlatformEntity(CoordinatorEntity):
 
     @property
     def available(self):
-        return (super().available and self.coordinator.permitted()
-                and self.key in (self.coordinator.data or {}))
+        if not super().available or self.key not in (self.coordinator.data or {}):
+            return False
+        return self.coordinator.permitted() or (
+            self.coordinator.runtime.coordinator.last_update_success
+            and self.key in self.coordinator.local_keys
+        )
 
     @property
     def value(self):

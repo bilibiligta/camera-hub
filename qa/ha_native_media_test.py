@@ -300,6 +300,23 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(coordinator.data)
         self.assertTrue(all(not x.available and x.value is None for x in items.values()))
 
+    async def test_existing_analysis_grant_summarizes_only_local_fields(self):
+        runtime, coordinator = self.platform_runtime()
+        self.device["granted_features"] = ["live", "analysis_control"]
+        runtime.algorithms = SimpleNamespace(last_update_success=True, data={
+            self.device["id"]: {"local-motion": {"enabled": True, "status": "running"}},
+            "other": {"local-motion": {"enabled": True, "status": "running"}},
+        })
+        await coordinator.async_refresh()
+        self.assertEqual(coordinator.data["onvif_cameras"], 1)
+        self.assertEqual(coordinator.data["algorithms_running"], 1)
+        self.assertNotIn("disk_free_gib", coordinator.data)
+        self.assertNotIn("ptz_enabled", coordinator.data)
+        self.http.request.assert_not_called()
+        self.device["granted_features"] = ["live"]
+        coordinator.access_changed()
+        self.assertIsNone(coordinator.data)
+
     async def test_platform_status_requires_explicit_access_and_handles_old_server(self):
         runtime, coordinator = self.platform_runtime()
         self.device.pop("granted_features")
