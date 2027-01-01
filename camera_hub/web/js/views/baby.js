@@ -30,6 +30,10 @@
     return (kinds || []).map(function (kind) { return CH.store.eventType(kind)?.label || kind; }).join('、');
   }
 
+  function percent(settings) {
+    return Math.max(1, Math.min(100, Math.round((Number(settings.algorithmConfidence) || 0.7) * 100)));
+  }
+
   function report(d) {
     var s = CH.store.state.settings, id = d.ID;
     var phase = {idle:'未订阅', connecting:'连接中', subscribed:'已订阅', retrying:'等待重试'}[s.eventSubscriptions?.[id]];
@@ -44,9 +48,20 @@
     var topics = s.eventTopics?.[id], actual = s.nativeObserved?.[id];
     if (Array.isArray(topics) && topics.length) parts.push('设备声明 ' + labels(topics));
     if (Array.isArray(actual) && actual.length) parts.push('原生已收到 ' + labels(actual));
-    var active = MODELS.filter(function (m) { return s.localScheduled?.[id]?.includes?.(m.key); });
+    var runtime = s.algorithmRuntime?.[id];
     if ((s.algorithmPaused || '').split(',').includes(id)) parts.push('HA 已暂停平台分析');
-    else if (active.length) parts.push('平台已调度 ' + active.map(function (m) { return m.label; }).join('、'));
+    else if (!runtime) {
+      var active = MODELS.filter(function (m) { return s.localScheduled?.[id]?.includes?.(m.key); });
+      if (active.length) parts.push('平台已调度 ' + active.map(function (m) { return m.label; }).join('、'));
+    }
+    var labelsByState = {paused:'暂停', stopped:'全局停止', native:'原生覆盖', unavailable:'模型未就绪',
+      scheduled:'已调度待取样', running:'本地检测中', idle:'未调度'};
+    if (runtime) {
+      Object.keys(labelsByState).forEach(function (state) {
+        var names = MODELS.filter(m => runtime[m.key]?.status === state).map(m => m.label);
+        if (names.length) parts.push(labelsByState[state] + ' ' + names.join('、'));
+      });
+    }
     if (!d.Capabilities?.Audio) parts.push('未启用音频');
     return u.esc(parts.join(' · '));
   }
@@ -100,7 +115,7 @@
   function render() {
     var s = CH.store.state.settings;
     var admin = CH.auth.isAdmin(), disabled = !admin || s.algorithmUnavailable;
-    var pct = Math.max(1, Math.min(100, Math.round((Number(s.algorithmConfidence) || 0.7) * 100)));
+    var pct = percent(s);
     var cameras = devices().map(function (d, i) { return cameraHTML(d, i, s, disabled); }).join('');
     var head = '<a class="button" href="#/events">' + CH.icon('list') + '查看全部事件</a>';
     var config = '<section class="card"><div class="card-head"><h2>按设备选择平台检测</h2>' +
@@ -138,6 +153,22 @@
     return human + (missing.length ? '可选功能未就绪：' + missing.join('、') + '。' : '');
   }
 
+  function syncChoices(previous) {
+    var s = CH.store.state.settings;
+    var save = document.getElementById('algo-save');
+    devices().forEach(function (d, i) {
+      MODELS.forEach(function (m) {
+        var field = document.getElementById('algo-' + i + '-' + m.key);
+        if (!field || field.getAttribute('data-camera') !== d.ID) return;
+        var unavailable = m.audio && !d.Capabilities?.Audio;
+        if (previous && !unavailable && field.checked === selected(previous, d, m)) field.checked = selected(s, d, m);
+        if (save && !save.disabled && !s.algorithmUnavailable && CH.auth.isAdmin()) {
+          field.disabled = !!(unavailable || missingModel(s, m) && !field.checked);
+        }
+      });
+    });
+  }
+
   async function saveAlgo() {
     if (!CH.auth.requireAdmin('修改算法配置')) return;
     var button = document.getElementById('algo-save');
@@ -157,15 +188,29 @@
       });
       if (names.length) targets[d.ID] = names;
     });
-    if (stale) { u.toast('设备列表已改变，请重新进入平台分析', 'warn'); return; }
-    if (enabled.checked && !selectedModels.size) { u.toast('请选择需要平台分析的设备和检测项', 'warn'); return; }
+    var settings = CH.store.state.settings;
+    var visibleIds = new Set(devices().map(d => d.ID));
+    if (stale || Object.keys(settings.algorithmTargets || {}).some(id => !visibleIds.has(id))) {
+      u.toast('设备列表已改变，请刷新页面以免覆盖其他设备的配置', 'warn');
+      return;
+    }
+    if (enabled.checked && !selectedModels.size && !settings.algorithmRevision) { u.toast('请选择需要平台分析的设备和检测项', 'warn'); return; }
     var models = MODELS.map(function (m) { return m.key; }).filter(function (key) { return selectedModels.has(key); });
     var config = {enabled: enabled.checked, model: models.join(','), targets: targets, confidence: Number(slider.value) / 100, action: 'notify'};
+    if (settings.algorithmRevision) config.revision = settings.algorithmRevision;
     var token = CH.api.getToken();
     fields.forEach(function (el) { el.disabled = true; });
     try {
       var res = await CH.api.saveAlgorithm(config);
       if (token !== CH.api.getToken()) return;
+      if (res.status === 409) {
+        var before = CH.store.state.settings;
+        var latest = await CH.api.loadAlgorithms();
+        if (token !== CH.api.getToken()) return;
+        if (latest && CH.store.state.settings === before) CH.applyAlgorithm(latest);
+        u.toast('其他端已修改配置，已保留本页编辑，请核对后再次保存', 'warn');
+        return;
+      }
       if (!res.ok) { u.toast(res.error || '算法配置保存失败', 'error'); return; }
       CH.applyAlgorithm(Object.assign({}, config, res.data));
       u.toast(config.enabled ? '算法配置已保存' : '平台分析已关闭', 'ok');
@@ -173,6 +218,7 @@
       if (token === CH.api.getToken()) u.toast('算法配置保存失败，请检查连接和管理员权限', 'error');
     } finally {
       fields.forEach(function (el) { el.disabled = !CH.auth.isAdmin(); });
+      if (token === CH.api.getToken() && button === document.getElementById('algo-save')) syncChoices();
     }
   }
 
@@ -237,21 +283,26 @@
     var results = document.getElementById('algo-results');
     var status = document.getElementById('algo-status');
     subscriptions.push(CH.store.subscribe('events', function () { results.innerHTML = resultList(); }));
+    var baseline = CH.store.state.settings;
     subscriptions.push(CH.store.subscribe('settings', function () {
+      // 仅更新与上次服务端快照一致的控件，保留本页尚未保存的编辑。
+      var s = CH.store.state.settings, previous = baseline;
+      baseline = s;
+      var enabled = document.getElementById('algo-enabled');
+      if (enabled.checked === previous.algorithmEnabled) enabled.checked = !!s.algorithmEnabled;
+      if (Number(slider.value) === percent(previous) && percent(s) !== percent(previous)) {
+        slider.value = String(percent(s));
+        document.getElementById('algo-confidence-value').textContent = slider.value + '%';
+      } else if (percent(s) !== percent(previous) && Number(slider.value) !== percent(s)) {
+        u.toast('其他端已修改阈值，本页保留你的编辑，请核对后保存', 'warn');
+      }
       status.innerHTML = statusHTML();
       document.getElementById('algo-service').textContent = serviceStatus();
       devices().forEach(function (d, i) {
         var el = document.getElementById('algo-report-' + i);
         if (el) el.innerHTML = report(d);
-        var s = CH.store.state.settings;
-        if (!save || save.disabled || s.algorithmUnavailable || !CH.auth.isAdmin()) return;
-        MODELS.forEach(function (m) {
-          var field = document.getElementById('algo-' + i + '-' + m.key);
-          if (!field) return;
-          var missing = missingModel(s, m);
-          field.disabled = !!(m.audio && !d.Capabilities?.Audio || missing && !field.checked);
-        });
       });
+      syncChoices(previous);
     }));
   }
 

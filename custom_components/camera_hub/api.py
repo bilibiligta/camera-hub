@@ -19,6 +19,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
+    ALGORITHM_LABELS,
+    ALGORITHM_STATES,
+    ENDPOINT_ALGORITHMS,
+    endpoint_algorithm,
     DEFAULT_TIMEOUT,
     ENDPOINT_DEVICES,
     ENDPOINT_EVENTS,
@@ -48,6 +52,19 @@ class CameraHubAuthError(CameraHubApiError):
 
 class CameraHubConnectionError(CameraHubApiError):
     """连接失败或超时。"""
+
+
+class CameraHubAlgorithmsUnsupported(CameraHubApiError):
+    """The installed server predates the per-device algorithm endpoint."""
+
+
+def _algorithm_state(value):
+    if not isinstance(value, dict) or not isinstance(value.get("enabled"), bool):
+        raise CameraHubApiError("算法开关状态无效")
+    status = value.get("status")
+    if not isinstance(status, str) or status not in ALGORITHM_STATES:
+        raise CameraHubApiError("算法运行状态无效")
+    return {"enabled": value["enabled"], "status": status}
 
 
 class CameraHubPlaybackError(CameraHubApiError):
@@ -147,6 +164,8 @@ class CameraHubApi:
                     raise CameraHubAuthError(
                         f"camera-hub 拒绝访问（HTTP {resp.status}），功能可能被屏蔽"
                     )
+                if path == ENDPOINT_ALGORITHMS and resp.status == 404:
+                    raise CameraHubAlgorithmsUnsupported("平台版本不支持逐项算法查询")
                 if playback and resp.status in (400, 502, 503):
                     raise CameraHubPlaybackError(f"录像回放暂不可用（HTTP {resp.status}）")
                 if not 200 <= resp.status < 300:
@@ -192,6 +211,37 @@ class CameraHubApi:
         """获取设备列表。"""
         data = await self._request("GET", ENDPOINT_DEVICES)
         return [d for d in self._as_list(data, "devices", "items", "data") if isinstance(d, dict)]
+
+    async def async_get_algorithms(self) -> dict[str, dict[str, dict[str, Any]]]:
+        payload = await self._request("GET", ENDPOINT_ALGORITHMS)
+        if not isinstance(payload, dict) or not isinstance(payload.get("devices"), dict):
+            raise CameraHubApiError("算法列表无效")
+        result = {}
+        for key, algorithms in payload["devices"].items():
+            if not isinstance(algorithms, dict):
+                continue
+            states = {}
+            for kind, value in algorithms.items():
+                if kind in ALGORITHM_LABELS:
+                    try:
+                        states[kind] = _algorithm_state(value)
+                    except CameraHubApiError:
+                        # Do not project invalid responses as a disabled algorithm.
+                        continue
+            if states:
+                result[key] = states
+        return result
+
+    async def async_set_algorithm(self, device_id: str, kind: str, enabled: bool) -> dict[str, Any]:
+        _check_media_id(device_id)
+        if kind not in ALGORITHM_LABELS or not isinstance(enabled, bool):
+            raise CameraHubApiError("算法设置无效")
+        state = _algorithm_state(await self._request(
+            "PUT", endpoint_algorithm(device_id, kind), json_body={"enabled": enabled}
+        ))
+        if state["enabled"] != enabled:
+            raise CameraHubApiError("平台未确认算法开关")
+        return state
 
     async def async_get_events(self) -> list[dict[str, Any]]:
         """获取事件列表。"""

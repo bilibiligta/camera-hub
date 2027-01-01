@@ -119,6 +119,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/embed/tokens", s.authRequired(s.handleEmbedTokens))
 	mux.HandleFunc("/api/v1/embed/tokens/", s.authRequired(s.handleEmbedTokenDelete))
 	mux.HandleFunc("/api/v1/embed/devices", s.handleEmbedDevices)
+	mux.HandleFunc("/api/v1/embed/algorithms", s.handleEmbedAlgorithms)
 	mux.HandleFunc("/api/v1/embed/devices/", s.handleEmbedDevice)
 	mux.HandleFunc("/api/v1/embed/events", s.handleEmbedEvents)
 	mux.HandleFunc("/api/v1/", s.authRequired(s.handleNotFound))
@@ -1073,6 +1074,7 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 			Model      string              `json:"model"`
 			Devices    string              `json:"devices"`
 			Targets    map[string][]string `json:"targets"`
+			Revision   string              `json:"revision"`
 			Confidence float64             `json:"confidence"`
 			Action     string              `json:"action"`
 		}
@@ -1092,7 +1094,11 @@ func (s *Server) handleAlgorithms(w http.ResponseWriter, r *http.Request) {
 			Confidence: body.Confidence,
 			Action:     body.Action,
 		}
-		if err := s.hub.UpdateAlgorithmSettings(r.Context(), cfg); err != nil {
+		if err := s.hub.updateAlgorithmSettings(r.Context(), cfg, body.Revision); err != nil {
+			if err == errAlgorithmConflict {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
 			handleError(w, err)
 			return
 		}

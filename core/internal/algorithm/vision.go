@@ -108,7 +108,7 @@ func visionRequest(ctx context.Context, path string, mask byte, frame []byte) (b
 
 // 视觉模型共用每台设备一条视频管线。移动每秒取两帧，模型每秒最多一次。
 func analyzeVision(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmConfig, mask byte,
-	out chan<- model.Event, onStall func()) error {
+	out chan<- model.Event, onStall func(), samples ...func(string)) error {
 	threshold := model.NormalizeAlgorithm(cfg).Confidence
 	if math.IsNaN(threshold) {
 		return model.ErrUnsupported
@@ -123,6 +123,9 @@ func analyzeVision(ctx context.Context, rd io.Reader, id string, cfg model.Algor
 	var prev [160 * 90]byte
 	last := make(map[string]time.Time)
 	emit := func(name string, score float64) error {
+		for _, report := range samples {
+			report(name)
+		}
 		if score < threshold || time.Since(last[name]) < CooldownWindow() {
 			return nil
 		}

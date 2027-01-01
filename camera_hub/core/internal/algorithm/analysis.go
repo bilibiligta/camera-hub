@@ -22,7 +22,7 @@ const (
 )
 
 // 只解码本地中继的 160×90 灰度帧或 8 kHz 单声道 PCM，不保存画面或音频。
-func runAnalysis(ctx context.Context, adapter Source, relay Relay, id string, cfg model.AlgorithmConfig, out chan<- model.Event) {
+func runAnalysis(ctx context.Context, adapter Source, relay Relay, id string, cfg model.AlgorithmConfig, out chan<- model.Event, samples ...func(string)) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -83,7 +83,7 @@ func runAnalysis(ctx context.Context, adapter Source, relay Relay, id string, cf
 		rd.Close()
 		return
 	}
-	_ = analyze(process, rd, id, cfg, out, cancel)
+	_ = analyze(process, rd, id, cfg, out, cancel, samples...)
 	cancel()
 	_ = rd.Close()
 	_ = cmd.Wait()
@@ -130,9 +130,9 @@ func analysisArgs(src, id, detector string) ([]string, error) {
 	}
 }
 
-func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmConfig, out chan<- model.Event, onStall func()) error {
+func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmConfig, out chan<- model.Event, onStall func(), samples ...func(string)) error {
 	if mask := visionMask(cfg.Model); mask != 0 {
-		return analyzeVision(ctx, rd, id, cfg, mask, out, onStall)
+		return analyzeVision(ctx, rd, id, cfg, mask, out, onStall, samples...)
 	}
 	var kind model.EventType
 	var size int
@@ -203,6 +203,9 @@ func analyze(ctx context.Context, rd io.Reader, id string, cfg model.AlgorithmCo
 				sum += x * x
 			}
 			score = math.Min(1, math.Sqrt(sum/float64(size/2))*5)
+		}
+		for _, report := range samples {
+			report(cfg.Model)
 		}
 		if score < threshold || time.Since(last) < CooldownWindow() {
 			continue

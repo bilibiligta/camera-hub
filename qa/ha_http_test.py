@@ -59,6 +59,14 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         if request.headers.get("Authorization") != "Bearer " + str(id(self)):
             raise web.HTTPForbidden()
         self.requests.append((request.method, request.path_qs, await request.read()))
+        if request.path == "/api/v1/embed/algorithms":
+            return web.json_response({"devices":{"门 #1":self.algorithms}})
+        if request.path == "/api/v1/embed/devices/门 #1/algorithms/local-face":
+            enabled = json.loads(self.requests[-1][2])["enabled"]
+            self.algorithms["local-face"] = {
+                "enabled":enabled, "status":"scheduled" if enabled else "disabled",
+            }
+            return web.json_response(self.algorithms["local-face"])
         if request.path.endswith("/snapshot"):
             return web.Response(body=JPEG, content_type="image/jpeg")
         if request.path.endswith("/talk"):
@@ -84,6 +92,24 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         except ConnectionError:
             pass
         return response
+
+    async def test_algorithm_controls_read_and_write_only_selected_kind(self):
+        self.algorithms = {
+            "local-face":{"enabled":True, "status":"running"},
+            "local-motion":{"enabled":True, "status":"native"},
+        }
+        before = await self.api.async_get_algorithms()
+        self.assertEqual(before, {"门 #1":self.algorithms})
+        result = await self.api.async_set_algorithm("门 #1", "local-face", False)
+        self.assertEqual(result, {"enabled":False, "status":"disabled"})
+        self.assertEqual((await self.api.async_get_algorithms())["门 #1"]["local-motion"],
+                         {"enabled":True, "status":"native"})
+        self.assertEqual(self.requests[0][:2], ("GET", "/api/v1/embed/algorithms"))
+        self.assertEqual(self.requests[1][:2], (
+            "PUT", "/api/v1/embed/devices/%E9%97%A8%20%231/algorithms/local-face"
+        ))
+        self.assertEqual(json.loads(self.requests[1][2]), {"enabled":False})
+        self.assertEqual(len(self.requests), 3)
 
     async def offer(self, recording=""):
         await hub._media_command(self.hass, self.conn, dict(

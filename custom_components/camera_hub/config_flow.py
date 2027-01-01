@@ -14,6 +14,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .api import (
     CameraHubApi,
@@ -36,6 +37,34 @@ class CameraHubConfigFlow(ConfigFlow, domain=DOMAIN):
     """添加集成：填地址 + 嵌入令牌 + 可选扫描间隔。"""
 
     VERSION = 1
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
+        """Validate a replacement token against the existing hub before reloading."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+        if user_input is not None:
+            token = user_input[CONF_TOKEN].strip()
+            try:
+                if not token:
+                    raise CameraHubAuthError("empty")
+                await CameraHubApi(self.hass, entry.data[CONF_BASE_URL], token).async_validate()
+            except CameraHubAuthError:
+                errors["base"] = "invalid_auth"
+            except CameraHubConnectionError:
+                errors["base"] = "cannot_connect"
+            except CameraHubApiError:
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_TOKEN: token}
+                )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema({
+                vol.Required(CONF_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+            }),
+            errors=errors,
+        )
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         """用户手动添加集成。"""

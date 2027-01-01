@@ -5,6 +5,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 
+from .algorithms import AlgorithmEntity, setup_algorithm_entities
 from .api import CameraHubApiError
 from .const import DOMAIN, device_permits, permits
 
@@ -13,6 +14,7 @@ SCAN_INTERVAL = timedelta(seconds=30)
 
 async def async_setup_entry(hass, entry, async_add_entities):
     runtime = entry.runtime_data
+    setup_algorithm_entities(entry, runtime.algorithms, async_add_entities, AlgorithmSwitch)
     known = set()
 
     def sync():
@@ -37,11 +39,29 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entry.async_on_unload(runtime.coordinator.async_add_listener(sync))
 
 
+class AlgorithmSwitch(AlgorithmEntity, SwitchEntity):
+    """Show the configured selection even when paused, offline or delegated to the camera."""
+
+    suffix = "算法开关"
+    role = "algorithm_switch"
+
+    @property
+    def is_on(self):
+        return self.row.get("enabled")
+
+    async def async_turn_on(self, **kwargs):
+        await self.coordinator.async_set(self.key, self.kind, True)
+
+    async def async_turn_off(self, **kwargs):
+        await self.coordinator.async_set(self.key, self.kind, False)
+
+
 class HubSwitch(SwitchEntity):
     _attr_has_entity_name = True
 
     def __init__(self, runtime, device, kind, label):
         self.api = runtime.api
+        self.algorithms = runtime.algorithms
         self.coordinator = runtime.coordinator
         self.key = device["id"]
         self.kind = kind
@@ -59,6 +79,8 @@ class HubSwitch(SwitchEntity):
         try:
             self._attr_is_on = await self.api.async_control(self.key, self.kind, enabled)
             self._attr_available = device_permits(self.coordinator, self.key, self.kind)
+            if enabled is not None and self.kind == "analysis_control" and self.algorithms:
+                await self.algorithms.async_refresh()
         except CameraHubApiError as exc:
             self._attr_available = False
             if enabled is not None:

@@ -136,9 +136,10 @@
     return applyRecordData(data);
   }
 
-  function applyAlgorithm(config) {
-    if (!config) { CH.store.updateSettings({algorithmUnavailable: true}); return; }
+  function algorithmPatch(config) {
     var patch = {algorithmUnavailable: false, algorithmAction: 'notify'};
+    patch.algorithmRevision = typeof config.revision === 'string' ? config.revision : '';
+    patch.algorithmRuntime = config.runtime || {};
     if (typeof config.enabled === 'boolean') patch.algorithmEnabled = config.enabled;
     if (typeof config.model === 'string') patch.algorithmModel = config.model;
     if (Number.isFinite(config.confidence)) patch.algorithmConfidence = config.confidence;
@@ -155,7 +156,11 @@
     patch.eventSubscriptionEpochs = config.subscription_epochs || {};
     patch.eventTopics = config.event_topics || {};
     patch.algorithmScheduled = Number.isInteger(config.scheduled) ? config.scheduled : null;
-    CH.store.updateSettings(patch);
+    return patch;
+  }
+
+  function applyAlgorithm(config) {
+    CH.store.updateSettings(config ? algorithmPatch(config) : {algorithmUnavailable: true});
   }
 
   /* 后端 Event 使用 snake_case（device_id/type/timestamp/data），前端统一为驼峰。 */
@@ -409,12 +414,7 @@
         var patch = {};
         if (safety.safety_stopped !== settings.safetyStopped) patch.safetyStopped = !!safety.safety_stopped;
         if (safety.automation_enabled !== settings.automationEnabled) patch.automationEnabled = !!safety.automation_enabled;
-        if (algorithm.scheduled !== settings.algorithmScheduled) patch.algorithmScheduled = algorithm.scheduled;
-        var coverage = {eventSubscriptions: algorithm.subscriptions || {}, eventTopics: algorithm.event_topics || {},
-          eventSubscriptionErrors:algorithm.subscription_errors || {},eventSubscriptionEpochs:algorithm.subscription_epochs || {},
-          nativeObserved: algorithm.native_observed || {}, localScheduled: algorithm.local_scheduled || {},
-          algorithmPaused: algorithm.paused || '', cryAvailable: !!algorithm.cry_available,
-          visionConfigured: !!algorithm.vision_configured, visionAvailable: algorithm.vision_available || {}};
+        var coverage = algorithmPatch(algorithm);
         Object.keys(coverage).forEach(function (key) {
           if (JSON.stringify(settings[key]) !== JSON.stringify(coverage[key])) patch[key] = coverage[key];
         });

@@ -47,9 +47,10 @@ class Element {
   set innerHTML(html) {
     this.replaceChildren();
     const stack = [this];
-    for (const [, close, tag, attrs] of html.replace(/<style>.*?<\/style>/gs,'').matchAll(/<(\/?)([\w-]+)([^>]*)>/g)) {
+    for (const [, close, tag, attrs, text] of html.replace(/<style>.*?<\/style>/gs,'').matchAll(/<(\/?)([\w-]+)([^>]*)>([^<]*)/g)) {
       if (close) { stack.pop(); continue; }
       const el = new Element(tag);
+      if (tag === 'a') el.textContent = text;
       for (const [, name, value] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) el.setAttribute(name, value ?? '');
       stack.at(-1).appendChild(el);
       if (!['img','br','input'].includes(tag)) stack.push(el);
@@ -152,7 +153,7 @@ function setup(config, options = {}) {
       attributes:{device_id:id, camera_hub_kind:'record_control'}};
   }
   const hass = {
-    states, user:{is_admin:true},
+    states, user:Object.hasOwn(options,'user') ? options.user : {is_admin:true},
     async callWS(msg) {
       calls.push(msg);
       if (msg.action === 'offer') return options.answer || 'synthetic-answer';
@@ -187,6 +188,44 @@ function setup(config, options = {}) {
 }
 
 const pair = {layout:2, device_ids:['c1','c2']};
+
+for (const config of [{device_id:'c1'}, pair]) {
+  test((config.layout || 1) + ' 路卡片仅向明确的 HA 管理员展示同源管理集成入口', () => {
+    const target = '/config/integrations/integration/camera_hub';
+    const hidden = node => node && (node.hidden || hidden(node.parentElement));
+    const check = (s, admin) => {
+      const entries = s.card.querySelectorAll('a').filter(a =>
+        a.textContent.includes('管理集成') || a.getAttribute('href') === target);
+      const links = entries.filter(a => !hidden(a));
+      assert.equal(links.length, admin ? 1 : 0);
+      if (admin) {
+        assert.equal(links[0].textContent.trim(), '管理集成');
+        assert.equal(links[0].getAttribute('href'), target);
+      }
+      for (const a of entries) {
+        assert.doesNotMatch(JSON.stringify([a.attrs, a.textContent]), /synthetic-marker|https?:|token=|\?/i);
+      }
+      assert.equal(s.offers().length, 0);
+      assert.equal(s.services.length, 0);
+      assert.equal(s.tiles().length, config.layout || 1);
+    };
+    const initial = setup(config);
+    check(initial, true);
+    initial.disconnect();
+    for (const user of [{is_admin:false}, undefined, {}, {is_admin:'false'}]) {
+      const s = setup(config, {user});
+      check(s, false);
+      s.hass.states['camera.c1'].attributes.friendly_name = 'synthetic-marker';
+      s.hass.user = {is_admin:true};
+      s.update();s.update();
+      check(s, true);
+      s.hass.user = user;
+      s.update();
+      check(s, false);
+      s.disconnect();
+    }
+  });
+}
 
 test('云台松开和切换目标时仅停止原设备，重复释放不产生指令',async()=>{
   const s=setup(pair);

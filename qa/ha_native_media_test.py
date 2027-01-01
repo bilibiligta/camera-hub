@@ -1,6 +1,7 @@
 """Offline HA media regression tests. Run with python -I -B -S qa/ha_native_media_test.py."""
 import asyncio
 import base64
+from datetime import datetime, timedelta, timezone
 from enum import IntFlag
 import importlib.util
 from pathlib import Path
@@ -187,7 +188,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         api = SimpleNamespace(async_get_devices=AsyncMock(return_value=[self.device]),
                               async_get_events=AsyncMock(return_value=[{"device_id":self.device_id},{"device_id":"other"}]))
         poll = hub.CameraHubCoordinator._async_update_data
-        coordinator = SimpleNamespace(api=api)
+        coordinator = SimpleNamespace(api=api, data={}, update_interval=timedelta(minutes=1))
         self.device["granted_features"] = ["live"]
         self.assertFalse((await poll(coordinator))["events_available"])
         api.async_get_events.assert_not_called()
@@ -195,6 +196,128 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await poll(coordinator))["events"], [{"device_id":"other"}])
         api.async_get_devices.return_value = [{"id":"legacy"}]
         self.assertEqual(len((await poll(coordinator))["events"]), 2)
+
+    async def test_alert_scan_keeps_history_but_does_not_retrigger(self):
+        self.device["granted_features"] = ["alarm"]
+        now = datetime.now(timezone.utc) - timedelta(seconds=1)
+        events = [
+            {"device_id":self.device_id, "type":"human", "timestamp":now.isoformat().replace("+00:00", "Z")},
+            {"device_id":self.device_id, "type":"human", "timestamp":(now-timedelta(hours=1)).isoformat()},
+        ]
+        api = SimpleNamespace(async_get_devices=AsyncMock(return_value=[self.device]),
+                              async_get_events=AsyncMock(return_value=events))
+        main = SimpleNamespace(api=api, data={}, update_interval=timedelta(minutes=1), last_update_success=True)
+        entity = hub.binary_sensor.CameraHubDeviceAlertBinarySensor(main, "entry", self.device_id, "human")
+        main.data = await hub.CameraHubCoordinator._async_update_data(main)
+        self.assertTrue(entity.is_on)
+        main.data = await hub.CameraHubCoordinator._async_update_data(main)
+        self.assertFalse(entity.is_on)
+        self.assertEqual(entity.extra_state_attributes["event_count"], 2)
+
+    def algorithm_runtime(self):
+        runtime = self.hass.data[hub.DOMAIN]["entry"]
+        self.device["granted_features"] = ["analysis_control"]
+        coordinator = object.__new__(hub.AlgorithmCoordinator)
+        coordinator.runtime, runtime.algorithms = runtime, coordinator
+        coordinator._lock, coordinator._unsupported_snapshot = asyncio.Lock(), None
+        coordinator.data, coordinator.last_update_success = {}, True
+        listeners = []
+        coordinator.async_add_listener = listeners.append
+        self.coordinator.async_add_listener = Mock()
+
+        def update(data):
+            coordinator.data = data
+            for callback in listeners:
+                callback()
+
+        async def refresh():
+            update(await coordinator._async_update_data())
+
+        coordinator.async_set_updated_data, coordinator.async_refresh = update, refresh
+        return runtime, coordinator
+
+    async def test_algorithm_batch_reads_selective_writes_and_shared_status(self):
+        runtime, coordinator = self.algorithm_runtime()
+        entry = Mock(entry_id="entry", runtime_data=runtime)
+        switches, sensors = [], []
+        await hub.switch.async_setup_entry(self.hass, entry, lambda entities, update=False: switches.extend(entities))
+        await hub.sensor.async_setup_entry(self.hass, entry, sensors.extend)
+        available = {"enabled":True,"status":"native"}
+        pending = {"enabled":True,"status":"unavailable","internal":self.auth}
+        unselected = {"enabled":False,"status":"disabled"}
+        self.api._request = AsyncMock(return_value={"devices": {
+            self.device_id: {"local-motion":available,"local-face":pending,
+                             "local-human":{"enabled":"true","status":"running"},
+                             "local-sound":{"enabled":True,"status":self.auth},
+                             "unknown":available},
+            "other":{"local-motion":available}}})
+        await coordinator.async_refresh()
+        self.api._request.assert_awaited_once_with("GET", "/api/v1/embed/algorithms")
+        self.assertEqual(list(coordinator.data), [self.device_id])
+        self.assertNotIn(self.auth, str(coordinator.data))
+        motion, face = [s for s in switches if isinstance(s,hub.switch.AlgorithmSwitch)]
+        self.assertEqual(len(sensors), 2)
+        self.assertEqual([s.native_value for s in sensors], ["原生告警覆盖","模型未就绪"])
+        self.assertTrue(face.available and motion.available and motion.is_on and face.is_on)
+        self.assertNotEqual(face._attr_unique_id, sensors[1]._attr_unique_id)
+        self.assertTrue(face._attr_name.endswith("算法开关"))
+        self.assertTrue(sensors[1]._attr_name.endswith("运行状态"))
+        self.api._request.return_value = unselected
+        await motion.async_turn_off()
+        self.api._request.assert_awaited_with("PUT", self.root.removeprefix("/unit")+"/algorithms/local-motion",
+                                            json_body={"enabled":False})
+        self.assertFalse(motion.is_on)
+        self.assertTrue(face.is_on)
+        self.assertEqual(sensors[0].extra_state_attributes["status_code"], "disabled")
+        with self.assertRaises(hub.HomeAssistantError):
+            await motion.async_turn_on()
+        self.assertFalse(motion.is_on)
+        self.api._request.return_value = {"enabled":True, "status":"paused"}
+        await motion.async_turn_on()
+        self.assertTrue(motion.is_on)
+        self.assertEqual(sensors[0].native_value, "已暂停")
+        self.api._request.return_value = {"devices": {self.device_id: {"local-face":unselected}}}
+        await coordinator.async_refresh()
+        self.assertFalse(face.is_on)
+        self.assertFalse(motion.available or sensors[0].available)
+        self.assertEqual(len(sensors), 2)
+        # The old device-level switch is still the same entity.
+        self.assertEqual(switches[0]._attr_unique_id, "camera_hub_analysis_control_"+self.device_id)
+
+    async def test_algorithm_grants_legacy_server_and_revoke_during_write(self):
+        runtime, coordinator = self.algorithm_runtime()
+        reply = {"enabled":True,"status":"running"}
+        self.device.pop("granted_features")
+        await coordinator.async_refresh()
+        self.device["granted_features"] = ["algo"]
+        await coordinator.async_refresh()
+        self.http.request.assert_not_called()
+        self.device["granted_features"] = ["analysis_control"]
+        self.response(status=404)
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
+        self.http.request.assert_called_once()
+        self.assertFalse(coordinator.data)
+        self.coordinator.data = dict(self.coordinator.data)
+        self.api._request = AsyncMock(return_value={"devices":{self.device_id:{"local-cry":reply}}})
+        await coordinator.async_refresh()
+        self.assertTrue(coordinator.data)
+
+        async def revoke(*args, **kwargs):
+            self.device["granted_features"] = []
+            return {"enabled":False,"status":"disabled"}
+
+        self.api._request.side_effect = revoke
+        with self.assertRaises(hub.HomeAssistantError):
+            await coordinator.async_set(self.device_id, "local-cry", False)
+        with self.assertRaises(hub.HomeAssistantError):
+            await coordinator.async_set(self.device_id, "local-cry", False)
+        with self.assertRaises(hub.CameraHubApiError):
+            await self.api.async_set_algorithm(self.device_id, "../talk", False)
+        self.assertEqual(self.api._request.await_count, 2)
+        self.assertTrue(coordinator.data[self.device_id]["local-cry"]["enabled"])
+        await coordinator.async_refresh()
+        self.assertFalse(coordinator.data)
 
     async def test_read_only_devices_do_not_create_or_poll_controls(self):
         runtime = self.hass.data[hub.DOMAIN]["entry"]

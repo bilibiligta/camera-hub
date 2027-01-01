@@ -174,9 +174,11 @@ class CameraHubCard extends HTMLElement {
     root.innerHTML = [
       '<style>',
       '.ch-root{padding:12px 16px 16px;font-family:inherit}',
-      '.ch-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}',
-      '.ch-title{font-size:1.05em;font-weight:600;color:var(--primary-text-color)}',
+      '.ch-head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-bottom:8px}',
+      '.ch-title{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;font-size:1.05em;font-weight:600;color:var(--primary-text-color)}',
       '.ch-status{font-size:0.85em;color:var(--secondary-text-color)}',
+      '.ch-integration{margin-inline-start:auto;display:inline-flex;align-items:center;min-height:36px;padding-inline:4px;white-space:nowrap;color:var(--primary-color);font-size:0.9em;font-weight:500;text-decoration:none;border-radius:6px}',
+      '.ch-integration:hover,.ch-integration:focus-visible{text-decoration:underline;text-underline-offset:3px}',
       '.ch-live video{width:100%;border-radius:8px;display:block;background:#000;aspect-ratio:16/9;object-fit:cover}',
       '.ch-root [hidden]{display:none!important}',
       '.ch-grid{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:6px;container-type:inline-size}',
@@ -211,7 +213,8 @@ class CameraHubCard extends HTMLElement {
       '.ch-play-msg{margin-top:8px;padding:8px;border-radius:6px;background:var(--secondary-background-color);color:var(--secondary-text-color);font-size:0.85em}',
       '</style>',
       '<div class="ch-root">',
-      '<div class="ch-head"><span class="ch-title" data-role="title"></span><span class="ch-status" data-role="status"></span></div>',
+      '<div class="ch-head"><span class="ch-title" data-role="title"></span><span class="ch-status" data-role="status"></span>',
+      '<a class="ch-integration" data-role="integration" href="/config/integrations/integration/camera_hub" aria-label="管理集成 Camera Hub" hidden>管理集成</a></div>',
       '<div class="ch-grid' + (this._ids.length > 4 ? ' ch-eight' : '') + '" data-role="grid" style="--cols:' + (this._ids.length > 4 ? 4 : Math.min(2,this._ids.length)) + '"></div>',
       '<div class="ch-row ch-toolbar"><button data-action="multi" aria-pressed="false" title="开启后逐个点选画面，保留已打开的静音预览">多路同看</button><button data-action="stop-all">全部停止</button></div>',
       '<div data-role="hint" class="ch-label"></div>',
@@ -680,6 +683,9 @@ class CameraHubCard extends HTMLElement {
 
   _update() {
     if (!this._content || !this._config) return;
+    const integration = this._content.querySelector('[data-role="integration"]');
+    const hideIntegration = this._hass?.user?.is_admin !== true;
+    if (integration.hidden !== hideIntegration) integration.hidden = hideIntegration;
     if (!this._visible() || !this._hass) {
       this._releaseMedia();
       this._unsubscribe();

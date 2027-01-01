@@ -652,6 +652,8 @@ func (s *Server) buildRequest(method sip.RequestMethod, serverHost string, from,
 	portVal := sip.Port(sipPort)
 
 	rb := sip.NewRequestBuilder()
+	ua := sip.UserAgentHeader(s.cfg.EffectiveUserAgent())
+	rb.SetUserAgent(&ua)
 	rb.SetMethod(method)
 	rb.SetFrom(from)
 	rb.SetTo(to)
@@ -669,7 +671,7 @@ func (s *Server) buildRequest(method sip.RequestMethod, serverHost string, from,
 		Port: &portVal,
 		Params: sip.NewParams().
 			Add("branch", sip.String{Str: sip.GenerateBranch()}).
-			Add("rport", sip.String{}),
+			Add("rport", nil),
 	})
 	rb.SetSeqNo(1)
 	if subject != "" {

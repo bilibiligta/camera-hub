@@ -72,6 +72,7 @@ type job struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	// 仅当前订阅中经校验的设备事件，可用于暂停同类本地补充。由 Registry.mu 保护。
+	samples  map[string]time.Time // successful samples, guarded by Registry.mu
 	observed map[model.EventType]bool
 	epoch    uint64
 }
@@ -271,7 +272,17 @@ func (r *Registry) start(ctx context.Context, key jobKey, j *job) error {
 		r.invalidateLocked(j)
 		r.mu.Unlock()
 	case key.kind == localAnalysis:
-		runAnalysis(ctx, spec.adapter, spec.relay, key.id, model.AlgorithmConfig{Model: spec.modelName, Confidence: spec.threshold}, j.out)
+		runAnalysis(ctx, spec.adapter, spec.relay, key.id, model.AlgorithmConfig{Model: spec.modelName, Confidence: spec.threshold}, j.out, func(name string) {
+			r.mu.Lock()
+			if j.samples == nil {
+				j.samples = make(map[string]time.Time)
+			}
+			j.samples[name] = time.Now()
+			r.mu.Unlock()
+		})
+		r.mu.Lock()
+		j.samples = nil
+		r.mu.Unlock()
 	case key.kind == plugin:
 		events := make(chan model.Event, 16)
 		if err := spec.detector.Start(ctx, &spec.device, events); err != nil {
@@ -395,4 +406,23 @@ func (r *Registry) Coverage() (map[string][]model.EventType, map[string][]string
 		slices.Sort(names)
 	}
 	return observed, local
+}
+
+// Running reports only current jobs that actually processed a recent sample,
+// including negative detections. A registered task alone is not evidence.
+func (r *Registry) Running() map[string][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string][]string)
+	for k, j := range r.jobs {
+		if k.kind != localAnalysis || j.ctx.Err() != nil {
+			continue
+		}
+		for name, stamp := range j.samples {
+			if time.Since(stamp) < analysisFrameTimeout {
+				out[k.id] = append(out[k.id], name)
+			}
+		}
+	}
+	return out
 }

@@ -14,7 +14,7 @@ import hashlib
 from pathlib import Path
 from homeassistant.components import websocket_api
 from homeassistant.components.http import StaticPathConfig
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import voluptuous as vol
@@ -24,6 +24,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .algorithms import AlgorithmCoordinator
 from .api import (
     CameraHubApi,
     CameraHubApiError,
@@ -64,6 +65,7 @@ class CameraHubRuntime:
     def __init__(self, api: CameraHubApi, coordinator: "CameraHubCoordinator") -> None:
         self.api = api
         self.coordinator = coordinator
+        self.algorithms: AlgorithmCoordinator | None = None
         self.talks: dict[tuple[str, str], _CardTalk] = {}
 
 
@@ -150,6 +152,7 @@ class CameraHubCoordinator(DataUpdateCoordinator):
         if scoped and not visible:
             return {"devices": devices, "events": [], "events_available": False}
         try:
+            window_end = datetime.now(timezone.utc)
             events = await self.api.async_get_events()
             if scoped:
                 events = [e for e in events if str(e.get("device_id")) in visible]
@@ -160,7 +163,13 @@ class CameraHubCoordinator(DataUpdateCoordinator):
             # 事件不是核心数据，失败仅调试记录，不影响设备实体
             _LOGGER.debug("事件拉取失败: %s", err)
 
-        return {"devices": devices, "events": events, "events_available": events_available}
+        data = {"devices": devices, "events": events, "events_available": events_available}
+        if events_available:
+            # Historical events remain useful as attributes, but cannot hold alarms on forever.
+            previous = (self.data or {}).get("event_window_end")
+            data["event_window_start"] = previous or (window_end - self.update_interval)
+            data["event_window_end"] = window_end
+        return data
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
@@ -188,6 +197,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(str(err)) from err
 
     runtime = CameraHubRuntime(api, coordinator)
+    runtime.algorithms = AlgorithmCoordinator(hass, entry, runtime)
+    # Optional endpoint problems should not prevent cameras or event entities from loading.
+    await runtime.algorithms.async_refresh()
     # 同时写入 runtime_data 与 hass.data，兼顾不同 HA 版本与各平台读取
     entry.runtime_data = runtime
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime

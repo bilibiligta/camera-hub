@@ -16,7 +16,8 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, permits
+from .algorithms import AlgorithmEntity, setup_algorithm_entities
+from .const import ALGORITHM_STATES, DOMAIN, permits
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
@@ -69,6 +70,7 @@ async def async_setup_entry(
     """创建事件相关传感器。"""
     runtime = hass.data[DOMAIN][entry.entry_id]
     coordinator = runtime.coordinator
+    setup_algorithm_entities(entry, runtime.algorithms, async_add_entities, AlgorithmStatusSensor)
     added: set[str] = set()
     hub_added = False
 
@@ -90,6 +92,22 @@ async def async_setup_entry(
 
     sync_sensors()
     entry.async_on_unload(coordinator.async_add_listener(sync_sensors))
+
+
+class AlgorithmStatusSensor(AlgorithmEntity, SensorEntity):
+    """Execution status is independent of the selected configuration and alarm activity."""
+
+    suffix = "运行状态"
+    role = "algorithm_status"
+    _attr_icon = "mdi:chart-timeline-variant"
+
+    @property
+    def native_value(self):
+        return ALGORITHM_STATES.get(self.row.get("status"))
+
+    @property
+    def extra_state_attributes(self):
+        return {**super().extra_state_attributes, "status_code": self.row.get("status")}
 
 
 class CameraHubDeviceEventSensor(CoordinatorEntity, SensorEntity):

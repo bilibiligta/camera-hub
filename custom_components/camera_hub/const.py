@@ -57,6 +57,25 @@ MAX_PTZ_DURATION_MS = 2000            # 云台按压硬上限（服务端亦会�
 # ---------- 受限嵌入接口（backend: /api/v1/embed/）----------
 API_PREFIX = "/api/v1/embed"
 ENDPOINT_DEVICES = f"{API_PREFIX}/devices"   # GET 设备列表
+ENDPOINT_ALGORITHMS = f"{API_PREFIX}/algorithms"
+ALGORITHM_LABELS = {
+    "local-motion": "移动侦测",
+    "local-sound": "声音侦测",
+    "local-human": "人形侦测",
+    "local-face": "人脸识别",
+    "local-baby-cover": "疑似婴儿面部遮挡",
+    "local-cry": "疑似婴儿啼哭",
+}
+ALGORITHM_STATES = {
+    "disabled": "未选择",
+    "paused": "已暂停",
+    "stopped": "全局停止",
+    "native": "原生告警覆盖",
+    "unavailable": "模型未就绪",
+    "scheduled": "已调度待取样",
+    "running": "本地检测中",
+    "idle": "未调度",
+}
 ENDPOINT_EVENTS = f"{API_PREFIX}/events"     # GET 事件列表
 
 
@@ -81,6 +100,10 @@ def endpoint_webrtc(device_id: str, recording: str = "") -> str:
 def endpoint_stream(device_id: str) -> str:
     """GET 设备流地址：返回 {url, profile}。"""
     return f"{API_PREFIX}/devices/{_dev(device_id)}/stream"
+
+
+def endpoint_algorithm(device_id: str, kind: str) -> str:
+    return f"{ENDPOINT_DEVICES}/{_dev(device_id)}/algorithms/{kind}"
 
 
 def endpoint_ptz(device_id: str) -> str:

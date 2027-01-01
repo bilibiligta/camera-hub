@@ -224,6 +224,10 @@ func (s *Server) handleEmbedDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := parts[0]
+	if len(parts) == 3 && parts[1] == "algorithms" {
+		s.embedAlgorithm(w, r, id, parts[2])
+		return
+	}
 	if len(parts) == 2 {
 		switch parts[1] {
 		case "snapshot":

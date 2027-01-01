@@ -1,6 +1,11 @@
 {
   "config": {
     "step": {
+      "reconfigure": {
+        "title": "更新 Camera Hub 授权",
+        "description": "输入在原平台新建的嵌入令牌。验证通过后自动重载，保留设备和实体。",
+        "data": {"token": "新嵌入令牌"}
+      },
       "user": {
         "title": "连接 Camera Hub",
         "description": "请先在 camera-hub Web 界面生成嵌入令牌（embed token），再填写地址与令牌。令牌只保存在 Home Assistant 中，前端卡片不会接触。",

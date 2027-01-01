@@ -459,6 +459,7 @@
             model: s.algorithmModel || 'local-motion',
             devices: s.algorithmDevices || undefined,
             targets: s.algorithmTargets || undefined,
+            revision: s.algorithmRevision || undefined,
             confidence: Number(s.algorithmConfidence) || 0.7,
             action: 'notify'
           })
@@ -506,6 +507,7 @@
       model: config.model || (config.targets ? '' : 'local-motion'),
       devices: config.devices || undefined,
       targets: config.targets,
+      revision: config.revision || undefined,
       confidence: Math.max(0, Math.min(1, Number(config.confidence) || 0)),
       action: 'notify'
     });

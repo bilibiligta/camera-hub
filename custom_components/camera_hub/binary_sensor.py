@@ -1,6 +1,7 @@
 """Camera Hub binary reminders exposed to Home Assistant."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
@@ -24,6 +25,23 @@ _NATIVE_ALERTS = {
     "baby_cry": ("疑似婴儿啼哭", "mdi:baby-face-outline"),
     "line_cross": ("越线侦测", "mdi:vector-line"),
 }
+
+
+def _triggered(coordinator, events):
+    """Only signal a trigger from the latest scan, never from retained history."""
+    data = coordinator.data or {}
+    start, end = data.get("event_window_start"), data.get("event_window_end")
+    if not start or not end:
+        return False
+    for event in events:
+        stamp = event.get("timestamp") or event.get("time") or event.get("created_at")
+        if isinstance(stamp, str):
+            try:
+                if start < datetime.fromisoformat(stamp.replace("Z", "+00:00")) <= end:
+                    return True
+            except (ValueError, TypeError):
+                continue
+    return False
 
 
 async def async_setup_entry(
@@ -68,7 +86,7 @@ class CameraHubDeviceAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._device_id, self._kind = device_id, kind
         label, icon = _NATIVE_ALERTS[kind]
-        self._attr_name, self._attr_icon = label, icon
+        self._attr_name, self._attr_icon = label + "告警触发", icon
         self._attr_unique_id = f"{DOMAIN}_{entry_id}_{kind}_{device_id}"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, device_id)})
 
@@ -87,7 +105,7 @@ class CameraHubDeviceAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        return bool(_latest(self._matching()))
+        return _triggered(self.coordinator, self._matching())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -102,7 +120,7 @@ class CameraHubBabyCryBinarySensor(CoordinatorEntity, BinarySensorEntity):
     """疑似哭声只作为需要人工复核的提醒，不表示孩子安全状态。"""
 
     _attr_has_entity_name = True
-    _attr_name = "疑似婴儿哭声"
+    _attr_name = "疑似婴儿哭声告警触发"
     _attr_icon = "mdi:baby-face-outline"
 
     def __init__(self, coordinator) -> None:
@@ -123,7 +141,7 @@ class CameraHubBabyCryBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        return _latest(self._matching()) is not None
+        return _triggered(self.coordinator, self._matching())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

@@ -872,7 +872,11 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 	cfg.Enabled = h.algorithms.Enabled()
 	cfg = model.NormalizeAlgorithm(cfg)
 	native, local := h.algorithms.Coverage()
+	vision, cry := algorithm.VisionAvailable(context.Background()), algorithm.CryAvailable()
 	return map[string]interface{}{
+		"revision":            algorithmRevision(cfg),
+		"runtime":             h.analysisStates(cfg, nil, native, local, vision, cry),
+		"ai_startup":          aiStartup(),
 		"enabled":             cfg.Enabled,
 		"model":               cfg.Model,
 		"confidence":          cfg.Confidence,
@@ -883,11 +887,11 @@ func (h *Hub) algorithmView(cfg model.AlgorithmConfig) map[string]interface{} {
 		"event_topics":        topics,
 		"native_observed":     native,
 		"local_scheduled":     local,
-		"vision_available":    algorithm.VisionAvailable(context.Background()),
+		"vision_available":    vision,
 		"vision_configured":   os.Getenv("CAMERA_HUB_VISION_SOCKET") != "",
 		"targets":             cfg.Targets,
 		"paused":              cfg.Paused,
-		"devices":             cfg.Devices, "cry_available": algorithm.CryAvailable(),
+		"devices":             cfg.Devices, "cry_available": cry,
 		"action": cfg.Action,
 	}
 }
@@ -972,6 +976,12 @@ func (h *Hub) normalizeTargets(cfg *model.AlgorithmConfig) error {
 // UpdateAlgorithmSettings 更新算法配置（写操作需人工管理员会话）。
 // action 只接受 notify，其他值（云台/对讲/发声等执行器动作）一律拒绝。
 func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmConfig) error {
+	return h.updateAlgorithmSettings(ctx, cfg, "")
+}
+
+var errAlgorithmConflict = fmt.Errorf("平台分析已在其他页面或 HA 修改，请核对最新选择")
+
+func (h *Hub) updateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmConfig, revision string) error {
 	if _, err := control.RequireHumanSession(ctx); err != nil {
 		return err
 	}
@@ -979,13 +989,16 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		return fmt.Errorf("事件动作仅允许 notify（仅提醒），拒绝执行器动作")
 	}
 	if cfg.Targets != nil {
+		if cfg.Enabled && len(cfg.Targets) == 0 && (cfg.Model != "" || cfg.Devices != "") {
+			return fmt.Errorf("%w: 空选择不能同时指定全局检测范围", model.ErrUnsupported)
+		}
 		if err := h.normalizeTargets(&cfg); err != nil {
 			return err
 		}
 	}
 	cfg = model.NormalizeAlgorithm(cfg)
 	models := model.AlgorithmModels(cfg)
-	if cfg.Enabled && len(models) == 0 {
+	if cfg.Enabled && cfg.Targets == nil && len(models) == 0 {
 		return fmt.Errorf("%w: 请选择支持的本地检测方式", model.ErrUnsupported)
 	}
 	for _, name := range models {
@@ -994,10 +1007,28 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		}
 	}
 	cfg.Model = strings.Join(models, ",")
+	h.settingsMu.Lock()
+	defer h.settingsMu.Unlock()
+	next := h.settingsSnapshot()
+	if revision != "" && revision != algorithmRevision(next.Algorithms) {
+		return errAlgorithmConflict
+	}
+	// A missing worker must not prevent removal of another algorithm.
+	added := func(name string) bool {
+		if cfg.Targets == nil {
+			return true
+		}
+		for id, names := range cfg.Targets {
+			if slices.Contains(names, name) && !slices.Contains(next.Algorithms.Targets[id], name) {
+				return true
+			}
+		}
+		return false
+	}
 	if cfg.Enabled {
 		var available map[string]bool
 		for _, name := range models {
-			if name == "local-motion" || model.RequiresAudio(name) {
+			if !added(name) || name == "local-motion" || model.RequiresAudio(name) {
 				continue
 			}
 			if cfg.Targets == nil {
@@ -1022,9 +1053,6 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 			}
 		}
 	}
-	h.settingsMu.Lock()
-	defer h.settingsMu.Unlock()
-	next := h.settingsSnapshot()
 	if cfg.Targets == nil && next.Algorithms.Targets != nil {
 		if cfg.Enabled {
 			return fmt.Errorf("%w: 已按设备设置补充分析，请刷新页面后重新保存", model.ErrUnsupported)
@@ -1032,7 +1060,7 @@ func (h *Hub) UpdateAlgorithmSettings(ctx context.Context, cfg model.AlgorithmCo
 		cfg = next.Algorithms
 		cfg.Enabled = false
 	}
-	if cfg.Enabled && slices.Contains(models, "local-cry") && (cfg.Devices == "" || !algorithm.CryAvailable()) {
+	if cfg.Enabled && added("local-cry") && slices.Contains(models, "local-cry") && (cfg.Devices == "" || !algorithm.CryAvailable()) {
 		return fmt.Errorf("%w: 请先启动本地哭声服务并选择设备", model.ErrUnsupported)
 	}
 	if cfg.Enabled && cfg.Targets == nil && cfg.Devices != "" {

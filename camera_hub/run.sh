@@ -177,15 +177,20 @@ if [ "$GO2RTC_ENABLED" = true ]; then
 fi
 
 # 仅用户选择后启动。隔离环境变量，模型目录只读，不下载模型或外发样本。
-unset CAMERA_HUB_VISION_SOCKET CAMERA_HUB_CRY_SOCKET
-if [ "$(read_option 'local_ai' 'false')" = true ]; then
-  ai_dir="$(mktemp -d /run/camera-hub-ai.XXXXXX)"
-  chown abc:abc "$ai_dir"
+unset CAMERA_HUB_VISION_SOCKET CAMERA_HUB_CRY_SOCKET CAMERA_HUB_VISION_MODELS
+prepare_ai_dir() {
+  if ! ai_dir="$(mktemp -d /run/camera-hub-ai.XXXXXX 2>/dev/null)" ||
+     ! chown abc:abc "$ai_dir" 2>/dev/null; then
+    warn "Local AI socket folder unavailable. Check runtime storage and permissions."
+    return 1
+  fi
+}
+if [ "$(read_option 'local_ai' 'false')" = true ] && prepare_ai_dir; then
   models=/share/camera-hub/models
   if [ ! -e "$models" ]; then
     if { [ -d /share ] || mkdir -m 755 /share; } &&
        { [ -d /share/camera-hub ] || mkdir -m 755 /share/camera-hub; } && mkdir "$models"; then
-      chown abc:abc "$models"
+      chown abc:abc "$models" 2>/dev/null || warn "Cannot set local model folder owner."
     else
       warn "Cannot create local model folder. Check share permissions."
     fi
@@ -197,19 +202,80 @@ if [ "$(read_option 'local_ai' 'false')" = true ]; then
     export CAMERA_HUB_CRY_SOCKET="$ai_dir/cry.sock"
   fi
   (
-    # 仅显式启用 AI 时补装依赖。失败不阻塞核心启动。
-    if ! command -v python3 >/dev/null || ! python3 -I -B -c 'import cv2, numpy' >/dev/null 2>&1; then
-      if ! env -i PATH="$PATH" apk add --no-cache python3 py3-opencv py3-numpy; then
-        warn "Optional AI dependencies unavailable. Check Alpine connectivity and restart to retry."
+    # AI 初始化独立于核心。状态文件只含固定枚举，由目录所有者原子替换。
+    ai_user=("${RUNAS[@]}" env -i PATH="$PATH" OPENBLAS_NUM_THREADS=1)
+    ai_status() {
+      "${ai_user[@]}" sh -c '
+        cd "$1" || exit 1
+        tmp=$(mktemp .startup.XXXXXX) || exit 1
+        printf "%s\n" "$2" > "$tmp" && mv -f "$tmp" startup
+      ' sh "$ai_dir" "$1" >/dev/null 2>&1 || warn "Cannot publish local AI startup status."
+    }
+    ai_status checking
+    if ! "${ai_user[@]}" sh -c 'test -r "$1" && test -w "$2" && test -x "$2"' sh "$worker" "$ai_dir" 2>/dev/null; then
+      ai_status permission_failed
+      warn "AI worker or socket folder inaccessible to the service user."
+      exit 0
+    fi
+    # 软件包按系统默认权限安装。配置、套接字和人脸特征仍沿用 077。
+    ai_imports() {
+      "${ai_user[@]}" python3 -I -B -c 'import cv2, numpy' >/dev/null 2>&1
+    }
+    if ! ai_imports; then
+      installed=false
+      for delay in 0 15 60; do
+        if [ "$delay" != 0 ]; then
+          ai_status retrying
+          sleep "$delay"
+        fi
+        ai_status installing
+        if (umask 022; env -i PATH="$PATH" apk add --no-cache python3 py3-opencv py3-numpy --timeout 60) >/dev/null 2>&1; then
+          if ai_imports; then
+            installed=true
+          else
+            warn "AI packages installed but OpenCV or NumPy import failed for the service user."
+          fi
+          break
+        fi
+        warn "Local AI package install failed. Check Alpine connectivity and free space."
+      done
+      if [ "$installed" != true ]; then
+        ai_status dependency_failed
         exit 0
       fi
     fi
-    if [ -n "${CAMERA_HUB_CRY_SOCKET:-}" ]; then
-      "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
-        CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" python3 -B "$worker" cry &
+    ai_status starting
+    if ! "${ai_user[@]}" sh -c 'test -x "$1" && test -r "$1/face_detection_yunet_2023mar.onnx" &&
+        { test -r "$1/face_recognition_sface_2021dec_int8.onnx" || test -r "$1/face_recognition_sface_2021dec.onnx"; }' sh "$models"; then
+      warn "Face models missing or unreadable. Other local detection can still run."
     fi
-    exec "${RUNAS[@]}" env -i PATH="$PATH" CAMERA_HUB_VISION_MODELS="$models" \
-      CAMERA_HUB_FACE_DB="$CONF_DIR/face-gallery.json" CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -B "$worker"
+    "${ai_user[@]}" CAMERA_HUB_VISION_MODELS="$models" CAMERA_HUB_FACE_DB="$CONF_DIR/face-gallery.json" \
+      CAMERA_HUB_VISION_SOCKET="$CAMERA_HUB_VISION_SOCKET" python3 -I -B "$worker" >/dev/null 2>&1 &
+    vision_pid=$!
+    cry_pid=
+    if [ -n "${CAMERA_HUB_CRY_SOCKET:-}" ]; then
+      "${ai_user[@]}" CAMERA_HUB_VISION_MODELS="$models" CAMERA_HUB_CRY_SOCKET="$CAMERA_HUB_CRY_SOCKET" \
+        python3 -I -B "$worker" cry >/dev/null 2>&1 &
+      cry_pid=$!
+    fi
+    # 进程存活不代表已绑定套接字。模型能力由核心与工作进程实际握手确认。
+    for ((i=0; i<60; i++)); do
+      if { [ -S "$CAMERA_HUB_VISION_SOCKET" ] || ! kill -0 "$vision_pid" 2>/dev/null; } &&
+         { [ -z "${cry_pid:-}" ] || [ -S "$CAMERA_HUB_CRY_SOCKET" ] || ! kill -0 "$cry_pid" 2>/dev/null; }; then
+        break
+      fi
+      sleep 1
+    done
+    if [ ! -S "$CAMERA_HUB_VISION_SOCKET" ] || ! kill -0 "$vision_pid" 2>/dev/null; then
+      ai_status worker_failed
+      warn "Local vision worker did not open its socket."
+    elif [ -n "${cry_pid:-}" ] && { [ ! -S "$CAMERA_HUB_CRY_SOCKET" ] || ! kill -0 "$cry_pid" 2>/dev/null; }; then
+      ai_status cry_failed
+      warn "Local cry worker did not open its socket. Check the cry model and permissions."
+    else
+      ai_status ready
+    fi
+    wait
   ) &
 fi
 
