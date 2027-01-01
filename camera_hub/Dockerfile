@@ -26,7 +26,18 @@ FROM ${BUILD_FROM}
 COPY THIRD_PARTY_LICENSES.txt /usr/share/licenses/camera-hub/THIRD_PARTY_LICENSES.txt
 COPY --from=package /out/ /opt/camera-hub/bin/
 RUN set -eu; \
-    apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng bash jq openssl; \
+    install_deps() { apk add --no-cache ffmpeg ca-certificates tzdata espeak-ng bash jq openssl --timeout 60; }; \
+    if ! install_deps; then \
+      repos=/etc/apk/repositories; \
+      grep -q '^https://dl-cdn[.]alpinelinux[.]org/alpine/' "$repos" || exit 1; \
+      original="$(cat "$repos")"; \
+      ok=false; \
+      for mirror in mirrors.ustc.edu.cn mirrors.tuna.tsinghua.edu.cn; do \
+        printf '%s\n' "$original" | sed "s|^https://dl-cdn[.]alpinelinux[.]org/alpine/|https://$mirror/alpine/|" > "$repos"; \
+        if install_deps; then ok=true; break; fi; \
+      done; \
+      test "$ok" = true; \
+    fi; \
     mkdir -p /data; \
     if ! id abc >/dev/null 2>&1; then \
       getent group abc >/dev/null || addgroup -S -g 1000 abc; \
