@@ -120,6 +120,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/embed/tokens/", s.authRequired(s.handleEmbedTokenDelete))
 	mux.HandleFunc("/api/v1/embed/devices", s.handleEmbedDevices)
 	mux.HandleFunc("/api/v1/embed/algorithms", s.handleEmbedAlgorithms)
+	mux.HandleFunc("/api/v1/embed/status", s.handleEmbedStatus)
 	mux.HandleFunc("/api/v1/embed/devices/", s.handleEmbedDevice)
 	mux.HandleFunc("/api/v1/embed/events", s.handleEmbedEvents)
 	mux.HandleFunc("/api/v1/", s.authRequired(s.handleNotFound))

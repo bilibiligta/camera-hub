@@ -17,6 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .algorithms import AlgorithmEntity, setup_algorithm_entities
+from .platform_status import PlatformSensor, setup_platform_entities
 from .const import ALGORITHM_STATES, DOMAIN, permits
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ async def async_setup_entry(
     """创建事件相关传感器。"""
     runtime = hass.data[DOMAIN][entry.entry_id]
     coordinator = runtime.coordinator
+    setup_platform_entities(entry, runtime.platform_status, async_add_entities, PlatformSensor)
     setup_algorithm_entities(entry, runtime.algorithms, async_add_entities, AlgorithmStatusSensor)
     added: set[str] = set()
     hub_added = False

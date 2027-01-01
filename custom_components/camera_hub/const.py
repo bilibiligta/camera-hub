@@ -14,7 +14,7 @@ from urllib.parse import quote
 DOMAIN = "camera_hub"
 
 _FEATURES = frozenset(("live", "talk", "ptz", "record", "alarm", "algo",
-                       "analysis_control", "record_control"))
+                       "analysis_control", "record_control", "status"))
 
 
 def granted_features(device):
@@ -57,6 +57,7 @@ MAX_PTZ_DURATION_MS = 2000            # 云台按压硬上限（服务端亦会�
 # ---------- 受限嵌入接口（backend: /api/v1/embed/）----------
 API_PREFIX = "/api/v1/embed"
 ENDPOINT_DEVICES = f"{API_PREFIX}/devices"   # GET 设备列表
+ENDPOINT_STATUS = f"{API_PREFIX}/status"
 ENDPOINT_ALGORITHMS = f"{API_PREFIX}/algorithms"
 ALGORITHM_LABELS = {
     "local-motion": "移动侦测",

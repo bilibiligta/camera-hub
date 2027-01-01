@@ -68,7 +68,10 @@
       '<label class="field">设备 ID（英文逗号分隔）<input name="devices" required></label><p>基础权限包含实时画面。按需勾选额外权限。</p>' +
       [['ptz','云台'],['talk','对讲'],['alarm','事件'],['record','录像回放'],['record_control','控制录像'],['analysis_control','暂停或恢复平台分析']].map(function(v){
         return '<label class="check-inline"><input type="checkbox" name="grant" value="' + v[0] + '"> ' + v[1] + '</label> ';
-      }).join('') + '<div class="row mt-3"><button class="button" type="submit">创建接入令牌</button><button type="button" id="ha-list" class="button">管理令牌</button></div></form>' +
+      }).join('') +
+      '<div class="mt-3"><label class="check-inline"><input type="checkbox" name="grant" value="status" aria-describedby="ha-status-help"> 平台状态（只读）</label>' +
+      '<p class="field-hint" id="ha-status-help">允许 HA 读取系统负载、存储使用情况、安全开关状态和授权设备汇总。此项不授予控制权限。</p></div>' +
+      '<div class="row mt-3"><button class="button" type="submit">创建接入令牌</button><button type="button" id="ha-list" class="button">管理令牌</button></div></form>' +
       '<div id="ha-grants"></div></div></section>' : '';
     var auth =
       '<section class="card">' +
@@ -602,7 +605,9 @@
         rows.forEach(function(row){
           if (row.revoked) return;
           var b = document.createElement('button');
-          b.className = 'button'; b.textContent = '撤销 ' + row.name + ' · ' + row.id;
+          var statusGranted = Array.isArray(row.features) && row.features.includes('status');
+          b.className = 'button';
+          b.textContent = '撤销 ' + row.name + ' · ' + row.id + (statusGranted ? ' · 平台状态只读' : ' · 平台状态未授权');
           b.onclick = async function(){if (window.confirm('撤销后，对应客户端将失去访问权限。继续？') && (await CH.api.revokeHA(row.id)).ok) b.remove();};
           area.appendChild(b);
         });

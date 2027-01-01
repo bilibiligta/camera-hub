@@ -59,6 +59,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         if request.headers.get("Authorization") != "Bearer " + str(id(self)):
             raise web.HTTPForbidden()
         self.requests.append((request.method, request.path_qs, await request.read()))
+        if request.path == "/api/v1/embed/status":
+            return web.json_response({"cameras_enabled":3, "stream_ready":2, "recording":0})
         if request.path == "/api/v1/embed/algorithms":
             return web.json_response({"devices":{"门 #1":self.algorithms}})
         if request.path == "/api/v1/embed/devices/门 #1/algorithms/local-face":
@@ -92,6 +94,11 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         except ConnectionError:
             pass
         return response
+
+    async def test_platform_status_uses_one_authenticated_read(self):
+        snapshot = await self.api.async_get_platform_status()
+        self.assertEqual(snapshot, {"cameras_enabled":3, "stream_ready":2, "recording":0})
+        self.assertEqual(self.requests, [("GET","/api/v1/embed/status",b"")])
 
     async def test_algorithm_controls_read_and_write_only_selected_kind(self):
         self.algorithms = {

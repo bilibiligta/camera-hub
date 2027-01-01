@@ -25,6 +25,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .algorithms import AlgorithmCoordinator
+from .platform_status import PlatformStatusCoordinator
 from .api import (
     CameraHubApi,
     CameraHubApiError,
@@ -66,6 +67,7 @@ class CameraHubRuntime:
         self.api = api
         self.coordinator = coordinator
         self.algorithms: AlgorithmCoordinator | None = None
+        self.platform_status: PlatformStatusCoordinator | None = None
         self.talks: dict[tuple[str, str], _CardTalk] = {}
 
 
@@ -199,7 +201,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = CameraHubRuntime(api, coordinator)
     runtime.algorithms = AlgorithmCoordinator(hass, entry, runtime)
     # Optional endpoint problems should not prevent cameras or event entities from loading.
-    await runtime.algorithms.async_refresh()
+    runtime.platform_status = PlatformStatusCoordinator(hass, entry, runtime)
+    await asyncio.gather(runtime.algorithms.async_refresh(), runtime.platform_status.async_refresh())
+    entry.async_on_unload(coordinator.async_add_listener(runtime.platform_status.access_changed))
     # 同时写入 runtime_data 与 hass.data，兼顾不同 HA 版本与各平台读取
     entry.runtime_data = runtime
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime

@@ -22,6 +22,7 @@ from .const import (
     ALGORITHM_LABELS,
     ALGORITHM_STATES,
     ENDPOINT_ALGORITHMS,
+    ENDPOINT_STATUS,
     endpoint_algorithm,
     DEFAULT_TIMEOUT,
     ENDPOINT_DEVICES,
@@ -52,6 +53,10 @@ class CameraHubAuthError(CameraHubApiError):
 
 class CameraHubConnectionError(CameraHubApiError):
     """连接失败或超时。"""
+
+
+class CameraHubStatusUnsupported(CameraHubApiError):
+    """An older server may not expose platform metrics."""
 
 
 class CameraHubAlgorithmsUnsupported(CameraHubApiError):
@@ -164,6 +169,8 @@ class CameraHubApi:
                     raise CameraHubAuthError(
                         f"camera-hub 拒绝访问（HTTP {resp.status}），功能可能被屏蔽"
                     )
+                if path == ENDPOINT_STATUS and resp.status == 404:
+                    raise CameraHubStatusUnsupported("平台版本不支持状态查询")
                 if path == ENDPOINT_ALGORITHMS and resp.status == 404:
                     raise CameraHubAlgorithmsUnsupported("平台版本不支持逐项算法查询")
                 if playback and resp.status in (400, 502, 503):
@@ -211,6 +218,12 @@ class CameraHubApi:
         """获取设备列表。"""
         data = await self._request("GET", ENDPOINT_DEVICES)
         return [d for d in self._as_list(data, "devices", "items", "data") if isinstance(d, dict)]
+
+    async def async_get_platform_status(self) -> dict[str, Any]:
+        payload = await self._request("GET", ENDPOINT_STATUS)
+        if not isinstance(payload, dict):
+            raise CameraHubApiError("平台状态响应无效")
+        return payload
 
     async def async_get_algorithms(self) -> dict[str, dict[str, dict[str, Any]]]:
         payload = await self._request("GET", ENDPOINT_ALGORITHMS)

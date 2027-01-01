@@ -31,6 +31,7 @@ import (
 
 // 功能白名单取值。前端卡片按这些名称决定展示哪些能力块。
 const (
+	EmbedFeatureStatus          = "status" // 只读平台状态及授权设备汇总
 	EmbedFeatureRecordControl   = "record_control"
 	EmbedFeatureAnalysisControl = "analysis_control"
 	EmbedFeatureLive            = "live"   // 实时画面（设备列表 / 流地址）
@@ -43,7 +44,7 @@ const (
 
 // validEmbedFeatures 是允许写入令牌的功能集合。未知功能一律拒绝，防止拼写错误变成"全放行"。
 var validEmbedFeatures = map[string]struct{}{
-	EmbedFeatureRecordControl: {}, EmbedFeatureAnalysisControl: {}, EmbedFeatureLive: {}, EmbedFeaturePTZ: {}, EmbedFeatureTalk: {},
+	EmbedFeatureStatus: {}, EmbedFeatureRecordControl: {}, EmbedFeatureAnalysisControl: {}, EmbedFeatureLive: {}, EmbedFeaturePTZ: {}, EmbedFeatureTalk: {},
 	EmbedFeatureRecord: {}, EmbedFeatureAlgo: {}, EmbedFeatureAlarm: {},
 }
 

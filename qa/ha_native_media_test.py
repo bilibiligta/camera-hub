@@ -65,8 +65,11 @@ def load_integration():
            CameraEntityFeature=CameraEntityFeature)
     module("homeassistant.components.button", ButtonEntity=type("ButtonEntity", (), {}))
     module("homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (), {}))
-    module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}))
-    module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}))
+    module("homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {}),
+           SensorDeviceClass=SimpleNamespace(ENUM="enum", DATA_SIZE="data_size", DURATION="duration"),
+           SensorStateClass=SimpleNamespace(MEASUREMENT="measurement"))
+    module("homeassistant.components.binary_sensor", BinarySensorEntity=type("BinarySensorEntity", (), {}),
+           BinarySensorDeviceClass=SimpleNamespace(PROBLEM="problem", RUNNING="running"))
     module("homeassistant.components.http", StaticPathConfig=object)
     module("homeassistant.components.websocket_api", async_response=identity,
            websocket_command=lambda schema: lambda fn: attach_schema(fn, schema))
@@ -213,6 +216,119 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         main.data = await hub.CameraHubCoordinator._async_update_data(main)
         self.assertFalse(entity.is_on)
         self.assertEqual(entity.extra_state_attributes["event_count"], 2)
+
+    def platform_runtime(self):
+        runtime = self.hass.data[hub.DOMAIN]["entry"]
+        self.device["granted_features"] = ["status"]
+        coordinator = object.__new__(hub.PlatformStatusCoordinator)
+        runtime.platform_status = coordinator
+        coordinator.runtime = runtime
+        coordinator._unsupported_snapshot = None
+        coordinator.data, coordinator.last_update_success = None, True
+        self.coordinator.async_add_listener = Mock()
+        listeners = []
+        coordinator.async_add_listener = listeners.append
+
+        def update(data):
+            coordinator.data = data
+            for callback in listeners:
+                callback()
+
+        async def refresh():
+            update(await coordinator._async_update_data())
+
+        coordinator.async_set_updated_data, coordinator.async_refresh = update, refresh
+        return runtime, coordinator
+
+    async def test_platform_snapshot_has_fixed_private_read_only_metrics(self):
+        runtime, coordinator = self.platform_runtime()
+        entry = Mock(entry_id="entry", runtime_data=runtime)
+        sensors, binary = [], []
+        await hub.sensor.async_setup_entry(self.hass, entry, sensors.extend)
+        await hub.binary_sensor.async_setup_entry(self.hass, entry, binary.extend)
+        self.assertFalse(sensors or binary)
+        private = "never expose this"
+        self.api._request = AsyncMock(return_value={
+            "cameras_enabled":2, "stream_ready":1, "transcode_limit":0, "transcode_active":1,
+            "gb_running":True, "face_ready":False, "disk_free_gib":12.25, "host_load_1m":0.12,
+            "ai_startup":"permission_failed", "uptime_seconds":100, "unknown":private,
+            "media_inputs":True, "disk_used_percent":101, "human_ready":"true",
+            "memory_mib":float("inf"), "gb_cameras":-1, "recording":0.5, "audio_enabled":private,
+        })
+        await coordinator.async_refresh()
+        self.api._request.assert_awaited_once_with("GET", "/api/v1/embed/status")
+        self.assertEqual((len(sensors), len(binary)), (36,15))
+        items = {x.key:x for x in sensors+binary}
+        self.assertEqual(len(items), 51)
+        self.assertEqual(len({x._attr_unique_id for x in items.values()}), 51)
+        for x in items.values():
+            self.assertEqual(x._attr_device_info["identifiers"], {("camera_hub", "hub")})
+            self.assertEqual(x.extra_state_attributes["camera_hub_kind"], "platform_status")
+            self.assertEqual(x.extra_state_attributes["metric"], x.key)
+            self.assertNotIn(private, str(x.extra_state_attributes))
+            self.assertFalse(hasattr(x, "async_turn_on"))
+        self.assertNotIn(private, str(coordinator.data))
+        self.assertEqual(items["stream_ready"].native_value, 1)
+        self.assertEqual(items["cameras_enabled"].native_value, 2)
+        self.assertEqual(items["transcode_limit"].native_value, 0)
+        self.assertEqual(items["transcode_active"].native_value, 1)
+        self.assertEqual(items["host_load_1m"].native_value, 0.12)
+        self.assertIsNone(items["host_load_1m"]._attr_native_unit_of_measurement)
+        self.assertTrue(items["gb_running"].is_on)
+        self.assertTrue(items["face_ready"].available)
+        self.assertFalse(items["face_ready"].is_on)
+        self.assertEqual(items["disk_free_gib"]._attr_native_unit_of_measurement, "GiB")
+        self.assertEqual(items["disk_free_gib"]._attr_state_class, "measurement")
+        self.assertEqual(items["uptime_seconds"]._attr_native_unit_of_measurement, "s")
+        self.assertEqual(items["ai_startup"].native_value, "权限检查失败")
+        self.assertEqual(items["ai_startup"].extra_state_attributes["status_code"],"permission_failed")
+        for key in ("memory_mib","gb_cameras","recording","audio_enabled","human_ready",
+                    "media_inputs","disk_used_percent","disk_total_gib"):
+            self.assertFalse(items[key].available)
+            self.assertIsNone(items[key].value)
+        self.api._request.return_value = {"ai_startup":private, "disk_used_percent":34.2, "face_ready":True}
+        await coordinator.async_refresh()
+        self.assertEqual((len(sensors),len(binary)), (36,15))
+        self.assertTrue(items["face_ready"].is_on)
+        self.assertFalse(items["ai_startup"].available)
+        self.assertNotIn("status_code",items["ai_startup"].extra_state_attributes)
+        self.assertFalse(items["disk_free_gib"].available)
+        self.assertFalse(items["gb_running"].available)
+        self.assertEqual(items["disk_used_percent"].native_value, 34.2)
+        self.device["granted_features"] = ["live"]
+        coordinator.access_changed()
+        self.assertIsNone(coordinator.data)
+        self.assertTrue(all(not x.available and x.value is None for x in items.values()))
+
+    async def test_platform_status_requires_explicit_access_and_handles_old_server(self):
+        runtime, coordinator = self.platform_runtime()
+        self.device.pop("granted_features")
+        await coordinator.async_refresh()
+        for grants in ([], None, ["live","record"], ["status","invalid"]):
+            self.device["granted_features"] = grants
+            await coordinator.async_refresh()
+        self.http.request.assert_not_called()
+        self.device["granted_features"] = ["live","status"]
+        self.response(status=404)
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
+        self.http.request.assert_called_once()
+        self.assertIsNone(coordinator.data)
+        self.coordinator.data = dict(self.coordinator.data)
+
+        async def revoke(*args):
+            self.device["granted_features"] = ["live"]
+            return {"cameras_enabled":2}
+
+        self.api._request = AsyncMock(side_effect=revoke)
+        await coordinator.async_refresh()
+        self.assertIsNone(coordinator.data)
+        self.api._request.assert_awaited_once()
+        self.device["granted_features"] = ["status"]
+        self.api._request.side_effect = None
+        self.api._request.return_value = ["not an object"]
+        with self.assertRaisesRegex(Exception, "无法读取平台状态"):
+            await coordinator.async_refresh()
 
     def algorithm_runtime(self):
         runtime = self.hass.data[hub.DOMAIN]["entry"]

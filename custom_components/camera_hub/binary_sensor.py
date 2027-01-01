@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, permits
+from .platform_status import PlatformBinarySensor, setup_platform_entities
 from .sensor import _events, _latest, _summary
 
 _NATIVE_ALERTS = {
@@ -51,6 +52,7 @@ async def async_setup_entry(
 ) -> None:
     runtime = hass.data[DOMAIN][entry.entry_id]
     coordinator = runtime.coordinator
+    setup_platform_entities(entry, runtime.platform_status, async_add_entities, PlatformBinarySensor)
     hub_added = False
     added: set[tuple[str, str]] = set()
 
